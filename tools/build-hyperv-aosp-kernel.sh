@@ -8,10 +8,18 @@ usage: AOSP_SOURCE_ROOT=/path/to/aosp build-hyperv-aosp-kernel.sh
 Builds the Android 6.18 GKI Hyper-V kernel and stages it at
 vendor/wsa/wsa_hyperv_x86_64/kernel/kernel-6.18.
 
+The kernel source is pinned to an upstream Git tree, not to the bytes of the
+Gitiles archive: Gitiles regenerates archives with new file mtimes, so the
+archive SHA-256 changes on every download while the content stays identical.
+
 Optional environment:
   AOSP_PROXY              HTTP proxy for the one-time kernel source download
   WSA_KERNEL_ROOT         Android kernel source root
+  WSA_KERNEL_ARCHIVE      Cached Gitiles source archive
   WSA_KERNEL_OUT          Out-of-tree kernel build directory
+  WSA_KERNEL_STAGE_DIR    Where the kernel, config and manifest are staged
+  WSA_KERNEL_JOBS         make parallelism (default: 8)
+  WSA_LOG_DIR             Build log directory (default: ~/aosp/logs)
   WSA_LLVM_BIN            AOSP LLVM tool directory
   WSA_KERNEL_CLEAN        Set to 1 to recreate the kernel build directory
 EOF
@@ -25,24 +33,25 @@ fi
 aosp_root="${AOSP_SOURCE_ROOT:-$HOME/aosp/src}"
 kernel_root="${WSA_KERNEL_ROOT:-$HOME/aosp/kernel/common-android17-6.18}"
 kernel_out="${WSA_KERNEL_OUT:-$HOME/aosp/kernel/out-hyperv-b2}"
-archive_root="$HOME/aosp/kernel"
-archive="$archive_root/common-android17-6.18-7db742ad9d16.tar.gz"
+archive="${WSA_KERNEL_ARCHIVE:-$HOME/aosp/kernel/common-android17-6.18-7db742ad9d16.tar.gz}"
 revision="7db742ad9d16"
-archive_sha256="e558e6ff104316f15b6674395b037f4c0e85c79e49bd53ed2fa6277069828dab"
+commit="7db742ad9d16a7d148b90d8d776f0dcf046bd2c0"
+source_tree="362bfcc94bc96853b5beafcd85afc44628d2ac53"
 llvm_bin="${WSA_LLVM_BIN:-$aosp_root/prebuilts/clang/host/linux-x86/clang-r614150/bin}"
 local_tools="$HOME/.local/share/wsa/kernel-build-tools"
 libdw_root="$local_tools/libdw"
 pahole_root="$local_tools/pahole"
 pahole="$pahole_root/usr/bin/pahole"
 aosp_lz4="$aosp_root/out/host/linux-x86/bin/lz4"
-stage_dir="$aosp_root/vendor/wsa/wsa_hyperv_x86_64/kernel"
-log_dir="$HOME/aosp/logs"
+stage_dir="${WSA_KERNEL_STAGE_DIR:-$aosp_root/vendor/wsa/wsa_hyperv_x86_64/kernel}"
+log_dir="${WSA_LOG_DIR:-$HOME/aosp/logs}"
 localversion="-android17-5-g7db742ad9d16-ab16041044"
 
 for path in "$aosp_root/build/envsetup.sh" "$llvm_bin/clang" "$llvm_bin/ld.lld" \
             "$aosp_lz4"; do
   [[ -e "$path" ]] || {
     echo "Required AOSP build input is missing: $path" >&2
+    echo "Sync AOSP and build its host tools first (the A2 build); see docs/reproduce.md." >&2
     exit 1
   }
 done
@@ -54,7 +63,30 @@ case "$kernel_out" in
     ;;
 esac
 
-mkdir -p "$archive_root" "$log_dir" "$local_tools"
+mkdir -p "$(dirname "$archive")" "$(dirname "$kernel_root")" "$log_dir" "$local_tools"
+
+git_tree_of() {
+  local work_tree="$1"
+  local git_dir
+  git_dir="$(mktemp -d "${TMPDIR:-/tmp}/wsa-kernel-tree.XXXXXX")"
+  git init -q --bare "$git_dir"
+  GIT_DIR="$git_dir" GIT_WORK_TREE="$work_tree" \
+    git -c core.autocrlf=false -c core.fileMode=true -c core.symlinks=true \
+    add -A -f -- .
+  GIT_DIR="$git_dir" git write-tree
+  rm -rf -- "$git_dir"
+}
+
+verify_source_tree() {
+  local work_tree="$1"
+  local actual
+  actual="$(git_tree_of "$work_tree")"
+  if [[ "$actual" != "$source_tree" ]]; then
+    echo "Android kernel source does not match commit $commit" >&2
+    echo "expected tree $source_tree, found $actual in $work_tree" >&2
+    return 1
+  fi
+}
 
 if [[ ! -f "$kernel_root/Makefile" ]]; then
   if [[ ! -f "$archive" ]]; then
@@ -64,12 +96,24 @@ if [[ ! -f "$kernel_root/Makefile" ]]; then
     fi
     curl "${curl_args[@]}" \
       "https://android.googlesource.com/kernel/common/+archive/$revision.tar.gz" \
-      -o "$archive"
+      -o "$archive.partial"
+    mv -- "$archive.partial" "$archive"
   fi
-  echo "$archive_sha256  $archive" | sha256sum -c -
-  mkdir -p "$kernel_root"
-  tar -xzf "$archive" -C "$kernel_root"
+  extract_dir="$kernel_root.partial"
+  rm -rf -- "$extract_dir"
+  mkdir -p "$extract_dir"
+  tar -xzf "$archive" -C "$extract_dir"
+  verify_source_tree "$extract_dir" || {
+    rm -rf -- "$extract_dir"
+    echo "Delete $archive to download it again." >&2
+    exit 1
+  }
+  rm -rf -- "$kernel_root"
+  mv -- "$extract_dir" "$kernel_root"
+else
+  verify_source_tree "$kernel_root" || exit 1
 fi
+echo "kernel source verified: commit $commit tree $source_tree"
 
 [[ -f "$kernel_root/arch/x86/configs/gki_defconfig" ]] || {
   echo "Android kernel source is invalid: $kernel_root" >&2
@@ -219,7 +263,8 @@ cp -- "$kernel_out/.config" "$stage_dir/kernel-config.txt"
 cp -- "$kernel_out/System.map" "$stage_dir/System.map"
 {
   echo "revision=$revision"
-  echo "archive_sha256=$archive_sha256"
+  echo "commit=$commit"
+  echo "source_tree=$source_tree"
   echo "kernel_release=$release"
   echo "kernel_sha256=$(sha256sum "$stage_dir/kernel-6.18" | cut -d' ' -f1)"
   echo "llvm=$("$llvm_bin/clang" --version | head -n 1)"

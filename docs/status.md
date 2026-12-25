@@ -14,6 +14,7 @@
 | Windows 代理 | WSL 镜像网络；`http://localhost:1080` 能访问 AOSP 源码 |
 | Windows Hyper-V 宿主 | 已提升权限；`vmms` 运行；`WsaHyperVB1` 为 Gen 2，停止后保留在 `C:\ProgramData\WsaHyperV\B1` |
 | 验收结果 | A1、A2、B1、B2 通过；C1-D1 未验证 |
+| 复现 | 按 [复现手册](reproduce.md) 执行；源码树由 `tools/verify-aosp-tree.sh` 校验，B2 已按当前仓库状态在独立 VM 重新通过（[记录](#复现性维护--2026-12-25--通过)） |
 | 已知阻塞 | B2 无；C1 尚未验证 Hyper-V Socket 主机/来宾握手与 RPC |
 
 ### A1 — 2026-12-23 — 通过
@@ -54,7 +55,7 @@
 
 ### B2 — 2026-12-25 — 通过
 
-- **构建环境：** WSL 2 / Ubuntu 26.04，源码 `~/aosp/src`，目标 `aosp_hyperv_x86_64-cp4a-userdebug`。完整构建前执行 `export GOMEMLIMIT=8GiB GOGC=50 GOMAXPROCS=2`，再运行 `m -j4`；环境变量需由 [apply-aosp-runtime-patches.sh](../tools/apply-aosp-runtime-patches.sh) 中的补丁显式传入 AOSP 的 `env -i` Soong 子进程。干净重建完成 `10022/10022` actions，后续策略和内核增量均通过 VINTF/sepolicy 与 APEX 测试。
+- **构建环境：** WSL 2 / Ubuntu 26.04，源码 `~/aosp/src`，目标 `aosp_hyperv_x86_64-cp4a-userdebug`。完整构建前执行 `export GOMEMLIMIT=8GiB GOGC=50 GOMAXPROCS=2`，再运行 `m -j4`；环境变量需由 [apply-aosp-runtime-patches.sh](../tools/apply-aosp-runtime-patches.sh) 中的补丁显式传入 AOSP 的 `env -i` Soong 子进程。执行 `installclean` 后在 A2 已有 `out/` 上增量构建，完成 `10024/10024` actions（`~/aosp/logs/b2-build-clean-no-cuttlefish-service.log`，24:27）；Hyper-V 产品尚未在空 `out/` 上构建过。后续策略和内核增量均通过 VINTF/sepolicy 与 APEX 测试。
 - **产品产物：** [build-hyperv-aosp-kernel.sh](../tools/build-hyperv-aosp-kernel.sh) 构建 Android `6.18.32` 内核，内置 VMBus/StorVSC/NetVSC/vsock/Hyper-V input/VKMS/BTF，以及 `DMABUF_HEAPS_SYSTEM`。`system DMA-BUF heap` 是软件 Codec2 的必要条件；仅保留 DRM/Gralloc 而没有 `/dev/dma_heap/system` 时，`media.swcodec` 会在 `C2AllocatorIon::setUsageMapper` 空指针崩溃。
 - **磁盘布局：** [package-hyperv-aosp.sh](../tools/package-hyperv-aosp.sh) 生成 system VHDX 的 ESP、system/product/system_ext/vendor/ODM 分区、`sda10=metadata`、`sda11=misc` 和独立 `sda12=frp`；userdata 保留在第二块 VHDX。`ro.frp.pst` 指向 `/dev/block/sda12`，不能把 `/misc` 分区复用于 FRP，否则 BootControl HAL 会读取同一块设备并失败。
 - **产品裁剪：** Hyper-V 条件移除 Cuttlefish 专用 `CuttlefishService`、`com.google.cf.bt` 及不适用硬件；输出目录执行过 `installclean`，并同时验证 staging、`installed-files.txt` 和最终 `vendor.img`，避免已删除 APK/APEX 的陈旧文件重新被打包。
@@ -69,5 +70,36 @@
 - **重启持久化：** guest reboot 后再次等待 ADB 与 `boot_completed=1`，SELinux 仍为 `Enforcing`；DEX SharedPreferences 运行计数从 `1` 增到 `2`。脚本最终写入 `C:\ProgramData\WsaHyperV\B2\b2-summary.txt`，`result=PASS`，VM 已关闭。
 - **最终证据：** `C:\ProgramData\WsaHyperV\B2\probe-final.log`、`serial.log`、`adb-validation.log`、`network-validation.log`、`b2-summary.txt`，以及 `b2-dex-network.png`、`b2-native.png`、`b2-webview.png`。启动会更新 FRP/userdata，因此最终运行后 VHDX 哈希与启动前 `SHA256SUMS` 必然不同；探针在启动前已校验干净包。
 - **下一步：** C1。实现并验证 Hyper-V Socket 地址映射、版本握手、安装/启动 RPC、重连和错误请求拒绝，仍不依赖开放 ADB。
+
+### 复现性维护 — 2026-12-25 — 通过
+
+目标：让仓库能按顺序复现 A1–B2，并把复现步骤写成 [复现手册](reproduce.md)。本节记录审计中发现的问题、修复方法和实测结果。
+
+- **审计结论（修复前）：** 锁定 manifest 与当前树逐字节相同；143 个被修改的 AOSP 文件可由补丁脚本从原始 `HEAD` 逐字节重建；6,410 个裁剪标记均来自裁剪脚本；overlay 内容一致。不能复现的部分有：
+  - 内核脚本按 Gitiles 归档 SHA-256 校验。四次下载分别为 265,719,086、265,726,420、265,719,388 和 265,713,422 字节，但 97,859 个条目的路径、类型、权限和内容全部相同，差异只来自归档生成时间。
+  - `qemu-img` 是调试时手工解包的，打包脚本没有自动获取它。
+  - Cuttlefish host 包的下载和校验没有脚本。
+  - 没有按顺序的复现手册；文档把裁剪写成可选，并把 B2 写成干净构建。
+- **修复：**
+  - [build-hyperv-aosp-kernel.sh](../tools/build-hyperv-aosp-kernel.sh) 改为校验上游 commit `7db742ad9d16a7d148b90d8d776f0dcf046bd2c0` 的 Git tree `362bfcc94bc96853b5beafcd85afc44628d2ac53`。先解压到 `.partial` 目录，校验通过后再移入；已有源码每次运行时也会重新校验。
+  - [package-hyperv-aosp.sh](../tools/package-hyperv-aosp.sh) 会自动下载并解包 GRUB 和 qemu-utils（含运行库），并用 `ldd` 确认没有缺失的库。
+  - [prune-aosp-for-runtime.sh](../tools/prune-aosp-for-runtime.sh) 增加只读的 `--list`。`out/` 被删除后，脚本会重新记录已有但不属于上游的空标记。
+  - 新增 [fetch-cuttlefish-host.sh](../tools/fetch-cuttlefish-host.sh) 与只读检查 [verify-aosp-tree.sh](../tools/verify-aosp-tree.sh)。
+  - [probe-hyperv-b2.ps1](../tools/probe-hyperv-b2.ps1) 的 COM1 管道名改为跟随 `-VmName`，因此可以用独立 VM 验收而不影响日常的 `WsaHyperVB2`。
+  - B2 构建记录更正为在 A2 的 `out/` 上执行 `installclean` 后的增量构建。
+- **验收中发现并修复的问题：**
+  - **overlay 行尾。** Windows 工作副本中有 12 个 overlay 文件是 CRLF，Git 索引中是 LF。`.gitattributes` 只在检出时转换，所以 B2 首次验收用的是 CRLF 测试 APK 源文件。修复后这些文件转为 LF 并重新暂存；在 Hyper-V 目标下重建探针 APK（`~/aosp/logs/repro-probes-lf.log`）后，DEX APK 不变，Native/WebView APK 字节变化。`verify-aosp-tree.sh` 已增加 CR 检查。
+  - **ADB 服务残留。** 探针执行 `adb start-server` 后，`adb fork-server` 会继承输出句柄。以 `| Tee-Object` 运行时，摘要已写出，但外层命令一直不返回，需要手工停止 PID 22556。修复后脚本记录运行前 5037 端口是否在监听；如果 ADB 服务是脚本自己启动的，结束时执行 `adb kill-server`。
+- **实测结果（WSL 2 Ubuntu 26.04，除非另注）：**
+  - `bash tools/verify-aosp-tree.sh` 在实际 B2 树上 7 项 PASS，用时 1 分 19 秒。在临时仓库副本中把一个 overlay 改为 CRLF 后，脚本报告 overlay 差异和 CR 两项 FAIL，并以退出码 1 结束；早先对源码树做的负向测试同样得到 2 项 FAIL，测试后源码树已恢复干净。
+  - 在空目录重新下载、校验并完整构建内核，用时 1506 秒。配置与 `System.map` 与 B2 相同；`bzImage` 只在构建序号（1 对 6）和构建时间上不同。
+  - 在空的工具目录中打包，用时 51 秒。工具版本与原缓存相同；`SHA256SUMS` 中的非 VHDX 项与 B2 一致；两次打包的 Android 分区与 userdata 相同；ESP、`sda10` metadata 分区和 GPT 头部不同。
+  - `fetch-cuttlefish-host.sh` 输出 `cuttlefish-base.deb: OK`，解包内容与 A2 所用相同。
+  - 删除标记列表后重新运行裁剪脚本，用时 291 秒。前后都是 6,413 个 `.find-ignore`，重新生成的 6,410 项列表与原列表相同。
+  - **[WSL]** `OUTPUT_DIRECTORY=/mnt/c/ProgramData/WsaHyperV/B2-repro WSA_PACKAGE_OVERWRITE=1 bash tools/package-hyperv-aosp.sh`。**[Windows 管理员]** `wsl --shutdown` 后运行 `tools\probe-hyperv-b2.ps1 -VmName WsaHyperVB2Repro -WorkRoot C:\ProgramData\WsaHyperV\B2-repro -Cleanup`。两次运行均为 `result=PASS`：Gen 2、Secure Boot Off、`boot_completed=1`、SELinux `Enforcing`、fingerprint `CP4A.261205.010`、网络经 `http://192.168.50.1/` 得到 HTTP 200、JNI `abi=x86_64`、WebView PASS，DEX 计数在重启前后从 `1` 变为 `2`。
+  - 第二次运行使用修复后的脚本，并通过 `*>&1 | Tee-Object` 运行。外层命令 317 秒后自行返回 `probe_exit=0`，此时没有 `adb.exe` 进程、5037 端口未监听，`WsaHyperVB2Repro` 已删除，`WsaHyperVB1` 和 `WsaHyperVB2` 保持 Off。
+- **证据：** 内核与打包测试日志、manifest、配置、`SHA256SUMS` 和工具 deb 清单位于 `~/aosp/logs/repro-2026-12-25/`，包括 `b2-repro-package.log` 和 `b2-repro-package-2.log`。Windows 侧证据位于 `C:\ProgramData\WsaHyperV\B2-repro\`：`b2-summary.txt`、`probe-run.log`、`probe-run-2.log`、`serial.log`、`adb-validation.log`、`network-validation.log` 和截图。启动过的 repro VHDX 已删除；`C:\ProgramData\WsaHyperV\B2` 与日常 VM 未改动。
+- **未验证：** 在一台全新机器上从头到尾执行全部步骤；在空 `out/` 上直接构建 Hyper-V 产品。用户级工具版本没有锁定，已验证的版本记录在复现手册第 9 节。
+- **下一步：** C1。
 
 后续按任务追加简短记录：`任务 ID — 日期 — 通过/失败/未验证`，并附实际命令、证据位置、阻塞和下一步。不要把计划中的操作写成已执行。

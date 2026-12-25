@@ -1,0 +1,334 @@
+# 复现手册
+
+从空机器复现到当前进度（A1–B2）的操作顺序。结果与证据见 [交接记录](status.md)，验收标准见 [验收手册](verification.md)；这里只写怎么做、按什么顺序做、怎样确认做对了。
+
+**维护规则：** 新增或改变构建、打包、部署、验收步骤时，在同一提交中更新本文件；对 AOSP 树的任何改动必须落在 `aosp-overlays/` 或 `tools/apply-aosp-runtime-patches.sh`，并让 `tools/verify-aosp-tree.sh` 通过。不能复现的手工改动不算完成。
+
+## 验证状态
+
+| 范围 | 如何验证 | 结果 |
+|---|---|---|
+| AOSP 源码树：锁定 manifest、LF overlay、6,410 个裁剪标记、143 个被修改的 AOSP 文件 | `tools/verify-aosp-tree.sh` 检查 B2 实际构建所用的树 | 全部 7 项 PASS（2026-12-25） |
+| Hyper-V 内核源码与构建 | 在空目录重新下载、按 Git tree 校验并完整构建 | 通过：配置与 `System.map` 与 B2 相同；`bzImage` 只在版本号与构建时间上不同。见 [交接记录](status.md#复现性维护--2026-12-25--通过) |
+| 打包工具与打包 | 空工具目录运行打包脚本，与 B2 验收包比较 | GRUB、initramfs、内核、ADB、DEX APK 逐字节相同；Android 分区与 userdata 相同 |
+| B2 完整验收（当前仓库状态） | 按 LF overlay 重建测试 APK，打包到独立目录，用独立 VM `WsaHyperVB2Repro` 冷启动验收 | 两次 `result=PASS`（2026-12-25）；第二次经 `Tee-Object` 管道运行，脚本自行退出且无残留 `adb` |
+| Cuttlefish host 包 | 重新下载并校验 | SHA-256 一致，解包内容与 A2 所用相同 |
+| **未验证** | 在一台全新机器上从头到尾执行全部步骤；在空 `out/` 上直接构建 Hyper-V 产品（B2 是在 A2 的 `out/` 上增量构建的） | 未验证 |
+
+## 约定
+
+- **[Windows 管理员]** 指提升权限的 PowerShell，当前目录为本仓库；**[WSL]** 指名为 `Ubuntu` 的 WSL 2 发行版中的 bash。`tools/probe-hyperv-b1.ps1` 固定调用 `wsl.exe -d Ubuntu`。
+- 本仓库可放在 Windows 盘上，WSL 通过 `/mnt/c/...` 运行其中的脚本；`.gitattributes` 保证脚本与 overlay 为 LF。下文用 `WSA_REPO` 表示仓库在 WSL 中的路径，例如：
+
+  ```bash
+  export WSA_REPO=/mnt/c/Users/<you>/source/repos/wsa
+  ```
+
+- 目录：AOSP 源码 `~/aosp/src`（必须在 WSL ext4，不能在 `/mnt/c`），日志 `~/aosp/logs`，内核源码与输出 `~/aosp/kernel`，用户级工具缓存 `~/.local/share/wsa`，Windows 侧产物 `C:\ProgramData\WsaHyperV\{B1,B2}`。
+- 本机的 WSL `/tmp` 是 15 GiB tmpfs；大体积构建或打包测试放在 `~/aosp/work`，不要放 `/tmp`。
+
+## 0. 宿主前提
+
+| 项目 | 已验证的配置 |
+|---|---|
+| Windows | Windows 11 x64，启用完整 Hyper-V，管理员权限；31.5 GiB 物理内存 |
+| WSL | Ubuntu 26.04 LTS x86_64，`/dev/kvm` 可用；WSL 可用空间 ≥ 500 GiB |
+| `%USERPROFILE%\.wslconfig` | `networkingMode=Mirrored`、`firewall=False`、`memory=30GB`、`swap=20GB`。这是机器配置，不写进构建脚本；15 GiB 时 Soong 分析会 OOM |
+| 网络 | 受限网络下使用 Windows 侧 HTTP 代理 `localhost:1080`；镜像网络模式下 WSL 也用 `localhost:1080` |
+
+修改 `.wslconfig` 后执行 `wsl --shutdown` 再重开 WSL。
+
+- **内存：** 先按当前分配构建并保留 OOM 或内存压力证据，再调高 WSL 内存；在交接记录中注明调整前后的值和复测结果。
+- **代理：** 默认 NAT 网络模式下，WSL 的 `localhost` 指向 WSL 自身，需要改用可达的 Windows 宿主地址，代理也必须监听该地址并限制访问范围。先确认端口提供的是 HTTP 还是 SOCKS5，再为当前会话设置代理，不写进构建脚本。
+- **KVM：** 编译不需要 KVM，只有运行 Cuttlefish 需要。WSL 没有可用的 `/dev/kvm` 时，可继续在 WSL 中编译，并改到另一台 Linux/KVM 主机运行 Cuttlefish；这种组合尚未验证。
+
+## 1. A1：宿主与构建环境
+
+**[Windows 管理员]** 检查 Hyper-V，并创建、启动、删除一个临时 Gen 2 VM：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\check-windows-host.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-hyperv-generation2.ps1
+```
+
+**[WSL]** 安装构建依赖并开放 KVM（`<user>` 为 WSL 用户名）：
+
+```bash
+sudo apt-get update
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y repo git curl python3 build-essential gperf zip unzip rsync
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y ninja-build git-lfs gnupg flex bison gperf m4 zlib1g-dev \
+  gcc-multilib g++-multilib libc6-dev-i386 lib32z1-dev libncurses-dev libx11-dev libgl1-mesa-dev \
+  libxml2-utils xsltproc fontconfig libssl-dev libelf-dev bc ccache gdisk e2fsprogs file
+sudo usermod -aG kvm <user>
+```
+
+重开 WSL 后检查（无代理时省略 `AOSP_PROXY`）：
+
+```bash
+AOSP_PROXY=http://localhost:1080 bash "$WSA_REPO/tools/check-wsl-build-env.sh"
+```
+
+内核构建需要的 libdw/pahole，以及打包需要的 GRUB、qemu-img、dosfstools、mtools，由脚本用 `apt-get download` 解包到 `~/.local/share/wsa`，不做系统安装。
+
+## 2. A1：同步并锁定 AOSP
+
+**[WSL]**
+
+```bash
+mkdir -p ~/aosp/src ~/aosp/logs && cd ~/aosp/src
+# 仅受限网络：代理只在当前会话设置
+export http_proxy=http://localhost:1080 https_proxy=http://localhost:1080
+export HTTP_PROXY=$http_proxy HTTPS_PROXY=$https_proxy
+# 经代理时 HTTP/2 连接不稳定，强制 HTTP/1.1
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.version GIT_CONFIG_VALUE_0=HTTP/1.1
+
+repo init --partial-clone --no-use-superproject \
+  -u https://android.googlesource.com/platform/manifest \
+  -b android-17.0.0_r2 --repo-branch=stable
+repo sync -c -j8
+```
+
+网络中断时降低并发续传（A1 实际依次使用过）：
+
+```bash
+repo sync -c -j2 --jobs-network=1 --retry-fetches=5
+repo sync -c -j1 --fail-fast --retry-fetches=10
+```
+
+确认源码完整，并与仓库锁定的 revision 一致：
+
+```bash
+GIT_NO_LAZY_FETCH=1 repo sync --local-only -c -j4 --fail-fast
+repo manifest -r -o /tmp/aosp-lock.xml
+cmp /tmp/aosp-lock.xml "$WSA_REPO/manifests/android-17.0.0_r2.lock.xml" && echo manifest-ok
+```
+
+预期 `manifest-ok`，锁定文件 SHA-256 为 `b8f54f6ecc2b72bbff2cc0a1295c6fd3763ea64aa267d46ffb926f32aaf09fee`。
+
+**大仓库停滞：** 若某个大型 prebuilt 的 smart-HTTP pack 反复停滞，可从同一 revision 的 Gitiles 归档解包到该项目工作树，再用 [seed-git-worktree-from-archive.py](../tools/seed-git-worktree-from-archive.py) 逐文件按 Git SHA-1 校验并写入对象库：
+
+```bash
+python3 "$WSA_REPO/tools/seed-git-worktree-from-archive.py" \
+  --git-dir .repo/projects/<project-path>.git --work-tree <project-path> --revision <commit>
+```
+
+A1 用它恢复了 `prebuilts/clang/host/linux-x86`（47,635 个文件，`HEAD` `f2a51799ed27862d57ebe4e6411f4d6b41f89dd7`）。
+
+## 3. 准备 AOSP 源码树
+
+在每次 `repo sync` 之后、每次修改 `aosp-overlays/` 或补丁脚本之后执行。四个脚本均可重复执行。
+
+**[WSL]**
+
+```bash
+export AOSP_SOURCE_ROOT=~/aosp/src
+bash "$WSA_REPO/tools/prune-aosp-for-runtime.sh"       # 可逆裁剪：6,410 个 .find-ignore
+bash "$WSA_REPO/tools/stage-aosp-overlays.sh"          # 复制产品、测试 APK 与 Microdroid overlay
+bash "$WSA_REPO/tools/apply-aosp-runtime-patches.sh"   # 幂等补丁；再次运行只输出 already applied
+bash "$WSA_REPO/tools/verify-aosp-tree.sh"             # 只读检查，必须全部 PASS
+```
+
+- **裁剪是已验证路径的一部分。** 未裁剪的完整模块图（16,716 个 `Android.bp`）在 A2 用到 50 GiB 以上内存并崩溃；补丁也是按裁剪后的模块图编写的。不裁剪的构建未验证。
+- 标记清单在 `out/.wsa-find-ignore-created`。删除 `out/` 或执行 `m clean` 后，重新运行裁剪脚本即可重建清单；`--unprune` 依赖该清单恢复完整扫描，`--list` 只打印将被标记的目录。
+- `verify-aosp-tree.sh` 依次确认：`repo manifest -r` 与锁定文件相同；`vendor/wsa` 与 `aosp-overlays/` 相同，且 `aosp-overlays/` 不含 CR；每个 `.find-ignore` 来自裁剪脚本或上游；每个被修改的 AOSP 文件都能由补丁脚本从原始 `HEAD` 逐字节重建，且项目内没有其他未跟踪文件。
+
+## 4. A2：Cuttlefish 对照
+
+**[WSL]** 构建 Cuttlefish 产品与测试 APK。A2 全量构建约 200,100 个 action；它同时生成后续步骤需要的宿主工具（如 `lz4`、`extract-ikconfig`）。
+
+```bash
+cd ~/aosp/src
+source build/envsetup.sh
+lunch aosp_cf_x86_64_only_phone-cp4a-userdebug
+GOMEMLIMIT=12GiB GOGC=50 GOMAXPROCS=2 m -j8 2>&1 | tee ~/aosp/logs/a2-build-userdebug.log
+m WsaDexProbe WsaNativeProbe WsaWebViewProbe
+```
+
+`GOMEMLIMIT/GOGC/GOMAXPROCS` 由补丁传入 Soong 的 `env -i` 子进程。若出现大量 swap，改用 `m -j4`（见故障表）。
+
+获取官方 `cuttlefish-base` 1.60.2（校验 SHA-256，只解包到用户目录），再启动：
+
+```bash
+AOSP_PROXY=http://localhost:1080 bash "$WSA_REPO/tools/fetch-cuttlefish-host.sh"
+AOSP_SOURCE_ROOT=~/aosp/src bash "$WSA_REPO/tools/launch-aosp-cuttlefish.sh"
+```
+
+A2 的验收通过 `0.0.0.0:6520` 上的 ADB 手工执行，关键命令：
+
+```bash
+adb=~/aosp/src/out/host/linux-x86/bin/adb
+product=~/aosp/src/out/target/product/vsoc_x86_64_only
+$adb -s 0.0.0.0:6520 shell getprop sys.boot_completed
+$adb -s 0.0.0.0:6520 shell getenforce
+for apk in WsaDexProbe WsaNativeProbe WsaWebViewProbe; do
+  $adb -s 0.0.0.0:6520 install -r "$product/system/app/$apk/$apk.apk"
+done
+$adb -s 0.0.0.0:6520 shell am start --display 0 -W -n org.wsa.probe.dex/.MainActivity
+$adb -s 0.0.0.0:6520 shell am start --display 2 -W -n org.wsa.probe.dex/.LockedActivity
+$adb -s 0.0.0.0:6520 shell wm size 800x600 -d 2
+$adb -s 0.0.0.0:6520 shell wm density 240 -d 2
+$adb -s 0.0.0.0:6520 shell input -d 2 text DISPLAY_TWO_FINAL
+$adb -s 0.0.0.0:6520 shell uiautomator dump /data/local/tmp/wsa-ui.xml
+```
+
+判定标准见 [验收手册](verification.md) 的 A2，实际结果见 [交接记录](status.md#a2--2026-12-24--通过)。
+
+## 5. B1：Hyper-V UEFI 到早期用户空间
+
+需要 A2 生成的 `out/host/linux-x86/bin/extract-ikconfig`，以及 Windows 自带的 `C:\Program Files\WSL\tools\kernel`。
+
+**[Windows 管理员]** 先释放 WSL 内存，否则 Hyper-V 可能以 `0x8007000E` 拒绝启动：
+
+```powershell
+wsl --shutdown
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-hyperv-b1.ps1
+```
+
+脚本先调用 WSL 中的 [build-hyperv-b1-artifacts.sh](../tools/build-hyperv-b1-artifacts.sh) 生成 GRUB、PID 1 与 initramfs，再创建 `WsaHyperVB1`。若构建产物后宿主内存不足，执行 `wsl --shutdown` 后加 `-SkipArtifactBuild` 重跑。脚本拒绝覆盖已存在的同名 VM 或 VHDX。预期 `C:\ProgramData\WsaHyperV\B1\b1-summary.txt` 中有 `result=PASS`，串口日志 `serial.log` 中有 `WSA_B1_RESULT=PASS`。
+
+## 6. B2：自编 AOSP 在 Hyper-V 上启动
+
+顺序固定：**内核 → 产品构建 → 测试 APK → 打包 → Windows 验收**。产品的 `BoardConfig.mk` 直接引用已暂存的内核；内核脚本又需要 A2 生成的 `lz4`。
+
+**[WSL]** 构建并暂存 Hyper-V 内核。源码按上游 commit `7db742ad9d16a7d148b90d8d776f0dcf046bd2c0` 的 Git tree 校验，而不是按归档字节：
+
+```bash
+AOSP_PROXY=http://localhost:1080 bash "$WSA_REPO/tools/build-hyperv-aosp-kernel.sh"
+```
+
+成功后输出 `kernel source verified: commit 7db742ad... tree 362bfcc9...`，并写入 `~/aosp/src/vendor/wsa/wsa_hyperv_x86_64/kernel/{kernel-6.18,kernel-config.txt,System.map,manifest.txt}`。
+
+**[WSL]** 构建 Hyper-V 产品与测试 APK：
+
+```bash
+cd ~/aosp/src
+source build/envsetup.sh
+lunch aosp_hyperv_x86_64-cp4a-userdebug
+export GOMEMLIMIT=8GiB GOGC=50 GOMAXPROCS=2
+m -j4 2>&1 | tee ~/aosp/logs/b2-build.log
+m WsaDexProbe WsaNativeProbe WsaWebViewProbe
+```
+
+`m -j4` 同时生成 Windows 版 `adb.exe` 与 `AdbWinApi.dll`，后续打包会使用它们。
+
+**[WSL]** 打包为两块 VHDX，并复制内核、GRUB、ADB 和 APK：
+
+```bash
+WSA_PACKAGE_OVERWRITE=1 bash "$WSA_REPO/tools/package-hyperv-aosp.sh"
+```
+
+默认输出到 `/mnt/c/ProgramData/WsaHyperV/B2`，脚本最后会对 `SHA256SUMS` 执行一次 `sha256sum -c`。
+
+**[Windows 管理员]** 冷启动验收。脚本要求 `WsaHyperVB2` 不存在、空闲内存不少于 6 GiB，并先校验 `SHA256SUMS`：
+
+```powershell
+wsl --shutdown
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-hyperv-b2.ps1 -BootTimeoutSeconds 420 -AdbTimeoutSeconds 240
+```
+
+预期 `C:\ProgramData\WsaHyperV\B2\b2-summary.txt` 中有 `result=PASS`。完成后 VM 处于关闭状态并保留，可用于日常启动。脚本结束时会停止它自己启动的 ADB 服务；运行前已在监听 5037 端口的 ADB 服务不受影响。
+
+**不影响日常 VM 的验收。** 已有 `WsaHyperVB2` 且要保留其数据时，打包到另一个目录并使用另一个 VM 名称；`-Cleanup` 会在结束后删除该 VM，但保留 VHDX 和日志：
+
+```bash
+# [WSL]
+OUTPUT_DIRECTORY=/mnt/c/ProgramData/WsaHyperV/B2-repro WSA_PACKAGE_OVERWRITE=1 \
+  bash "$WSA_REPO/tools/package-hyperv-aosp.sh"
+```
+
+```powershell
+# [Windows 管理员]
+wsl --shutdown
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-hyperv-b2.ps1 `
+  -VmName WsaHyperVB2Repro -WorkRoot C:\ProgramData\WsaHyperV\B2-repro -Cleanup
+```
+
+验收结束后可删除 `B2-repro` 中已启动过的 VHDX，只保留 `b2-summary.txt`、`serial.log`、`adb-validation.log`、`network-validation.log` 和截图。
+
+## 7. 日常启动与连接
+
+**[Windows 管理员]** 在 Hyper-V 管理器中启动 `WsaHyperVB2`，或执行：
+
+```powershell
+Start-VM -Name WsaHyperVB2
+```
+
+VMConnect 窗口只显示 Hyper-V 标志属于正常现象；当前构建的 Android 不在 VMConnect 控制台上绘制画面。用 ADB 判断是否启动完成（启动后约 1–2 分钟）：
+
+```powershell
+$adb = 'C:\ProgramData\WsaHyperV\B2\host-tools\adb.exe'
+$adapter = Get-VMNetworkAdapter -VMName WsaHyperVB2 | Where-Object SwitchName -eq 'Default Switch' | Select-Object -First 1
+$mac = ($adapter.MacAddress -replace '[-:]', '').ToUpperInvariant()
+$ip = (Get-NetNeighbor -InterfaceAlias 'vEthernet (Default Switch)' -AddressFamily IPv4 |
+    Where-Object { ($_.LinkLayerAddress -replace '[-:]', '').ToUpperInvariant() -eq $mac } |
+    Select-Object -First 1).IPAddress
+& $adb start-server
+& $adb connect "${ip}:5555"
+& $adb -s "${ip}:5555" shell getprop sys.boot_completed   # 预期 1
+& $adb -s "${ip}:5555" shell getenforce                   # 预期 Enforcing
+```
+
+查看画面时先在来宾截图再拉取，不要用 PowerShell 重定向二进制输出：
+
+```powershell
+& $adb -s "${ip}:5555" shell screencap -p /data/local/tmp/screen.png
+& $adb -s "${ip}:5555" pull /data/local/tmp/screen.png .
+```
+
+## 8. 迭代：改了什么，就重跑什么
+
+| 改动 | 重新执行 |
+|---|---|
+| `aosp-overlays/`（产品 mk、BoardConfig、init、fstab、sepolicy、测试 APK） | 第 3 节 → `m -j4`（必要时加探针 APK）→ 打包 → B2 验收 |
+| `tools/apply-aosp-runtime-patches.sh` | 第 3 节 → `m -j4` → 打包 → B2 验收 |
+| 从产品中移除包或文件 | 构建前先执行 `m installclean`；构建后检查 `installed-files.txt` 与最终镜像，避免陈旧文件被重新打包 |
+| 内核配置（`build-hyperv-aosp-kernel.sh`） | 内核 → `m -j4` → 打包 → B2 验收 |
+| 分区、GRUB 或内核命令行（`package-hyperv-aosp.sh`） | 打包 → B2 验收 |
+| Windows 验收脚本 | B2 验收 |
+| `repo sync` 或更换源码标签 | 第 2 节重新生成并提交锁定 manifest → 第 3 节 → A2 与 B2 全量重建及全部验收 |
+
+重新验收前删除旧 VM（`Remove-VM` 不删除 VHDX 文件）：
+
+```powershell
+Stop-VM -Name WsaHyperVB2 -TurnOff -Force -ErrorAction SilentlyContinue
+Remove-VM -Name WsaHyperVB2 -Force
+```
+
+- VHDX 被启动过一次后就会写入 FRP、metadata 和 userdata，不再与 `SHA256SUMS` 一致；冷启动验收前必须重新打包。重新打包到 `B2` 会覆盖日常使用的数据盘；需要保留时用第 6 节的独立目录与独立 VM 验收。
+- 提交前运行 `tools/verify-aosp-tree.sh`，并在 [交接记录](status.md) 追加实际命令、结果和证据位置。
+
+## 9. 产物的可重复性边界
+
+| 产物 | 相同输入重复生成时 |
+|---|---|
+| Android 分区（system、product、system_ext、vendor、各 dlkm、ODM、misc、FRP）与 userdata | 逐字节相同 |
+| `BOOTX64.EFI`、`grub.cfg`、`initramfs.cpio`、`vmlinuz`、`adb.exe`、APK | 逐字节相同（与 B2 验收包一致） |
+| VHDX 文件、ESP、`sda10` metadata 分区、GPT 头部 | 每次不同：包含 FAT 卷 ID、ext4 UUID、GPT GUID 等随机或时间值 |
+| 内核源码 Gitiles 归档 | 每次下载字节不同（文件 mtime 为生成时间），内容相同；因此按 Git tree 校验 |
+| 内核 `bzImage` | 配置与 `System.map` 相同；镜像字节不同，因为版本横幅包含构建序号（`.version`）、构建时间和 `user@host` |
+| 测试 APK | 取决于 overlay 文件的行尾。B2 首次验收时 Windows 工作副本中的 12 个 overlay 文件为 CRLF，因此当时的 Native/WebView APK 与现在由 LF 源码生成的不同；DEX APK 相同。当前 LF 状态已重新通过 B2 验收 |
+| 用户级工具 | 未锁定版本，取 Ubuntu 26.04 仓库当前版本。已验证版本：GRUB `2.14-2ubuntu2.1`（`grub-efi-amd64-bin` `2.14-2ubuntu1`）、qemu-utils `1:10.2.1+ds-1ubuntu3.4`、dosfstools `4.2-1.2build1`、mtools `4.0.49-1`、libdw `0.194-4`、pahole `1.31-2ubuntu1` |
+
+判断是否一致时，比较 `SHA256SUMS` 中的非 VHDX 项以及 `manifest.txt` 的 `system_sha256` / `vendor_sha256`，不要直接比较 VHDX 哈希。
+
+## 10. 故障与经验
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `repo sync` 卡在大型 pack，或代理连接中断 | 经代理的长连接不稳定 | 强制 HTTP/1.1、降低并发；仍失败时用归档恢复工具（第 2 节） |
+| Soong 分析阶段被 OOM 杀死 | 未裁剪模块图需要 50 GiB 以上内存 | 裁剪；将 WSL 调整到 30 GB 内存 / 20 GB swap；设置 `GOMEMLIMIT` |
+| `-j8` 下大量 swap、R8 长时间不推进 | 8 个 Java/R8 进程约 22 GiB RSS，加上 Siso 后耗尽内存 | B2 使用 `-j4`；`-j2` 不 swap 但明显更慢 |
+| Hyper-V 启动报 `0x8007000E` | WSL 占用宿主内存 | 执行 `wsl --shutdown` 后重试 |
+| VMConnect 只显示 Hyper-V 标志 | Android 不向该控制台输出画面 | 用 ADB 的 `sys.boot_completed` 和截图判断 |
+| 来宾访问宿主 vEthernet/WLAN 地址的 HTTP 超时 | 本机 Default Switch/HNS 拓扑；临时防火墙规则无效 | 网络探针默认使用宿主默认路由下一跳；可用 `-NetworkProbeUrl` 覆盖 |
+| PowerShell 5.1 下 `adb connect IP` 被合成一个参数 | `ValueFromRemainingArguments` 合并逗号列表 | 以真实 `string[]` 传参，读取退出码和 stderr |
+| 重启时 `adb reboot` 返回 `255` | 传输连接按预期断开 | 以重连后的 `get-state` 与 `sys.boot_completed` 判定 |
+| SurfaceFlinger 反复重启，报 `gralloc-mapper is missing` | 删除上游 graphics sepolicy 时丢失 `same_process_hal_file` 标签 | 保留 Hyper-V 产品中的 HWC/minigbm 标签，并将 `card0` 标为 `gpu_device` |
+| `media.swcodec` 在 `C2AllocatorIon::setUsageMapper` 崩溃 | 缺少 `/dev/dma_heap/system`，回退到不存在的 `/dev/ion` | 内核内置 `DMABUF_HEAPS_SYSTEM` |
+| BootControl HAL 失败 | FRP 与 misc 共用分区 | FRP 使用独立分区 `sda12` |
+| 已删除的 APK/APEX 仍在镜像中 | `out/` 中残留旧安装文件 | 执行 `m installclean`，并核对最终镜像 |
+| 内核源码校验失败 | 源码被修改或归档损坏 | 删除缓存归档与源码目录后重新运行内核脚本 |
+| 从 `/mnt/c` 运行脚本时报 `$'\r'` | 脚本被检出为 CRLF | 依靠 `.gitattributes`；不要关闭仓库的 LF 规则 |
+| `verify-aosp-tree.sh` 报 `aosp-overlays/ contains CR line endings`，或 APK 哈希与上次不同 | `aosp-overlays/` 在 Windows 工作副本中变成 CRLF，再被 rsync 进 AOSP。`.gitattributes` 只在检出时转换，不会改写已在工作副本中、由 Windows 编辑器写成 CRLF 的文件 | 用 `git ls-files --eol aosp-overlays` 检查，`w/` 列必须为 `lf`；转换为 LF 后重新暂存 overlay 并重建。不要用 PowerShell `Out-String` 判断行尾，它会自行加 CR |
+| 以 `\| Tee-Object` 等管道运行 B2 探针时，脚本已写出结果但外层命令不返回 | `adb start-server` 留下的 `adb fork-server` 继承了输出句柄 | 探针现在会在结束时停止自己启动的 ADB 服务；旧版本需按 PID 停止残留的 `adb.exe` |
+| 内核脚本报归档 SHA-256 不符 | 旧版脚本按归档字节校验，而 Gitiles 每次重新生成归档 | 使用当前脚本，按上游 commit 的 Git tree 校验 |

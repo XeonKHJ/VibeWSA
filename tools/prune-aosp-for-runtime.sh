@@ -2,16 +2,19 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: AOSP_SOURCE_ROOT=/path/to/aosp $0 [--unprune]" >&2
+  echo "usage: AOSP_SOURCE_ROOT=/path/to/aosp $0 [--unprune|--list]" >&2
+  echo "  --list  print the directories prune would mark, without changing the tree" >&2
 }
 
 mode="prune"
-if [[ $# -gt 1 || $# -eq 1 && "$1" != "--unprune" ]]; then
+if [[ $# -gt 1 || $# -eq 1 && "$1" != "--unprune" && "$1" != "--list" ]]; then
   usage
   exit 2
 fi
 if [[ ${1:-} == "--unprune" ]]; then
   mode="unprune"
+elif [[ ${1:-} == "--list" ]]; then
+  mode="list"
 fi
 
 aosp_root="${AOSP_SOURCE_ROOT:-/home/$USER/aosp/src}"
@@ -312,8 +315,10 @@ if [[ "$mode" == "unprune" ]]; then
   exit
 fi
 
-mkdir -p "$aosp_root/out"
-touch "$marker_list"
+if [[ "$mode" == "prune" ]]; then
+  mkdir -p "$aosp_root/out"
+  touch "$marker_list"
+fi
 
 add_marker() {
   local relative="$1"
@@ -326,7 +331,17 @@ add_marker() {
   local directory="$aosp_root/$relative"
   local marker="$directory/.find-ignore"
   [[ -d "$directory" ]] || return
+  if [[ "$mode" == "list" ]]; then
+    printf '%s\n' "$relative"
+    return
+  fi
   if [[ -e "$marker" ]]; then
+    # Re-record markers created by an earlier run (for example after out/ was
+    # deleted), but never claim an upstream-tracked .find-ignore.
+    if [[ ! -s "$marker" ]] &&
+       ! git -C "$directory" ls-files --error-unmatch .find-ignore >/dev/null 2>&1; then
+      printf '%s\n' "$relative" >> "$marker_list"
+    fi
     return
   fi
   : > "$marker"
@@ -361,6 +376,8 @@ done < <(
       \) \
     -printf '%P\0'
 )
+
+[[ "$mode" == "list" ]] && exit 0
 
 sort -u -o "$marker_list" "$marker_list"
 created="$(wc -l < "$marker_list")"

@@ -7,40 +7,13 @@
 - [x] **A1：准备环境、固定源码。** WSL、KVM、Hyper-V、`android-17.0.0_r2` 同步及 revision manifest 已通过；构建选择为 `aosp_cf_x86_64_only_phone-cp4a-userdebug`。证据见 [交接记录](status.md#a1--2026-12-23--通过)。
 - [x] **A2：自编 Cuttlefish 和窗口行为探针。** `aosp_cf_x86_64_only_phone-cp4a-userdebug` 严格构建、Cuttlefish 启动、双显示器独立 task、真实配置回调、输入隔离、锁竖屏、纯 DEX、x86_64 JNI 与 WebView 均已通过；官方 host package 混合启动流程由仓库脚本固化。证据见 [交接记录](status.md#a2--2026-12-24--通过)。
 
-A2 已提供 [测试夹具](../aosp-overlays/wsa-tests/README.md)。若 WSL 内存不足以解析未裁剪的全量 AOSP 模块图，只使用 `tools/prune-aosp-for-runtime.sh` 添加可逆的 `.find-ignore`，先排除 CTS、平台测试、测试目录和汽车专用构建配置；保留 Android 运行时、Framework 与虚拟设备生产代码。执行脚本的 `--unprune` 可恢复全量扫描。
+A2 已提供 [测试夹具](../aosp-overlays/wsa-tests/README.md)。未裁剪的全量 AOSP 模块图在 30 GiB WSL 中无法完成分析，因此 A2 与 B2 的已验证构建都先运行 `tools/prune-aosp-for-runtime.sh`，添加可逆的 `.find-ignore`，排除 CTS、平台测试、测试目录和汽车专用构建配置；Android 运行时、Framework 与虚拟设备生产代码保持不变。执行脚本的 `--unprune` 可恢复全量扫描。
 
 ### 环境准备
 
-- **WSL 2 构建：** 使用 x86_64 Linux 发行版；把源码和 `out` 放在 WSL 的 Linux 文件系统（例如家目录），不要放在挂载的 Windows 盘上。编译不需要 KVM；运行 Cuttlefish 前要检查当前 Linux 环境的 `/dev/kvm` 是否可用、构建账号是否有权限。WSL 不满足时，可继续在 WSL 编译，改用另一台可用 KVM 的 Linux 主机运行 Cuttlefish。
-- **构建内存：** 先以 WSL 当前分配运行并保留 OOM 或内存压力证据；若构建因内存不足失败，可提高 Windows 用户目录下 `.wslconfig` 的 WSL 2 内存上限，执行 `wsl --shutdown` 后再构建。调整值是机器配置，不写进仓库构建脚本；在交接记录中注明调整前后分配和复测结果。
-- **源码访问：** Google 等外网服务访问受限时，可使用 Windows 宿主上的 `localhost:1080` 代理。WSL 2 镜像网络模式可先试 `localhost:1080`；默认 NAT 模式下，WSL 的 `localhost` 指向 WSL 自身，需使用实际可达的 Windows 宿主地址，且代理必须监听该地址并限制访问范围。先确认端口提供的是 HTTP 还是 SOCKS5，再为当前会话配置相应代理，验证能访问 `android.googlesource.com` 后同步。
+宿主前提、依赖安装、源码同步、源码树准备及各任务的构建与验收命令，按顺序写在 [复现手册](reproduce.md)。新环境从该手册第 0 节开始；完成第 3 节后，`tools/verify-aosp-tree.sh` 必须全部通过。
 
-在当前环境先运行仓库检查：
-
-```powershell
-# Windows 提升权限终端
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\check-windows-host.ps1
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-hyperv-generation2.ps1
-```
-
-```bash
-# WSL；AOSP_PROXY 只在当前会话设置，不写入构建脚本
-AOSP_PROXY=http://localhost:1080 bash tools/check-wsl-build-env.sh
-```
-
-在 WSL 或其他 Linux 构建环境的空源码目录开始：
-
-```bash
-repo init --partial-clone -u https://android.googlesource.com/platform/manifest -b android-17.0.0_r2
-repo sync -c -j8
-repo manifest -r -o aosp-manifest.lock.xml
-source build/envsetup.sh
-# 确定该标签存在的 release config 后再执行：
-# lunch aosp_cf_x86_64_only_phone <release-config> userdebug
-# m
-```
-
-仓库只维护项目自己的产品配置、镜像工具、宿主代码和测试夹具；AOSP 源码在独立构建目录同步。第一次成功构建后，将实际选用的 release config 写入交接记录，不靠猜测固定它。
+仓库只维护项目自己的产品配置、AOSP 补丁脚本、镜像工具、宿主代码和测试夹具；AOSP 源码在独立构建目录同步，并以 [锁定 manifest](../manifests/android-17.0.0_r2.lock.xml) 核对。
 
 ## B. Hyper-V 启动与 APK 基线
 

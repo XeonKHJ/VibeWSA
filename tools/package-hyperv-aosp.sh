@@ -9,6 +9,9 @@ Packages aosp_hyperv_x86_64 into two Hyper-V VHDX disks:
   - system VHDX: EFI System Partition + physical Android partitions
   - data VHDX: independent userdata
 
+GRUB, qemu-img, dosfstools and mtools are extracted from Ubuntu packages into
+user-local directories on first use; nothing is installed system-wide.
+
 Optional environment:
   AOSP_SOURCE_ROOT
   OUTPUT_DIRECTORY
@@ -72,45 +75,55 @@ for required in \
   }
 done
 
-[[ -x "$grub_mkimage" && -d "$grub_modules" ]] || {
-  echo "GRUB EFI tools are missing below $grub_root" >&2
-  exit 1
-}
-[[ -x "$qemu_img" ]] || {
-  echo "Local qemu-img is missing below $qemu_root" >&2
-  exit 1
-}
 command -v sgdisk >/dev/null 2>&1 || {
-  echo "sgdisk is required to create GPT layouts" >&2
+  echo "sgdisk is required to create GPT layouts (Ubuntu package gdisk)" >&2
   exit 1
 }
 command -v mkfs.ext4 >/dev/null 2>&1 || {
-  echo "mkfs.ext4 is required to initialize metadata" >&2
+  echo "mkfs.ext4 is required to initialize metadata (Ubuntu package e2fsprogs)" >&2
   exit 1
 }
 
+# ensure_deb_tool EXTRACT_ROOT DEB_DIRECTORY EXECUTABLE PACKAGE...
 ensure_deb_tool() {
-  local package="$1"
-  local root="$2"
+  local root="$1"
+  local debs="$2"
   local executable="$3"
+  shift 3
   if [[ -x "$executable" ]]; then
     return
   fi
-  mkdir -p "$root/debs" "$root"
+  mkdir -p "$debs" "$root"
   (
-    cd "$root/debs"
-    apt-get download "$package"
+    cd "$debs"
+    apt-get download "$@"
   )
-  find "$root/debs" -maxdepth 1 -type f -name '*.deb' \
+  find "$debs" -maxdepth 1 -type f -name '*.deb' \
     -exec dpkg-deb -x {} "$root" \;
   [[ -x "$executable" ]] || {
-    echo "Failed to prepare local tool package $package below $root" >&2
+    echo "Failed to prepare local tool packages $* below $root" >&2
     exit 1
   }
 }
 
-ensure_deb_tool dosfstools "$fat_root" "$mkfs_fat"
-ensure_deb_tool mtools "$mtools_root" "$mcopy"
+ensure_deb_tool "$grub_root" "$(dirname "$grub_root")/debs" "$grub_mkimage" \
+  grub-common grub2-common grub-efi-amd64-bin
+[[ -d "$grub_modules" ]] || {
+  echo "GRUB EFI modules are missing below $grub_root" >&2
+  exit 1
+}
+ensure_deb_tool "$qemu_root" "$(dirname "$qemu_root")/debs" "$qemu_img" \
+  qemu-utils libaio1t64 liburing2 libnuma1
+missing_qemu_libs="$(
+  env LD_LIBRARY_PATH="$qemu_lib" ldd "$qemu_img" | grep 'not found' || true
+)"
+[[ -z "$missing_qemu_libs" ]] || {
+  echo "Local qemu-img is missing shared libraries:" >&2
+  echo "$missing_qemu_libs" >&2
+  exit 1
+}
+ensure_deb_tool "$fat_root" "$fat_root/debs" "$mkfs_fat" dosfstools
+ensure_deb_tool "$mtools_root" "$mtools_root/debs" "$mcopy" mtools
 [[ -x "$mmd" ]] || {
   echo "mmd is missing from $mtools_root" >&2
   exit 1

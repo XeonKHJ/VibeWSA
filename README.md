@@ -7,6 +7,7 @@
 | 文档 | 用途 |
 |---|---|
 | [AGENTS.md](AGENTS.md) | 人和编码代理的工作入口、范围与完成规则 |
+| [复现手册](docs/reproduce.md) | 从空机器复现当前进度的命令顺序、日常启动、迭代与故障处理 |
 | [架构](docs/architecture.md) | 组件边界、窗口契约和技术决策 |
 | [实施计划](docs/implementation.md) | 从构建基线到 Hyper-V 和多窗口的任务队列 |
 | [验收手册](docs/verification.md) | 验收步骤、判定标准和证据清单 |

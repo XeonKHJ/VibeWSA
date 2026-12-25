@@ -19,7 +19,7 @@ $serialErrorPath = Join-Path $resolvedWorkRoot 'serial-reader.stderr.log'
 $summaryPath = Join-Path $resolvedWorkRoot 'b2-summary.txt'
 $adbLogPath = Join-Path $resolvedWorkRoot 'adb-validation.log'
 $networkLogPath = Join-Path $resolvedWorkRoot 'network-validation.log'
-$pipePath = '\\.\pipe\WsaHyperVB2Com1'
+$pipePath = "\\.\pipe\${VmName}Com1"
 $readerScript = Join-Path $PSScriptRoot 'read-hyperv-com1.ps1'
 $readerProcess = $null
 $vmCreated = $false
@@ -365,6 +365,12 @@ if (Get-VM -Name $VmName -ErrorAction SilentlyContinue) {
     throw "VM '$VmName' already exists; refusing to replace it"
 }
 
+# adb start-server leaves a daemon that inherits this process's output handles;
+# stop it at the end unless it was already running before the probe.
+$adbServerWasListening = [bool](
+    Get-NetTCPConnection -LocalPort 5037 -State Listen -ErrorAction SilentlyContinue
+)
+
 New-Item -ItemType Directory -Path $resolvedWorkRoot -Force | Out-Null
 Set-Content -LiteralPath $adbLogPath -Value '' -Encoding utf8
 Set-Content -LiteralPath $networkLogPath -Value '' -Encoding utf8
@@ -617,6 +623,9 @@ try {
 } finally {
     if ($null -ne $readerProcess -and -not $readerProcess.HasExited) {
         Stop-Process -Id $readerProcess.Id -Force
+    }
+    if (-not $adbServerWasListening) {
+        Invoke-AdbProbe -ArgumentList @('kill-server') | Out-Null
     }
     $existing = Get-VM -Name $VmName -ErrorAction SilentlyContinue
     if ($null -ne $existing -and $existing.State -ne 'Off') {

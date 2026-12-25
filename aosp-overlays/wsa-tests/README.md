@@ -31,4 +31,4 @@ Hyper-V B2 使用 `aosp_hyperv_x86_64-cp4a-userdebug`；探针仍通过 adb 安�
 AOSP_SOURCE_ROOT="$HOME/aosp/src" bash tools/launch-aosp-cuttlefish.sh
 ```
 
-启动器要求预先校验并解压的 `cuttlefish-base` 1.60.2；会组合 AOSP `run_cvd`/`assemble_cvd` 与包中迁移出的宿主二进制。A2 的命令和结果见 [交接记录](../../docs/status.md#a2--2026-12-24--通过)。
+启动器要求预先校验并解压的 `cuttlefish-base` 1.60.2，可用 `AOSP_PROXY=http://localhost:1080 bash tools/fetch-cuttlefish-host.sh` 获取；会组合 AOSP `run_cvd`/`assemble_cvd` 与包中迁移出的宿主二进制。完整顺序见 [复现手册](../../docs/reproduce.md#4-a2cuttlefish-对照)，A2 的命令和结果见 [交接记录](../../docs/status.md#a2--2026-12-24--通过)。
