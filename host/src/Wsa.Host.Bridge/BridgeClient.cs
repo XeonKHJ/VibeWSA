@@ -1,0 +1,245 @@
+using System.Buffers.Binary;
+using System.Diagnostics;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json.Nodes;
+
+namespace Wsa.Host.Bridge;
+
+/// <summary>Host side of one bridge control connection (docs/protocol.md).</summary>
+public sealed class BridgeClient : IDisposable
+{
+    private readonly Socket socket;
+    private uint nextRequestId = 1;
+
+    private BridgeClient(Socket socket)
+    {
+        this.socket = socket;
+    }
+
+    /// <summary>Session id returned by the last successful Hello.</summary>
+    public string? SessionId { get; private set; }
+
+    /// <summary>Connects once; fails after <paramref name="connectTimeout"/> if nothing listens.</summary>
+    public static BridgeClient Connect(Guid vmId, TimeSpan connectTimeout, uint port = BridgeProtocol.VsockPort)
+    {
+        var socket = new Socket(
+            HyperVSocketEndPoint.HyperVAddressFamily,
+            SocketType.Stream,
+            HyperVSocketEndPoint.HyperVRawProtocol);
+        try
+        {
+            socket.SetSocketOption(
+                HyperVSocketEndPoint.HyperVRawOptionLevel,
+                HyperVSocketEndPoint.ConnectTimeoutOption,
+                (int)connectTimeout.TotalMilliseconds);
+            socket.Connect(new HyperVSocketEndPoint(vmId, HyperVSocketEndPoint.ServiceIdForVsockPort(port)));
+            return new BridgeClient(socket);
+        }
+        catch
+        {
+            socket.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>Retries <see cref="Connect"/> until the guest listens or <paramref name="total"/> elapses.</summary>
+    public static BridgeClient ConnectWithRetry(Guid vmId, TimeSpan total, Action<string>? log = null)
+    {
+        var watch = Stopwatch.StartNew();
+        var attempts = 0;
+        while (true)
+        {
+            attempts++;
+            try
+            {
+                var client = Connect(vmId, TimeSpan.FromSeconds(3));
+                log?.Invoke($"connected after {attempts} attempt(s), {watch.Elapsed.TotalSeconds:F1}s");
+                return client;
+            }
+            catch (SocketException e) when (watch.Elapsed < total &&
+                e.SocketErrorCode is SocketError.TimedOut or SocketError.ConnectionRefused
+                    or SocketError.ConnectionReset or SocketError.HostUnreachable or SocketError.NetworkUnreachable)
+            {
+                Thread.Sleep(1000);
+            }
+        }
+    }
+
+    public JsonObject Hello(int major = BridgeProtocol.Major, int minor = BridgeProtocol.Minor, string client = "wsa-hostctl")
+    {
+        var response = Request(
+            BridgeProtocol.Hello,
+            new JsonObject { ["major"] = major, ["minor"] = minor, ["client"] = client },
+            BridgeProtocol.RequestTimeout);
+        SessionId = (string?)response["sessionId"];
+        return response;
+    }
+
+    public void Ping() => Request(BridgeProtocol.Ping, null, BridgeProtocol.RequestTimeout);
+
+    /// <summary>Streams an APK and waits for PackageInstaller's result.</summary>
+    public JsonObject Install(string apkPath, string packageName, string? sha256Override = null)
+    {
+        var bytes = File.ReadAllBytes(apkPath);
+        var sha256 = sha256Override ?? Convert.ToHexStringLower(SHA256.HashData(bytes));
+        var requestId = NextRequestId();
+        Exchange(
+            BridgeProtocol.InstallBegin,
+            requestId,
+            Json(new JsonObject { ["packageName"] = packageName, ["size"] = bytes.LongLength, ["sha256"] = sha256 }),
+            BridgeProtocol.RequestTimeout);
+        for (var offset = 0; offset < bytes.Length; offset += BridgeProtocol.MaxData)
+        {
+            var count = Math.Min(BridgeProtocol.MaxData, bytes.Length - offset);
+            SendFrame(BridgeProtocol.InstallData, requestId, bytes.AsSpan(offset, count));
+        }
+
+        return Exchange(BridgeProtocol.InstallCommit, requestId, Json(new JsonObject()), BridgeProtocol.InstallCommitTimeout);
+    }
+
+    public JsonObject OpenApp(long windowId, string packageName, string? activity = null)
+    {
+        var payload = new JsonObject { ["windowId"] = windowId, ["packageName"] = packageName };
+        if (activity is not null)
+        {
+            payload["activity"] = activity;
+        }
+
+        return Request(BridgeProtocol.OpenApp, payload, BridgeProtocol.RequestTimeout);
+    }
+
+    public JsonObject CloseWindow(long windowId) =>
+        Request(BridgeProtocol.CloseWindow, new JsonObject { ["windowId"] = windowId }, BridgeProtocol.RequestTimeout);
+
+    /// <summary>Sends a JSON request and returns the matching response payload.</summary>
+    public JsonObject Request(ushort type, JsonObject? payload, TimeSpan timeout) =>
+        Exchange(type, NextRequestId(), payload is null ? [] : Json(payload), timeout);
+
+    /// <summary>Writes one frame. <paramref name="declaredLength"/> lets tests lie about the payload size.</summary>
+    public void SendFrame(ushort type, uint requestId, ReadOnlySpan<byte> payload, uint? declaredLength = null, uint magic = BridgeProtocol.Magic)
+    {
+        Span<byte> header = stackalloc byte[BridgeProtocol.HeaderSize];
+        BinaryPrimitives.WriteUInt32LittleEndian(header, magic);
+        BinaryPrimitives.WriteUInt16LittleEndian(header[4..], type);
+        BinaryPrimitives.WriteUInt16LittleEndian(header[6..], 0);
+        BinaryPrimitives.WriteUInt32LittleEndian(header[8..], requestId);
+        BinaryPrimitives.WriteUInt32LittleEndian(header[12..], declaredLength ?? (uint)payload.Length);
+        socket.Send(header);
+        if (!payload.IsEmpty)
+        {
+            socket.Send(payload);
+        }
+    }
+
+    /// <summary>Reads one frame; returns null when the guest closed the connection between frames.</summary>
+    public BridgeFrame? ReadFrame(TimeSpan timeout)
+    {
+        socket.ReceiveTimeout = (int)timeout.TotalMilliseconds;
+        var header = new byte[BridgeProtocol.HeaderSize];
+        if (!ReceiveExactly(header, allowEof: true))
+        {
+            return null;
+        }
+
+        if (BinaryPrimitives.ReadUInt32LittleEndian(header) != BridgeProtocol.Magic)
+        {
+            throw new InvalidDataException("guest sent a frame with a bad magic value");
+        }
+
+        var type = BinaryPrimitives.ReadUInt16LittleEndian(header.AsSpan(4));
+        var requestId = BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(8));
+        var length = BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(12));
+        if (length > BridgeProtocol.MaxData)
+        {
+            throw new InvalidDataException($"guest frame length {length} exceeds the limit");
+        }
+
+        var payload = new byte[length];
+        ReceiveExactly(payload, allowEof: false);
+        return new BridgeFrame(type, requestId, payload);
+    }
+
+    public uint NextRequestId() => nextRequestId++;
+
+    public void Dispose() => socket.Dispose();
+
+    private JsonObject Exchange(ushort type, uint requestId, byte[] payload, TimeSpan timeout)
+    {
+        SendFrame(type, requestId, payload);
+        var deadline = Stopwatch.StartNew();
+        while (true)
+        {
+            var remaining = timeout - deadline.Elapsed;
+            if (remaining <= TimeSpan.Zero)
+            {
+                throw new TimeoutException($"no response to request {requestId} within {timeout.TotalSeconds}s");
+            }
+
+            var frame = ReadFrame(remaining) ?? throw new BridgeClosedException("guest closed the connection");
+            if (frame.Type == BridgeProtocol.Error)
+            {
+                var error = ParseJson(frame.Payload);
+                if (frame.RequestId == requestId || (bool?)error["fatal"] == true)
+                {
+                    throw new BridgeErrorException(frame.RequestId, error);
+                }
+
+                continue;
+            }
+
+            if (frame.RequestId != requestId)
+            {
+                continue;
+            }
+
+            if (frame.Type != (BridgeProtocol.Response | type))
+            {
+                throw new InvalidDataException($"unexpected response type 0x{frame.Type:x4} for request type 0x{type:x4}");
+            }
+
+            return ParseJson(frame.Payload);
+        }
+    }
+
+    private bool ReceiveExactly(byte[] buffer, bool allowEof)
+    {
+        var offset = 0;
+        while (offset < buffer.Length)
+        {
+            int count;
+            try
+            {
+                count = socket.Receive(buffer, offset, buffer.Length - offset, SocketFlags.None);
+            }
+            catch (SocketException e) when (e.SocketErrorCode == SocketError.TimedOut)
+            {
+                throw new TimeoutException("timed out waiting for the guest", e);
+            }
+            catch (SocketException e) when (e.SocketErrorCode is SocketError.ConnectionReset or SocketError.ConnectionAborted)
+            {
+                throw new BridgeClosedException($"connection reset: {e.SocketErrorCode}");
+            }
+
+            if (count == 0)
+            {
+                if (offset == 0 && allowEof)
+                {
+                    return false;
+                }
+
+                throw new BridgeClosedException("guest closed the connection inside a frame");
+            }
+
+            offset += count;
+        }
+
+        return true;
+    }
+
+    private static byte[] Json(JsonObject value) => Encoding.UTF8.GetBytes(value.ToJsonString());
+
+    private static JsonObject ParseJson(byte[] payload) =>
+        payload.Length == 0 ? [] : JsonNode.Parse(payload)?.AsObject() ?? [];
+}

@@ -1,0 +1,96 @@
+using System.Text.Json.Nodes;
+using Wsa.Host.Bridge;
+using Wsa.Host.Control;
+
+const string Usage = """
+    usage: wsa-hostctl <command> --vm-id <guid> [options]
+
+    commands (each opens its own session; window mappings end with the connection):
+      hello                                     handshake and print the session
+      ping                                      handshake, then Ping
+      install --apk <path> --package <name>     stream an APK to PackageInstaller
+      open --window <id> --package <name> [--activity <name>]
+      c1-acceptance --apk <path> --package <name> [--wait-seconds <n>]
+                                                run the C1 acceptance sequence
+
+    options:
+      --wait-seconds <n>   keep retrying the connection for n seconds (default 5)
+    """;
+
+try
+{
+    if (args.Length == 0 || args[0] is "-h" or "--help")
+    {
+        Console.WriteLine(Usage);
+        return 2;
+    }
+
+    var command = args[0];
+    var options = ParseOptions(args.AsSpan(1));
+    var vmId = Guid.Parse(Required(options, "vm-id"));
+    var wait = TimeSpan.FromSeconds(int.Parse(options.GetValueOrDefault("wait-seconds", "5")));
+
+    if (command == "c1-acceptance")
+    {
+        return new C1Acceptance(vmId, wait, Required(options, "apk"), Required(options, "package")).Run();
+    }
+
+    using var client = BridgeClient.ConnectWithRetry(vmId, wait, Console.WriteLine);
+    Print("hello", client.Hello());
+    switch (command)
+    {
+        case "hello":
+            break;
+        case "ping":
+            client.Ping();
+            Console.WriteLine("ping ok");
+            break;
+        case "install":
+            Print("install", client.Install(Required(options, "apk"), Required(options, "package")));
+            break;
+        case "open":
+            Print("open", client.OpenApp(
+                long.Parse(Required(options, "window")),
+                Required(options, "package"),
+                options.GetValueOrDefault("activity")));
+            break;
+        default:
+            Console.Error.WriteLine($"unknown command: {command}");
+            Console.Error.WriteLine(Usage);
+            return 2;
+    }
+
+    return 0;
+}
+catch (BridgeErrorException e)
+{
+    Console.Error.WriteLine($"guest error {e.Code} (fatal={e.Fatal}): {e.Error["message"]}");
+    return 1;
+}
+catch (Exception e) when (e is ArgumentException or FormatException or KeyNotFoundException)
+{
+    Console.Error.WriteLine(e.Message);
+    Console.Error.WriteLine(Usage);
+    return 2;
+}
+
+static void Print(string label, JsonObject value) => Console.WriteLine($"{label} {value.ToJsonString()}");
+
+static string Required(Dictionary<string, string> options, string name) =>
+    options.TryGetValue(name, out var value) ? value : throw new ArgumentException($"--{name} is required");
+
+static Dictionary<string, string> ParseOptions(ReadOnlySpan<string> args)
+{
+    var options = new Dictionary<string, string>(StringComparer.Ordinal);
+    for (var i = 0; i < args.Length; i++)
+    {
+        if (!args[i].StartsWith("--", StringComparison.Ordinal) || i + 1 >= args.Length)
+        {
+            throw new ArgumentException($"unexpected argument: {args[i]}");
+        }
+
+        options[args[i][2..]] = args[++i];
+    }
+
+    return options;
+}

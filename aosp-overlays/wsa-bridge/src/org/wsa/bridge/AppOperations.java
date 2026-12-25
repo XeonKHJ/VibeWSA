@@ -1,0 +1,275 @@
+package org.wsa.bridge;
+
+import android.app.ActivityManager;
+import android.app.ActivityOptions;
+import android.app.ActivityTaskManager;
+import android.app.PendingIntent;
+import android.content.ActivityNotFoundException;
+import android.content.BroadcastReceiver;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.ActivityInfo;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageInstaller;
+import android.content.pm.PackageManager;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.RemoteException;
+import android.os.SystemClock;
+import android.view.Display;
+
+import java.io.IOException;
+import java.io.OutputStream;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+
+/** Package install, activity launch and task removal on behalf of the host. */
+final class AppOperations {
+    private static final String INSTALL_RESULT_ACTION = "org.wsa.bridge.INSTALL_RESULT.";
+
+    private final Context context;
+    private final Handler handler;
+
+    AppOperations(Context context) {
+        this.context = context;
+        HandlerThread thread = new HandlerThread("wsa-bridge-results");
+        thread.start();
+        handler = new Handler(thread.getLooper());
+    }
+
+    /** Result of a successful launch. */
+    static final class LaunchResult {
+        final int taskId;
+        final int displayId;
+        final String component;
+
+        LaunchResult(int taskId, int displayId, String component) {
+            this.taskId = taskId;
+            this.displayId = displayId;
+            this.component = component;
+        }
+    }
+
+    /** An install that is receiving APK bytes from the host. */
+    final class PendingInstall {
+        final int requestId;
+        final String packageName;
+        private final long size;
+        private final byte[] expectedSha256;
+        private final MessageDigest digest;
+        private final int sessionId;
+        private final PackageInstaller.Session session;
+        private OutputStream output;
+        private long received;
+        private BridgeError failure;
+
+        private PendingInstall(int requestId, String packageName, long size, byte[] expectedSha256)
+                throws BridgeError {
+            this.requestId = requestId;
+            this.packageName = packageName;
+            this.size = size;
+            this.expectedSha256 = expectedSha256;
+            try {
+                digest = MessageDigest.getInstance("SHA-256");
+            } catch (NoSuchAlgorithmException e) {
+                throw new BridgeError("INTERNAL", "SHA-256 unavailable", false);
+            }
+            PackageInstaller installer = context.getPackageManager().getPackageInstaller();
+            PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(
+                    PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+            params.setAppPackageName(packageName);
+            params.setSize(size);
+            params.setInstallReason(PackageManager.INSTALL_REASON_USER);
+            params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED);
+            try {
+                sessionId = installer.createSession(params);
+                session = installer.openSession(sessionId);
+                output = session.openWrite("base.apk", 0, size);
+            } catch (IOException | RuntimeException e) {
+                throw new BridgeError("INSTALL_FAILED", "cannot create install session: " + e, false);
+            }
+        }
+
+        void write(byte[] data) {
+            if (failure != null) {
+                return;
+            }
+            if (received + data.length > size) {
+                failure = new BridgeError("INSTALL_FAILED", "received more than the declared size",
+                        false);
+                return;
+            }
+            try {
+                output.write(data);
+            } catch (IOException e) {
+                failure = new BridgeError("INSTALL_FAILED", "write failed: " + e.getMessage(), false);
+                return;
+            }
+            digest.update(data);
+            received += data.length;
+        }
+
+        long commit() throws BridgeError {
+            try {
+                if (failure != null) {
+                    throw failure;
+                }
+                if (received != size) {
+                    throw new BridgeError("INSTALL_FAILED",
+                            "received " + received + " of " + size + " bytes", false);
+                }
+                if (!MessageDigest.isEqual(digest.digest(), expectedSha256)) {
+                    throw new BridgeError("INSTALL_FAILED", "sha256 mismatch", false);
+                }
+                try {
+                    session.fsync(output);
+                    output.close();
+                    output = null;
+                } catch (IOException e) {
+                    throw new BridgeError("INSTALL_FAILED", "cannot finish APK: " + e, false);
+                }
+                Intent result = commitAndWait();
+                int status = result.getIntExtra(PackageInstaller.EXTRA_STATUS,
+                        PackageInstaller.STATUS_FAILURE);
+                if (status != PackageInstaller.STATUS_SUCCESS) {
+                    throw new BridgeError("INSTALL_FAILED", "PackageInstaller status " + status + ": "
+                            + result.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE), false);
+                }
+                try {
+                    PackageInfo info = context.getPackageManager().getPackageInfo(packageName, 0);
+                    return info.getLongVersionCode();
+                } catch (PackageManager.NameNotFoundException e) {
+                    throw new BridgeError("INSTALL_FAILED", "installed package is not visible", false);
+                }
+            } finally {
+                abandon();
+            }
+        }
+
+        void abandon() {
+            if (output != null) {
+                try {
+                    output.close();
+                } catch (IOException ignored) {
+                    // The session is abandoned below.
+                }
+                output = null;
+            }
+            try {
+                session.abandon();
+            } catch (RuntimeException ignored) {
+                // Already committed or abandoned.
+            }
+            session.close();
+        }
+
+        private Intent commitAndWait() throws BridgeError {
+            String action = INSTALL_RESULT_ACTION + sessionId;
+            CompletableFuture<Intent> future = new CompletableFuture<>();
+            BroadcastReceiver receiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context ignored, Intent intent) {
+                    future.complete(intent);
+                }
+            };
+            context.registerReceiver(receiver, new IntentFilter(action), null, handler,
+                    Context.RECEIVER_NOT_EXPORTED);
+            try {
+                Intent callback = new Intent(action).setPackage(context.getPackageName());
+                PendingIntent pending = PendingIntent.getBroadcast(context, sessionId, callback,
+                        PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+                session.commit(pending.getIntentSender());
+                return future.get(Protocol.INSTALL_COMMIT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException e) {
+                throw new BridgeError("INSTALL_FAILED", "install did not finish in time", false);
+            } catch (InterruptedException | ExecutionException | RuntimeException e) {
+                throw new BridgeError("INSTALL_FAILED", "commit failed: " + e, false);
+            } finally {
+                context.unregisterReceiver(receiver);
+            }
+        }
+    }
+
+    PendingInstall beginInstall(int requestId, String packageName, long size, byte[] sha256)
+            throws BridgeError {
+        if (packageName.equals(context.getPackageName())) {
+            throw new BridgeError("INSTALL_FAILED", "refusing to replace the bridge itself", false);
+        }
+        return new PendingInstall(requestId, packageName, size, sha256);
+    }
+
+    LaunchResult launch(String packageName, String activity) throws BridgeError {
+        PackageManager packageManager = context.getPackageManager();
+        Intent intent;
+        if (activity == null) {
+            intent = packageManager.getLaunchIntentForPackage(packageName);
+            if (intent == null) {
+                throw new BridgeError("LAUNCH_FAILED", "no launchable activity in " + packageName,
+                        false);
+            }
+        } else {
+            String className = activity.startsWith(".") ? packageName + activity : activity;
+            ComponentName component = new ComponentName(packageName, className);
+            ActivityInfo info;
+            try {
+                info = packageManager.getActivityInfo(component, 0);
+            } catch (PackageManager.NameNotFoundException e) {
+                throw new BridgeError("LAUNCH_FAILED", "activity not found: "
+                        + component.flattenToShortString(), false);
+            }
+            if (!info.exported) {
+                throw new BridgeError("LAUNCH_FAILED", "activity is not exported: "
+                        + component.flattenToShortString(), false);
+            }
+            intent = new Intent(Intent.ACTION_MAIN).setComponent(component);
+        }
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        ActivityOptions options = ActivityOptions.makeBasic()
+                .setLaunchDisplayId(Display.DEFAULT_DISPLAY);
+        try {
+            context.startActivity(intent, options.toBundle());
+        } catch (ActivityNotFoundException | SecurityException e) {
+            throw new BridgeError("LAUNCH_FAILED", "start failed: " + e.getMessage(), false);
+        }
+        String component = intent.getComponent().flattenToShortString();
+        ActivityManager activityManager = context.getSystemService(ActivityManager.class);
+        long deadline = SystemClock.uptimeMillis() + Protocol.LAUNCH_TIMEOUT_MS;
+        ActivityManager.RunningTaskInfo hidden = null;
+        while (SystemClock.uptimeMillis() < deadline) {
+            List<ActivityManager.RunningTaskInfo> tasks = activityManager.getRunningTasks(64);
+            for (ActivityManager.RunningTaskInfo task : tasks) {
+                ComponentName top = task.topActivity;
+                if (top != null && packageName.equals(top.getPackageName())) {
+                    if (task.isVisible) {
+                        return new LaunchResult(task.taskId, task.displayId, component);
+                    }
+                    if (hidden == null) {
+                        hidden = task;
+                    }
+                }
+            }
+            SystemClock.sleep(100);
+        }
+        if (hidden != null) {
+            throw new BridgeError("LAUNCH_FAILED", "task " + hidden.taskId + " on display "
+                    + hidden.displayId + " started but is not visible (sleeping="
+                    + hidden.isSleeping + "; keyguard or display off)", false);
+        }
+        throw new BridgeError("LAUNCH_FAILED", "no task appeared for " + component, false);
+    }
+
+    boolean removeTask(int taskId) throws BridgeError {
+        try {
+            return ActivityTaskManager.getService().removeTask(taskId);
+        } catch (RemoteException | SecurityException e) {
+            throw new BridgeError("INTERNAL", "removeTask failed: " + e, false);
+        }
+    }
+}

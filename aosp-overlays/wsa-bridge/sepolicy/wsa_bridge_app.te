@@ -1,0 +1,17 @@
+# WSA host bridge (org.wsa.bridge): platform-signed system_ext app serving the
+# Windows host control protocol on AF_VSOCK. See docs/protocol.md.
+type wsa_bridge_app, domain, coredomain;
+app_domain(wsa_bridge_app)
+
+# Accept Hyper-V socket connections from the host. The bridge never connects out.
+# domain.te forbids vsock outside the AVF services, whose access policy governs
+# VMs that Android hosts. Here Android is itself the guest and the peer is its
+# hypervisor host, the same exemption goldfish and Trusty take for guest/host
+# channels.
+typeattribute wsa_bridge_app unconstrained_vsock_violators;
+allow wsa_bridge_app self:vsock_socket {
+  create bind listen accept read write getattr getopt setopt shutdown
+};
+
+# Framework services used for install, launch and task removal.
+allow wsa_bridge_app app_api_service:service_manager find;

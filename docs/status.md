@@ -1,8 +1,8 @@
 # 交接记录
 
-**状态：A1、A2、B1、B2 已通过。**
+**状态：A1、A2、B1、B2、C1 已通过。**
 
-**下一项：C1 — 控制通道。** B2 已在 Windows Hyper-V Gen 2 上独立完成 UEFI、Hyper-V 内核、AOSP 启动、ADB、SELinux、DEX 网络、JNI、WebView 和重启后的 userdata 持久化验收。
+**下一项：C2 — 单应用窗口。** C1 已在 Windows Hyper-V Gen 2 上冷启动验收：宿主只通过 Hyper-V Socket 完成握手、安装、启动、关闭、断线重连和非法请求拒绝；B2 在含来宾代理的新镜像上回归通过。
 
 | 项目 | 当前记录 |
 |---|---|
@@ -13,9 +13,9 @@
 | Linux/KVM 对照环境 | 普通用户已加入 `kvm`；`/dev/kvm` 可读写 |
 | Windows 代理 | WSL 镜像网络；`http://localhost:1080` 能访问 AOSP 源码 |
 | Windows Hyper-V 宿主 | 已提升权限；`vmms` 运行；`WsaHyperVB1` 为 Gen 2，停止后保留在 `C:\ProgramData\WsaHyperV\B1` |
-| 验收结果 | A1、A2、B1、B2 通过；C1-D1 未验证 |
-| 复现 | 按 [复现手册](reproduce.md) 执行；源码树由 `tools/verify-aosp-tree.sh` 校验，B2 已按当前仓库状态在独立 VM 重新通过（[记录](#复现性维护--2026-12-25--通过)） |
-| 已知阻塞 | B2 无；C1 尚未验证 Hyper-V Socket 主机/来宾握手与 RPC |
+| 验收结果 | A1、A2、B1、B2、C1 通过；C2-D1 未验证 |
+| 复现 | 按 [复现手册](reproduce.md) 执行；源码树由 `tools/verify-aosp-tree.sh` 校验，B2 已按当前仓库状态在独立 VM 重新通过（[记录](#复现性维护--2026-12-25--通过)），C1 步骤见复现手册第 7 节 |
+| 已知阻塞 | 无；日常 `WsaHyperVB2` 仍是 C1 之前的镜像，不含来宾代理 |
 
 ### A1 — 2026-12-23 — 通过
 
@@ -99,7 +99,47 @@
   - **[WSL]** `OUTPUT_DIRECTORY=/mnt/c/ProgramData/WsaHyperV/B2-repro WSA_PACKAGE_OVERWRITE=1 bash tools/package-hyperv-aosp.sh`。**[Windows 管理员]** `wsl --shutdown` 后运行 `tools\probe-hyperv-b2.ps1 -VmName WsaHyperVB2Repro -WorkRoot C:\ProgramData\WsaHyperV\B2-repro -Cleanup`。两次运行均为 `result=PASS`：Gen 2、Secure Boot Off、`boot_completed=1`、SELinux `Enforcing`、fingerprint `CP4A.261205.010`、网络经 `http://192.168.50.1/` 得到 HTTP 200、JNI `abi=x86_64`、WebView PASS，DEX 计数在重启前后从 `1` 变为 `2`。
   - 第二次运行使用修复后的脚本，并通过 `*>&1 | Tee-Object` 运行。外层命令 317 秒后自行返回 `probe_exit=0`，此时没有 `adb.exe` 进程、5037 端口未监听，`WsaHyperVB2Repro` 已删除，`WsaHyperVB1` 和 `WsaHyperVB2` 保持 Off。
 - **证据：** 内核与打包测试日志、manifest、配置、`SHA256SUMS` 和工具 deb 清单位于 `~/aosp/logs/repro-2026-12-25/`，包括 `b2-repro-package.log` 和 `b2-repro-package-2.log`。Windows 侧证据位于 `C:\ProgramData\WsaHyperV\B2-repro\`：`b2-summary.txt`、`probe-run.log`、`probe-run-2.log`、`serial.log`、`adb-validation.log`、`network-validation.log` 和截图。启动过的 repro VHDX 已删除；`C:\ProgramData\WsaHyperV\B2` 与日常 VM 未改动。
-- **未验证：** 在一台全新机器上从头到尾执行全部步骤；在空 `out/` 上直接构建 Hyper-V 产品。用户级工具版本没有锁定，已验证的版本记录在复现手册第 9 节。
+- **未验证：** 在一台全新机器上从头到尾执行全部步骤；在空 `out/` 上直接构建 Hyper-V 产品。用户级工具版本没有锁定，已验证的版本记录在复现手册第 10 节。
 - **下一步：** C1。
+
+### C1 — 2026-12-25 — 通过
+
+目标：宿主不经 ADB，只通过 Hyper-V Socket 完成版本握手、安装和启动，并验证断线重连与非法请求拒绝。协议见 [宿主桥协议](protocol.md)，设计取舍见 [架构](architecture.md)。
+
+- **传输层试探（开发 VM `WsaHyperVC1Dev`，B2 镜像）：** **[WSL]** 用 gcc 静态编译 [vsock-echo.c](../tools/vsock-echo.c)，经 ADB 以 root 在来宾运行；**[Windows 管理员]** 用 Python `socket.AF_HYPERV` 连接。结果如下：
+  - 宿主连来宾不需要在 `GuestCommunicationServices` 注册表中登记服务 GUID。连接约 2 ms 建立，来宾看到 `peer_cid=2`。
+  - 端口无人监听时，Hyper-V 不会立即拒绝，而是等到连接超时（`HVSOCKET_CONNECT_TIMEOUT`）后报 `WSAETIMEDOUT 10060`。
+  - 任一端关闭或来宾进程退出时，对端读到 EOF。
+  - 非管理员令牌报 `WSAEACCES 10013`。
+- **实现：**
+  - 来宾代理 [wsa-bridge](../aosp-overlays/wsa-bridge/README.md)：平台签名的 Java 应用 `org.wsa.bridge`，位于 `system_ext`，`persistent`，不是 privileged。它在 vsock 端口 `0x5753` 监听，通过 PackageInstaller 会话安装，并以 `NEW_TASK` 启动 launcher Activity。
+  - 宿主端：.NET 10 库 `Wsa.Host.Bridge` 和命令行工具 `wsa-hostctl`（[host/README.md](../host/README.md)）。
+  - 验收脚本：[probe-hyperv-c1.ps1](../tools/probe-hyperv-c1.ps1)。与 B2 共用的 VM 辅助函数提取到 [WsaHyperV.psm1](../tools/WsaHyperV.psm1)。
+- **试错与修复：**
+  1. **SELinux neverallow。** `m WsaBridge selinux_policy` 在 `system/sepolicy/private/domain.te:2427` 失败：AOSP 只允许 AVF 域创建、绑定和接受 vsock（`~/aosp/logs/c1-bridge-module.log`）。参照 goldfish 和 Trusty 的来宾—宿主通道，只给 `wsa_bridge_app` 加 `unconstrained_vsock_violators`，并且不授予 `connect`。之后模块构建 04:26 通过（`c1-bridge-module-2.log`），完整 `m -j4` 05:12 通过（`c1-build.log`）。修改 `BoardConfig.mk` 后的首次 Soong 分析约 30 分钟。
+  2. **锁屏导致启动的应用不可见。** 第 1 次运行（`probe-run.log`）中，连接、握手、Ping 和安装都通过，但 `OpenApp` 报“no visible task”。经 ADB 查明：冷启动后锁屏处于显示状态（`isKeyguardShowing=true`），默认显示器被置为 sleeping，新 task 被立即暂停。B2 没有遇到这个问题，是因为它经 ADB 执行了 `wm dismiss-keyguard`。诊断时在开发镜像上执行 `locksettings set-disabled true`，随后 26 项全部通过（`diagnostic-keyguard-disabled.log`，不计为验收）。修复方式是在产品属性中设置 `ro.lockscreen.disable.default=true`；它只在 userdata 首次初始化时生效。同时 `LAUNCH_FAILED` 的报错会带上 task 的 `sleeping`/`visible` 状态。重建只重新生成 Kati，用时 03:24（`c1-build-2.log`）。
+  3. **AVC 计数误报。** 第 1 次运行的观察项得到 1 条 AVC，实际匹配的是 adbd 记录的 grep 命令本身，已改为 `[a]vc` 模式。第 2 次运行得到 0，但同时有 `grep: *denied: No such file or directory`。原因是 Windows PowerShell 5.1 不转义原生命令参数中的双引号；已用临时脚本在 5.1.26100 下复现：双引号版被拆成两个参数，单引号版保持完整。远端命令改为单引号后，第 3 次运行得到可信的 0。
+- **最终验收（2026-12-25）：**
+  - **[WSL]** `OUTPUT_DIRECTORY=/mnt/c/ProgramData/WsaHyperV/C1 WSA_PACKAGE_OVERWRITE=1 bash tools/package-hyperv-aosp.sh`（`c1-package-3.log`）。
+  - **[Windows 管理员]** `wsl --shutdown` 后运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-hyperv-c1.ps1 -ObserveWithAdb -Cleanup`。
+  - 第 2、3 次运行都是全新打包的冷启动，`wsa-hostctl c1-acceptance` 均为 26/26 PASS，`adb_processes_during_socket_phase=0/0`。来宾代理在启动完成后监听，第 3 次运行时宿主在其开始监听后 0.4 秒完成握手，全程没有手动解锁。
+  - 安装 `WsaDexProbe.apk` 用时 6.9 秒，`versionCode=37`；`OpenApp` 得到 task 9、display 0。之后依次拒绝不存在、为 0、已占用或越界的窗口标识，未绑定的 `SetFocus`、未知类型 `0x99` 和 SHA-256 不符的安装，同一连接仍能回应 Ping。
+  - 断开后立即重连得到新会话，旧会话的窗口 1 被拒绝；重新打开并关闭窗口（`taskRemoved=true`）；新会话接管后，旧连接收到 `SESSION_REPLACED`。
+  - 主版本 2 得到 `UNSUPPORTED_VERSION`，回复中带受支持的版本 `{"major":1,"minor":0}`。握手前请求、65,537 字节的 JSON、1,048,577 字节的数据帧、错误 magic 和握手超时都被拒绝并断开连接。之后新连接仍能打开、关闭窗口 2。
+  - Socket 阶段结束后，ADB 只读观察：安装者为 `org.wsa.bridge`，代理域为 `u:r:wsa_bridge_app`，SELinux `Enforcing`，代理的 AVC 拒绝为 0。
+- **B2 回归：** **[WSL]** 将同一构建打包到 `B2-repro`（`c1-b2-regression-package.log`）；**[Windows 管理员]** 运行 `tools\probe-hyperv-b2.ps1 -VmName WsaHyperVB2Repro -WorkRoot C:\ProgramData\WsaHyperV\B2-repro -Cleanup`。结果 `result=PASS`，同时验证了提取共用模块后的 B2 脚本：网络经 `http://192.168.50.1/` 通过，DEX/JNI（`x86_64`）/WebView PASS，DEX 计数在重启前后从 1 变为 2。
+- **证据：**
+  - `C:\ProgramData\WsaHyperV\C1\`：最终运行的 `c1-summary.txt`、`c1-acceptance.log`、`c1-adb-observation.log`、`serial.log`、`probe-run-3.log`；第 2 次运行的 `*-run2.*` 与 `probe-run-2.log`；第 1 次运行的 `probe-run.log`；`diagnostic-keyguard-disabled.log`。
+  - `C:\ProgramData\WsaHyperV\C1-dev\transport\`：传输层试探记录。其中非管理员试探记录含本机账户名，不提交。
+  - `C:\ProgramData\WsaHyperV\B2-repro\probe-run-c1-regression.log`；WSL `~/aosp/logs/c1-*.log`。
+  - 启动过的 VHDX 和 `WsaHyperVC1Dev` 已删除；`WsaHyperVB1`、`WsaHyperVB2` 和 `C:\ProgramData\WsaHyperV\B2` 未改动。
+- **影响与限制：**
+  - 宿主端必须以管理员运行。C2 的普通权限窗口程序需要经由提升权限的宿主代理访问。
+  - 来宾默认关闭锁屏（理由见 [架构](architecture.md)）。
+  - `OpenApp` 目前在默认显示器上启动，每窗口一个虚拟显示器放到 C2。`UpdateGeometry`/`SetFocus`/`Input` 在窗口校验后返回 `NOT_IMPLEMENTED`。
+  - 断线后丢弃该会话的窗口映射，但保留 task；不支持重新附着旧窗口。新的 Hello 会接管旧会话。
+  - userdebug 镜像仍开放 TCP 5555 的 adbd，C1 只用它做 Socket 阶段之后的只读观察。
+- **未验证：** 只属于 Hyper-V Administrators 组（非完整管理员）的令牌能否连接；宿主连接保持期间来宾重启的行为。
+- **下一步：** C2。宿主创建 HWND，来宾为每个窗口建立虚拟显示器和 Surface，再接入画面通道与按显示器路由的输入。
 
 后续按任务追加简短记录：`任务 ID — 日期 — 通过/失败/未验证`，并附实际命令、证据位置、阻塞和下一步。不要把计划中的操作写成已执行。

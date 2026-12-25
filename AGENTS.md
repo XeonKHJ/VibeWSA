@@ -16,6 +16,7 @@
 - AOSP 构建图过大时，用 `tools/prune-aosp-for-runtime.sh` 添加可逆的 `.find-ignore`，先排除 CTS、平台测试、测试目录和汽车专用配置；当前已验证的 A2/B2 构建都包含这一步。不得删除 Framework、ART、Binder、图形或输入源码来压缩构建；`--unprune` 必须可还原。
 - 对 AOSP 树的改动只能通过 `aosp-overlays/` 或 `tools/apply-aosp-runtime-patches.sh` 进行，不在 AOSP 树中手工修改；`tools/verify-aosp-tree.sh` 必须通过。
 - Windows 管理窗口与宿主设备，Android 管理 task、应用布局和生命周期。缩放像素不是通过 resize 验收；窗口间不得串输入。
+- 宿主与来宾之间的控制只走 [宿主桥协议](docs/protocol.md)；改协议时，来宾代理、宿主库与协议文档在同一提交中修改，并重跑 C1 验收。发行验收不得依赖开放的 ADB。
 - 不扩大首版范围到 ARM 转译、GMS、GPU-P、蓝牙代理或完整手机硬件。涉及应用兼容性或宿主权限的设计变更先记录原因和影响。
 - 不提交 AOSP 整棵源码树、VHDX、APK、构建缓存、签名私钥或带用户数据的日志。不为开发便利关闭宿主安全功能或全局关闭来宾 SELinux；开发镜像和发行镜像分开。
 

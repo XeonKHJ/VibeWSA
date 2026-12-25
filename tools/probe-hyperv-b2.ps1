@@ -9,6 +9,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSScriptRoot 'WsaHyperV.psm1') -Force
 $resolvedWorkRoot = [IO.Path]::GetFullPath($WorkRoot)
 $systemVhdPath = Join-Path $resolvedWorkRoot 'wsa-b2-system.vhdx'
 $dataVhdPath = Join-Path $resolvedWorkRoot 'wsa-b2-data.vhdx'
@@ -24,30 +25,6 @@ $readerScript = Join-Path $PSScriptRoot 'read-hyperv-com1.ps1'
 $readerProcess = $null
 $vmCreated = $false
 $adbSerial = $null
-
-function Get-TextFileShared {
-    param([Parameter(Mandatory)][string]$Path)
-
-    if (-not (Test-Path -LiteralPath $Path)) {
-        return ''
-    }
-    $stream = [IO.File]::Open(
-        $Path,
-        [IO.FileMode]::Open,
-        [IO.FileAccess]::Read,
-        [IO.FileShare]::ReadWrite
-    )
-    try {
-        $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::UTF8, $true)
-        try {
-            return $reader.ReadToEnd()
-        } finally {
-            $reader.Dispose()
-        }
-    } finally {
-        $stream.Dispose()
-    }
-}
 
 function Invoke-Adb {
     param(
@@ -146,18 +123,6 @@ function Wait-ForBootCompleted {
         }
     } while ([DateTime]::UtcNow -lt $deadline)
     throw "Guest never reached sys.boot_completed=1"
-}
-
-function Assert-Contains {
-    param(
-        [Parameter(Mandatory)][string]$Text,
-        [Parameter(Mandatory)][string]$Needle,
-        [Parameter(Mandatory)][string]$Description
-    )
-
-    if (-not $Text.Contains($Needle)) {
-        throw "$Description missing expected marker '$Needle'"
-    }
 }
 
 function Get-GuestMacWithoutSeparators {
@@ -375,99 +340,28 @@ New-Item -ItemType Directory -Path $resolvedWorkRoot -Force | Out-Null
 Set-Content -LiteralPath $adbLogPath -Value '' -Encoding utf8
 Set-Content -LiteralPath $networkLogPath -Value '' -Encoding utf8
 
-$hashLines = Get-Content -LiteralPath (Join-Path $resolvedWorkRoot 'SHA256SUMS')
-foreach ($line in $hashLines) {
-    $parts = $line -split '  ', 2
-    $path = Join-Path $resolvedWorkRoot $parts[1]
-    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash -ne $parts[0]) {
-        throw "Packaged B2 artifact hash mismatch: $path"
-    }
-}
-
-$freeMemoryMiB = [math]::Round(
-    (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1KB
-)
-if ($freeMemoryMiB -lt 6144) {
-    throw (
-        "B2 needs at least 6144 MiB of free Windows memory; " +
-        "only $freeMemoryMiB MiB is available. Stop Cuttlefish and run wsl --shutdown."
-    )
-}
+Assert-WsaPackageHashes -WorkRoot $resolvedWorkRoot
+Assert-WsaFreeMemory -MinimumMiB 6144
 
 try {
-    New-VM `
-        -Name $VmName `
-        -Generation 2 `
-        -MemoryStartupBytes 4GB `
-        -VHDPath $systemVhdPath | Out-Null
+    New-WsaHyperVVm `
+        -VmName $VmName `
+        -SystemVhdPath $systemVhdPath `
+        -DataVhdPath $dataVhdPath `
+        -PipePath $pipePath
     $vmCreated = $true
-    Set-VMMemory `
-        -VMName $VmName `
-        -DynamicMemoryEnabled $false `
-        -StartupBytes 4GB
-    Set-VMProcessor -VMName $VmName -Count 2
-    Set-VM `
-        -Name $VmName `
-        -AutomaticStartAction Nothing `
-        -AutomaticStopAction TurnOff `
-        -AutomaticCheckpointsEnabled $false
-    Add-VMHardDiskDrive `
-        -VMName $VmName `
-        -ControllerType SCSI `
-        -ControllerNumber 0 `
-        -ControllerLocation 1 `
-        -Path $dataVhdPath
-    Get-VMNetworkAdapter -VMName $VmName |
-        Where-Object SwitchName -ne 'Default Switch' |
-        Remove-VMNetworkAdapter
-    if (-not (Get-VMSwitch -Name 'Default Switch' -ErrorAction SilentlyContinue)) {
-        throw 'Hyper-V Default Switch is unavailable'
-    }
-    Add-VMNetworkAdapter -VMName $VmName -SwitchName 'Default Switch' -Name 'HyperVNet'
-    Set-VMComPort -VMName $VmName -Number 1 -Path $pipePath
-    Set-VMFirmware -VMName $VmName -EnableSecureBoot Off
-    $bootDisk = Get-VMHardDiskDrive `
-        -VMName $VmName `
-        -ControllerType SCSI `
-        -ControllerNumber 0 `
-        -ControllerLocation 0
-    Set-VMFirmware -VMName $VmName -FirstBootDevice $bootDisk
 
-    $readerArguments = @(
-        '-NoProfile',
-        '-ExecutionPolicy', 'Bypass',
-        '-File', $readerScript,
-        '-PipeName', $pipePath,
-        '-OutputPath', $serialLogPath,
-        '-TimeoutSeconds', "$BootTimeoutSeconds"
-    )
-    $readerProcess = Start-Process `
-        -FilePath powershell.exe `
-        -ArgumentList $readerArguments `
-        -PassThru `
-        -NoNewWindow `
-        -RedirectStandardError $serialErrorPath
-    Start-Sleep -Milliseconds 500
+    $readerProcess = Start-WsaSerialReader `
+        -PipePath $pipePath `
+        -OutputPath $serialLogPath `
+        -ErrorPath $serialErrorPath `
+        -TimeoutSeconds $BootTimeoutSeconds
     Start-VM -Name $VmName
 
-    $bootDeadline = [DateTime]::UtcNow.AddSeconds($BootTimeoutSeconds)
-    $serialText = ''
-    while ([DateTime]::UtcNow -lt $bootDeadline) {
-        Start-Sleep -Seconds 1
-        $serialText = Get-TextFileShared $serialLogPath
-        if ($serialText.Contains('WSA_HYPERV_ANDROID_BOOT_COMPLETED')) {
-            break
-        }
-        if ($serialText.Contains('Kernel panic - not syncing')) {
-            throw 'Guest kernel panicked before Android boot completed'
-        }
-        if ((Get-VM -Name $VmName).State -eq 'Off') {
-            throw 'B2 VM stopped before Android boot completed'
-        }
-    }
-    Assert-Contains $serialText 'WSA_B2_PHASE=UEFI_GRUB_OK' 'UEFI'
-    Assert-Contains $serialText 'Linux version 6.18.32-android17' 'kernel'
-    Assert-Contains $serialText 'WSA_HYPERV_ANDROID_BOOT_COMPLETED' 'Android boot'
+    $null = Wait-WsaAndroidBoot `
+        -VmName $VmName `
+        -SerialLogPath $serialLogPath `
+        -TimeoutSeconds $BootTimeoutSeconds
 
     $guestIp = Discover-GuestIp 120
     $adbSerial = Wait-ForAdb $guestIp $AdbTimeoutSeconds

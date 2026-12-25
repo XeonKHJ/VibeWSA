@@ -4,6 +4,8 @@ out/
 aosp/
 artifacts/
 logs/
+host/**/bin/
+host/**/obj/
 
 # Releasable or machine-specific binary artifacts
 *.apk

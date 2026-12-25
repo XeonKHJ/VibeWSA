@@ -1,0 +1,19 @@
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+// Guest side of the host bridge (docs/protocol.md). Platform-signed so the
+// signature-level install/task permissions are granted without the
+// privileged flag; runs in its own SELinux domain (sepolicy/).
+android_app {
+    name: "WsaBridge",
+    srcs: ["src/**/*.java"],
+    manifest: "AndroidManifest.xml",
+    platform_apis: true,
+    certificate: "platform",
+    system_ext_specific: true,
+    privileged: false,
+    optimize: {
+        enabled: false,
+    },
+}

@@ -1,0 +1,29 @@
+namespace Wsa.Host.Bridge;
+
+/// <summary>Wire constants of the host bridge protocol, version 1 (docs/protocol.md).</summary>
+public static class BridgeProtocol
+{
+    public const uint VsockPort = 0x5753;
+    public const uint Magic = 0x42415357;
+    public const int HeaderSize = 16;
+    public const int Major = 1;
+    public const int Minor = 0;
+    public const int MaxJson = 64 * 1024;
+    public const int MaxData = 1024 * 1024;
+
+    public const ushort Hello = 0x0001;
+    public const ushort Ping = 0x0002;
+    public const ushort InstallBegin = 0x0010;
+    public const ushort InstallData = 0x0011;
+    public const ushort InstallCommit = 0x0012;
+    public const ushort OpenApp = 0x0020;
+    public const ushort CloseWindow = 0x0021;
+    public const ushort UpdateGeometry = 0x0022;
+    public const ushort SetFocus = 0x0023;
+    public const ushort Input = 0x0024;
+    public const ushort Response = 0x8000;
+    public const ushort Error = 0xFFFF;
+
+    public static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(30);
+    public static readonly TimeSpan InstallCommitTimeout = TimeSpan.FromSeconds(180);
+}

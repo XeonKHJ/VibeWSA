@@ -31,7 +31,8 @@ PRODUCT_PACKAGES += \
     fstab.wsa_hyperv \
     fstab.wsa_hyperv.vendor_ramdisk \
     wsa_hyperv_init_vendor_rc \
-    wsa_hyperv_ueventd_rc
+    wsa_hyperv_ueventd_rc \
+    WsaBridge
 
 PRODUCT_VENDOR_PROPERTIES += \
     ro.frp.pst=/dev/block/sda12 \
@@ -40,7 +41,8 @@ PRODUCT_VENDOR_PROPERTIES += \
 
 PRODUCT_PRODUCT_PROPERTIES += \
     persist.adb.tcp.port=5555 \
-    ro.adb.secure=0
+    ro.adb.secure=0 \
+    ro.lockscreen.disable.default=true
 
 PRODUCT_SOONG_ONLY := true
 PRODUCT_SOONG_INCREMENTAL_ANALYSIS := true

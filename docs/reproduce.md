@@ -1,6 +1,6 @@
 # 复现手册
 
-从空机器复现到当前进度（A1–B2）的操作顺序。结果与证据见 [交接记录](status.md)，验收标准见 [验收手册](verification.md)；这里只写怎么做、按什么顺序做、怎样确认做对了。
+从空机器复现到当前进度（A1–C1）的操作顺序。结果与证据见 [交接记录](status.md)，验收标准见 [验收手册](verification.md)；这里只写怎么做、按什么顺序做、怎样确认做对了。
 
 **维护规则：** 新增或改变构建、打包、部署、验收步骤时，在同一提交中更新本文件；对 AOSP 树的任何改动必须落在 `aosp-overlays/` 或 `tools/apply-aosp-runtime-patches.sh`，并让 `tools/verify-aosp-tree.sh` 通过。不能复现的手工改动不算完成。
 
@@ -13,6 +13,7 @@
 | 打包工具与打包 | 空工具目录运行打包脚本，与 B2 验收包比较 | GRUB、initramfs、内核、ADB、DEX APK 逐字节相同；Android 分区与 userdata 相同 |
 | B2 完整验收（当前仓库状态） | 按 LF overlay 重建测试 APK，打包到独立目录，用独立 VM `WsaHyperVB2Repro` 冷启动验收 | 两次 `result=PASS`（2026-12-25）；第二次经 `Tee-Object` 管道运行，脚本自行退出且无残留 `adb` |
 | Cuttlefish host 包 | 重新下载并校验 | SHA-256 一致，解包内容与 A2 所用相同 |
+| C1 完整验收（当前仓库状态） | 含来宾代理的构建打包到 `C1`，独立 VM `WsaHyperVC1` 冷启动，`probe-hyperv-c1.ps1 -ObserveWithAdb -Cleanup` | 连续两次全新打包冷启动 26/26 PASS（2026-12-25），Socket 阶段无 ADB；同一构建的 B2 回归 PASS。见 [交接记录](status.md#c1--2026-12-25--通过) |
 | **未验证** | 在一台全新机器上从头到尾执行全部步骤；在空 `out/` 上直接构建 Hyper-V 产品（B2 是在 A2 的 `out/` 上增量构建的） | 未验证 |
 
 ## 约定
@@ -24,7 +25,7 @@
   export WSA_REPO=/mnt/c/Users/<you>/source/repos/wsa
   ```
 
-- 目录：AOSP 源码 `~/aosp/src`（必须在 WSL ext4，不能在 `/mnt/c`），日志 `~/aosp/logs`，内核源码与输出 `~/aosp/kernel`，用户级工具缓存 `~/.local/share/wsa`，Windows 侧产物 `C:\ProgramData\WsaHyperV\{B1,B2}`。
+- 目录：AOSP 源码 `~/aosp/src`（必须在 WSL ext4，不能在 `/mnt/c`），日志 `~/aosp/logs`，内核源码与输出 `~/aosp/kernel`，用户级工具缓存 `~/.local/share/wsa`，Windows 侧产物 `C:\ProgramData\WsaHyperV\{B1,B2,C1}`。
 - 本机的 WSL `/tmp` 是 15 GiB tmpfs；大体积构建或打包测试放在 `~/aosp/work`，不要放 `/tmp`。
 
 ## 0. 宿主前提
@@ -32,6 +33,7 @@
 | 项目 | 已验证的配置 |
 |---|---|
 | Windows | Windows 11 x64，启用完整 Hyper-V，管理员权限；31.5 GiB 物理内存 |
+| .NET SDK | 10.x（已验证 `10.0.401`），C1 起构建宿主工具 `wsa-hostctl` 需要；`winget install Microsoft.DotNet.SDK.10` |
 | WSL | Ubuntu 26.04 LTS x86_64，`/dev/kvm` 可用；WSL 可用空间 ≥ 500 GiB |
 | `%USERPROFILE%\.wslconfig` | `networkingMode=Mirrored`、`firewall=False`、`memory=30GB`、`swap=20GB`。这是机器配置，不写进构建脚本；15 GiB 时 Soong 分析会 OOM |
 | 网络 | 受限网络下使用 Windows 侧 HTTP 代理 `localhost:1080`；镜像网络模式下 WSL 也用 `localhost:1080` |
@@ -245,7 +247,62 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-hyperv-b2.ps
 
 验收结束后可删除 `B2-repro` 中已启动过的 VHDX，只保留 `b2-summary.txt`、`serial.log`、`adb-validation.log`、`network-validation.log` 和截图。
 
-## 7. 日常启动与连接
+## 7. C1：Hyper-V Socket 控制通道
+
+第 6 节的产品构建已包含来宾代理 `WsaBridge`（`system_ext`）及其 SELinux 域 `wsa_bridge_app`，协议见 [宿主桥协议](protocol.md)。宿主工具 `wsa-hostctl` 由验收脚本用 .NET SDK 构建。
+
+**[WSL]** 打包到独立目录（不覆盖日常使用的 `B2`）：
+
+```bash
+OUTPUT_DIRECTORY=/mnt/c/ProgramData/WsaHyperV/C1 WSA_PACKAGE_OVERWRITE=1 \
+  bash "$WSA_REPO/tools/package-hyperv-aosp.sh"
+```
+
+**[Windows 管理员]** 冷启动验收：
+
+```powershell
+wsl --shutdown
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-hyperv-c1.ps1 -ObserveWithAdb -Cleanup
+```
+
+脚本先构建 `wsa-hostctl`，再创建 `WsaHyperVC1`，等串口出现启动完成标记后运行 `wsa-hostctl c1-acceptance`。这一阶段不启动任何 ADB 客户端，按顺序完成 26 项检查：
+
+- 握手与 Ping；
+- 经 Socket 安装 `WsaDexProbe.apk`，然后在窗口 1 启动；
+- 拒绝无效窗口标识（不存在、0、已占用、越界、未绑定的 `SetFocus`）、未知类型和 SHA-256 不符的安装，之后同一连接仍能回应 Ping；
+- 断开后重连得到新会话，旧会话的窗口标识被拒绝；重新打开并关闭窗口；
+- 新会话接管时旧连接收到 `SESSION_REPLACED`；
+- 未知主版本、握手前请求、超限 JSON 与数据帧、错误 magic、握手超时都被拒绝并断开连接；
+- 之后新连接仍能打开、关闭窗口。
+
+`-ObserveWithAdb` 只在 Socket 阶段结束后通过 ADB 只读核对。预期 `C:\ProgramData\WsaHyperV\C1\c1-summary.txt` 包含：
+
+- `result=PASS`、`bridge_checks_passed=26/26`、`adb_processes_during_socket_phase=0/0`；
+- `observer_installer=installerPackageName=org.wsa.bridge`、`observer_bridge_domain=u:r:wsa_bridge_app:...`、`observer_selinux=Enforcing`、`observer_bridge_avc_denials=0`。
+
+逐项输出见 `c1-acceptance.log`。
+
+**手动使用。** 对任一运行中的、含 `WsaBridge` 的 VM（[Windows 管理员]）：
+
+```powershell
+$vmId = (Get-VM WsaHyperVC1).Id
+$hostctl = 'host\src\wsa-hostctl\bin\Release\net10.0-windows\wsa-hostctl.exe'
+& $hostctl hello --vm-id $vmId --wait-seconds 120
+```
+
+**传输层诊断。** 怀疑问题出在内核或 Hyper-V 层，而不是代理本身时，用静态 vsock 回显程序隔离：
+
+```bash
+# [WSL] 构建，推送到开发 VM，并以 root 运行
+gcc -static -O2 -Wall -o vsock-echo "$WSA_REPO/tools/vsock-echo.c"
+```
+
+```powershell
+# [Windows 管理员] adb root 后推送并运行 /data/local/tmp/vsock-echo 50000，然后：
+python -c "import socket; s=socket.socket(socket.AF_HYPERV, socket.SOCK_STREAM, socket.HV_PROTOCOL_RAW); s.connect(('<VmId>', '0000c350-facb-11e6-bd58-64006a7986d3')); s.sendall(b'ping'); print(s.recv(4))"
+```
+
+## 8. 日常启动与连接
 
 **[Windows 管理员]** 在 Hyper-V 管理器中启动 `WsaHyperVB2`，或执行：
 
@@ -253,7 +310,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-hyperv-b2.ps
 Start-VM -Name WsaHyperVB2
 ```
 
-VMConnect 窗口只显示 Hyper-V 标志属于正常现象；当前构建的 Android 不在 VMConnect 控制台上绘制画面。用 ADB 判断是否启动完成（启动后约 1–2 分钟）：
+VMConnect 窗口只显示 Hyper-V 标志属于正常现象；当前构建的 Android 不在 VMConnect 控制台上绘制画面。日常 VM 使用的是打包时的镜像：2026-12-25 打包的 `B2` 不含来宾代理和锁屏默认值；需要时按第 6 节重新打包到 `B2`（会覆盖其数据盘）。用 ADB 判断是否启动完成（启动后约 1–2 分钟）：
 
 ```powershell
 $adb = 'C:\ProgramData\WsaHyperV\B2\host-tools\adb.exe'
@@ -275,17 +332,21 @@ $ip = (Get-NetNeighbor -InterfaceAlias 'vEthernet (Default Switch)' -AddressFami
 & $adb -s "${ip}:5555" pull /data/local/tmp/screen.png .
 ```
 
-## 8. 迭代：改了什么，就重跑什么
+## 9. 迭代：改了什么，就重跑什么
 
 | 改动 | 重新执行 |
 |---|---|
-| `aosp-overlays/`（产品 mk、BoardConfig、init、fstab、sepolicy、测试 APK） | 第 3 节 → `m -j4`（必要时加探针 APK）→ 打包 → B2 验收 |
-| `tools/apply-aosp-runtime-patches.sh` | 第 3 节 → `m -j4` → 打包 → B2 验收 |
+| `aosp-overlays/`（产品 mk、BoardConfig、init、fstab、sepolicy、测试 APK、`wsa-bridge`） | 第 3 节 → `m -j4`（必要时加探针 APK）→ 打包 → B2 与 C1 验收 |
+| 来宾代理或 [宿主桥协议](protocol.md) | 两端与协议文档同一提交修改 → 第 3 节 → `m -j4` → 打包 → C1 验收 |
+| 只改宿主 `host/` | C1 验收（脚本会重新构建 `wsa-hostctl`） |
+| `tools/apply-aosp-runtime-patches.sh` | 第 3 节 → `m -j4` → 打包 → B2 与 C1 验收 |
 | 从产品中移除包或文件 | 构建前先执行 `m installclean`；构建后检查 `installed-files.txt` 与最终镜像，避免陈旧文件被重新打包 |
-| 内核配置（`build-hyperv-aosp-kernel.sh`） | 内核 → `m -j4` → 打包 → B2 验收 |
-| 分区、GRUB 或内核命令行（`package-hyperv-aosp.sh`） | 打包 → B2 验收 |
-| Windows 验收脚本 | B2 验收 |
-| `repo sync` 或更换源码标签 | 第 2 节重新生成并提交锁定 manifest → 第 3 节 → A2 与 B2 全量重建及全部验收 |
+| 内核配置（`build-hyperv-aosp-kernel.sh`） | 内核 → `m -j4` → 打包 → B2 与 C1 验收 |
+| 分区、GRUB 或内核命令行（`package-hyperv-aosp.sh`） | 打包 → B2 与 C1 验收 |
+| Windows 验收脚本或 `tools/WsaHyperV.psm1` | B2 与 C1 验收 |
+| `repo sync` 或更换源码标签 | 第 2 节重新生成并提交锁定 manifest → 第 3 节 → A2、B2、C1 全量重建及全部验收 |
+
+改动会影响 Soong 产品变量时（例如 `BoardConfig.mk` 中的 sepolicy 目录、`PRODUCT_PACKAGES`），会触发完整的 Soong 重新分析：本机约 30 分钟，`soong_build` 峰值约 19 GiB。只改 `PRODUCT_*_PROPERTIES` 一类 Kati 变量时，只重新生成 Kati，全量 `m -j4` 约 3.5 分钟（C1 加入锁屏默认值时实测 03:24）。只改 Java 源码、`.te` 文件或 prebuilt 文件内容时也不会重新分析，增量构建约 5 分钟。
 
 重新验收前删除旧 VM（`Remove-VM` 不删除 VHDX 文件）：
 
@@ -297,7 +358,7 @@ Remove-VM -Name WsaHyperVB2 -Force
 - VHDX 被启动过一次后就会写入 FRP、metadata 和 userdata，不再与 `SHA256SUMS` 一致；冷启动验收前必须重新打包。重新打包到 `B2` 会覆盖日常使用的数据盘；需要保留时用第 6 节的独立目录与独立 VM 验收。
 - 提交前运行 `tools/verify-aosp-tree.sh`，并在 [交接记录](status.md) 追加实际命令、结果和证据位置。
 
-## 9. 产物的可重复性边界
+## 10. 产物的可重复性边界
 
 | 产物 | 相同输入重复生成时 |
 |---|---|
@@ -311,7 +372,7 @@ Remove-VM -Name WsaHyperVB2 -Force
 
 判断是否一致时，比较 `SHA256SUMS` 中的非 VHDX 项以及 `manifest.txt` 的 `system_sha256` / `vendor_sha256`，不要直接比较 VHDX 哈希。
 
-## 10. 故障与经验
+## 11. 故障与经验
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
@@ -332,3 +393,10 @@ Remove-VM -Name WsaHyperVB2 -Force
 | `verify-aosp-tree.sh` 报 `aosp-overlays/ contains CR line endings`，或 APK 哈希与上次不同 | `aosp-overlays/` 在 Windows 工作副本中变成 CRLF，再被 rsync 进 AOSP。`.gitattributes` 只在检出时转换，不会改写已在工作副本中、由 Windows 编辑器写成 CRLF 的文件 | 用 `git ls-files --eol aosp-overlays` 检查，`w/` 列必须为 `lf`；转换为 LF 后重新暂存 overlay 并重建。不要用 PowerShell `Out-String` 判断行尾，它会自行加 CR |
 | 以 `\| Tee-Object` 等管道运行 B2 探针时，脚本已写出结果但外层命令不返回 | `adb start-server` 留下的 `adb fork-server` 继承了输出句柄 | 探针现在会在结束时停止自己启动的 ADB 服务；旧版本需按 PID 停止残留的 `adb.exe` |
 | 内核脚本报归档 SHA-256 不符 | 旧版脚本按归档字节校验，而 Gitiles 每次重新生成归档 | 使用当前脚本，按上游 commit 的 Git tree 校验 |
+| 构建报 `neverallow check failed ... domain.te ... vsock_socket (create bind connect accept)` | AOSP 只允许 AVF 服务使用 vsock，其访问策略针对 Android 托管的 VM | 来宾代理是 Android 作为来宾与宿主通信，与 goldfish、Trusty 相同；只给 `wsa_bridge_app` 加 `unconstrained_vsock_violators`，且不授予 `connect` |
+| `OpenApp` 返回 `LAUNCH_FAILED ... started but is not visible (sleeping=true ...)` | Android 锁屏正在显示，默认显示器处于 sleeping，新 Activity 被立即暂停 | 产品已设 `ro.lockscreen.disable.default=true`，但它只对全新 userdata 生效；旧数据盘需重新打包，或在开发镜像上执行一次 `locksettings set-disabled true` |
+| 宿主连接一直等到超时（`WSAETIMEDOUT 10060`） | 来宾端口无人监听：代理尚未启动或已崩溃；Hyper-V 不会立即拒绝 | `wsa-hostctl` 每次以 3 秒连接超时重试；超时仍连不上时用 ADB 查看 `logcat -s WsaBridge` |
+| 宿主连接立即报 `WSAEACCES (10013)` | 非管理员令牌 | 在提升权限的 PowerShell 中运行 |
+| 在开发 VM 上执行 `adb root` 后 `device offline` / `error: closed` | adbd 以 root 重启，TCP 连接断开 | `adb disconnect` 后重新 `adb connect` |
+| 用 `grep -c` 统计 logcat 中的 AVC 时始终得到 1 | 匹配到了 adbd 记录的这条 grep 命令本身 | 用带方括号的模式，例如 `grep '[a]vc: *denied'` |
+| 由 `powershell.exe` 运行的脚本向 `adb shell` 传带双引号的命令时，来宾报 `grep: *denied: No such file or directory`，计数为 0 | Windows PowerShell 5.1 不转义原生命令参数中的双引号，参数在 Windows 侧就被拆开，`adb` 再用空格拼接 | 远端命令里只用单引号；不要把这种 0 当作“没有拒绝” |
