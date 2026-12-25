@@ -1,0 +1,25 @@
+# Build trees and generated mirrors
+.repo/
+out/
+aosp/
+artifacts/
+logs/
+
+# Releasable or machine-specific binary artifacts
+*.apk
+*.deb
+*.img
+*.iso
+*.vhd
+*.vhdx
+*.jks
+*.keystore
+*.pem
+*.p12
+*.pfx
+
+# AOSP and IDE working state
+*.pyc
+__pycache__/
+.idea/
+.vscode/

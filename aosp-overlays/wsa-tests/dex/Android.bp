@@ -1,0 +1,10 @@
+android_app {
+    name: "WsaDexProbe",
+    srcs: ["src/**/*.java"],
+    manifest: "AndroidManifest.xml",
+    platform_apis: true,
+    certificate: "platform",
+    dex_preopt: {
+        enabled: false,
+    },
+}

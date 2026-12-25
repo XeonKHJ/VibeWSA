@@ -1,0 +1,40 @@
+# 架构与技术决策
+
+## 基线
+
+| 决策 | 选择及边界 |
+|---|---|
+| AOSP | 固定官方 `android-17.0.0_r2`；同步后保存锁定每个项目提交的 manifest。更新基线时记录平台标签、内核版本和迁移验证结果。 |
+| 参考设备 | `aosp_cf_x86_64_only_phone`，以该标签实际列出的 release 配置为准，开发使用 `userdebug`。在 Linux/KVM 上验证 Framework 行为，不在 Hyper-V 上直接运行这套设备镜像。 |
+| 产品设备 | 新建 `aosp_hyperv_x86_64`，单独维护产品配置、VINTF、init 与 SELinux 策略。为 Hyper-V 提供 UEFI 引导、内核、早期存储驱动和来宾 HAL；不假定 Cuttlefish 的 virtio 设备可直接替换。 |
+| 虚拟机 | Windows 11 x64 + Hyper-V Gen 2。启动及系统镜像和独立 userdata VHDX 分离；启停与清理脚本只操作本项目创建的 VM 和磁盘。 |
+| 启动探针 | B1 使用宿主附带的 WSL 6.18 内核验证 UEFI/VMBus/StorVSC/双 VHDX 设备层，仅作为开发基线；产品仍须构建或确认具备同等能力的 AOSP 内核，不把 WSL 内核视为发行依赖。 |
+| 开发签名 | B1 未签名 GRUB/探针内核只在 `WsaHyperVB1` 单机关闭 Secure Boot。宿主安全策略不变；发行前必须建立独立 EFI 签名链或选择可信加载器。 |
+| B2 产品内核 | AOSP `6.18.32` Hyper-V 内核内置 VMBus、StorVSC、NetVSC、vsock、输入、VKMS、BTF 和 system DMA-BUF heap。不能仅验证内核配置；Codec2 必须在 `/dev/dma_heap/system` 实际存在。 |
+| B2 存储 | system VHDX 使用物理分区：`sda10=metadata`、`sda11=misc`、`sda12=frp`；独立 userdata VHDX 只挂载 `sdb1`。FRP 不能复用 `/misc`。 |
+| B2 图形 | Hyper-V VKMS 只有 primary `card0`，没有 Cuttlefish 的 render node；仅 Hyper-V 产品将该节点标为 `gpu_device`，并保留 minigbm/HWC 文件、属性与 service contexts。Cuttlefish 参考产品标签不变。 |
+| B2 网络探针 | Default Switch 的 HNS 隔离 guest→host/gateway；不要把宿主 HTTP listener 当作验收前提。B2 默认从 Windows 物理默认路由取下一跳，普通 APK 经 Guest NetVSC 发出真实 HTTP 请求，可由参数覆盖端点。 |
+| 首版 APK | 纯 DEX 或带 x86_64 原生库，且不强依赖 GMS、Play Integrity 或受保护媒体。未声明的硬件功能不承诺兼容。 |
+
+## 分层
+
+- **Hyper-V 设备层**：串口诊断；内核具备 Android 用户空间所需能力，并支持 VMBus、Hyper-V 存储/网卡和 vsock。启动存储与挂载所需驱动应在早期可用。使用来宾虚拟以太网，由 Windows 管理 Wi-Fi；不模拟扫描、SSID 或 Wi-Fi Direct。
+- **AOSP 集成层**：用受限的系统服务创建显示器、管理 task、转发输入；来宾代理承载宿主协议。系统权限只授予需要它的组件，并按目标显示器检查调用。业务逻辑放在集成层，只有现有平台接口不足时才改 Framework。
+- **Windows 宿主层**：VM 管理器负责创建、启停和镜像更新；Win32 客户端管理窗口及用户操作；宿主代理提供受控 RPC。Hyper-V Socket 走宿主 `AF_HYPERV` 到来宾 `AF_VSOCK`，不依赖开放 ADB。控制和画面使用独立连接。
+- **画面层**：先做软件渲染、低分辨率单显示流，测量吞吐和延迟后再选编码方案。每路画面带窗口和几何版本信息，帧队列有上限并可丢弃过时帧。未授权显示内容或受保护表面不应被桥接；不依赖 GPU-P。
+
+## 窗口契约
+
+首版由一个受管 `HWND` 对应一个 Android 应用 task 和独立虚拟显示器；任务内弹窗和 Activity 仍由 Android 管理。窗口主键由 Windows 分配；`taskId`、`displayId` 由来宾分配，不作为跨 VM 重启的持久标识。重连后通过新的会话重新同步映射，拒绝旧会话的事件和帧。
+
+| 宿主动作 | 契约 |
+|---|---|
+| 打开 / 关闭窗口 | 创建输出 Surface 和虚拟显示器，再在目标显示器启动 task；关闭时回收该窗口的 task、显示器和流，不影响其他窗口。来宾拒绝在目标显示器启动时显式返回错误，不回落到默认屏。 |
+| 调整大小 / DPI | 用客户区像素尺寸和有效 DPI 请求调整显示器与输出 Surface；拖动时合并请求，结束后必发最终尺寸。来宾应答实际生效的几何和版本，帧与输入使用同一版本。 |
+| 最大化 / 全屏 | Windows 分别管理最大化和无边框全屏，保留退出后的原窗口位置与尺寸；来宾收到新客户区几何。Android 沉浸模式独立，不强制隐藏系统栏。 |
+| 旋转 | 区分宿主显示器方向变化与单个应用窗口的横竖布局切换。尊重应用方向限制；遇到不可调整或锁方向的应用，按比例留边，不拉伸。 |
+| 焦点 / 最小化 | 按已绑定的 `displayId` 路由键鼠；失焦时清理按下状态。最小化可暂停画面，但不结束 task。客户区留边不转成应用点击。 |
+
+第一个协议版本至少定义 `Hello`、`OpenApp`、`UpdateGeometry`、`SetFocus`、`Input`、`CloseWindow` 和错误响应。消息有长度上限，控制请求有超时；未知主版本拒绝连接。来宾以 VM 会话和有效窗口映射约束操作，不提供任意 shell 或宿主文件访问。
+
+蓝牙、摄像头、音频、剪贴板和文件共享都不是首版窗口里程碑的前置条件。其中蓝牙若要兼容未修改 APK，需单独设计 Android 蓝牙栈接口；Windows 的高层 BLE API 不能直接充当 Android HCI 控制器。

@@ -1,0 +1,31 @@
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+prebuilt_etc {
+    name: "wsa_hyperv_init_vendor_rc",
+    src: "init.wsa_hyperv.rc",
+    filename: "init.wsa_hyperv.rc",
+    vendor: true,
+    relative_install_path: "init",
+}
+
+prebuilt_etc {
+    name: "wsa_hyperv_ueventd_rc",
+    src: "ueventd.wsa_hyperv.rc",
+    filename: "ueventd.rc",
+    vendor: true,
+}
+
+prebuilt_etc {
+    name: "fstab.wsa_hyperv",
+    src: "fstab.wsa_hyperv",
+    vendor: true,
+}
+
+prebuilt_etc {
+    name: "fstab.wsa_hyperv.vendor_ramdisk",
+    src: "fstab.wsa_hyperv",
+    filename: "fstab.wsa_hyperv",
+    vendor_ramdisk: true,
+}

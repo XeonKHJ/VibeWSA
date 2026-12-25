@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# -gt 1 || $# -eq 1 && "$1" == "-h" ]]; then
+  echo "usage: AOSP_SOURCE_ROOT=/path/to/aosp $0" >&2
+  exit 2
+fi
+
+project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+aosp_root="${AOSP_SOURCE_ROOT:-${1:-/home/$USER/aosp/src}}"
+source_root="$project_root/aosp-overlays"
+target_root="$aosp_root/vendor/wsa"
+
+if [[ ! -f "$aosp_root/build/envsetup.sh" ]]; then
+  echo "AOSP source root is invalid: $aosp_root" >&2
+  exit 1
+fi
+
+mkdir -p "$target_root"
+rsync -a --delete \
+  --exclude='wsa-runtime/' \
+  --exclude='wsa_hyperv_x86_64/kernel/' \
+  "$source_root/" "$target_root/"
+
+microdroid_overlay="$source_root/wsa-runtime/microdroid-exit"
+microdroid_source="$aosp_root/packages/modules/Virtualization/tests/testapk/src/native/exitbinary.cpp"
+microdroid_target_root="$aosp_root/packages/modules/Virtualization/wsa_microdroid_exit"
+microdroid_target="$microdroid_target_root/src/native/exitbinary.cpp"
+if [[ ! -f "$microdroid_source" ]]; then
+  echo "missing AOSP Microdroid exit source: $microdroid_source" >&2
+  exit 1
+fi
+rsync -a --delete "$microdroid_overlay/" "$microdroid_target_root/"
+mkdir -p "$(dirname "$microdroid_target")"
+cp "$microdroid_source" "$microdroid_target"
+
+echo "staged AOSP overlays at $target_root"

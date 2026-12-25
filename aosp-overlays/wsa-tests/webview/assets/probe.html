@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WSA WebView Probe</title>
+<style>
+body { font: 24px sans-serif; margin: 32px; }
+#status { color: #137333; }
+</style>
+<h1>WSA WebView Probe</h1>
+<p id="status">JavaScript not executed</p>
+<script>
+document.querySelector("#status").textContent =
+    "webview-ok " + innerWidth + "x" + innerHeight;
+</script>

@@ -1,0 +1,450 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+  cat >&2 <<'EOF'
+usage: OUTPUT_DIRECTORY=/mnt/c/ProgramData/WsaHyperV/B2 package-hyperv-aosp.sh
+
+Packages aosp_hyperv_x86_64 into two Hyper-V VHDX disks:
+  - system VHDX: EFI System Partition + physical Android partitions
+  - data VHDX: independent userdata
+
+Optional environment:
+  AOSP_SOURCE_ROOT
+  OUTPUT_DIRECTORY
+  WSA_GRUB_ROOT
+  WSA_QEMU_ROOT
+  WSA_FAT_ROOT
+  WSA_MTOOLS_ROOT
+  WSA_PACKAGE_OVERWRITE=1
+EOF
+}
+
+if [[ $# -ne 0 ]]; then
+  usage
+  exit 2
+fi
+
+aosp_root="${AOSP_SOURCE_ROOT:-$HOME/aosp/src}"
+product_out="$aosp_root/out/target/product/wsa_hyperv_x86_64"
+output_dir="${OUTPUT_DIRECTORY:-/mnt/c/ProgramData/WsaHyperV/B2}"
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+fstab_source="$aosp_root/vendor/wsa/wsa_hyperv_x86_64/fstab.wsa_hyperv"
+local_tools="$HOME/.local/share/wsa/hyperv-b2-tools"
+grub_root="${WSA_GRUB_ROOT:-$HOME/.local/share/wsa/hyperv-b1-grub/root}"
+qemu_root="${WSA_QEMU_ROOT:-$HOME/.local/share/wsa/qemu-utils/root}"
+fat_root="${WSA_FAT_ROOT:-$local_tools/dosfstools}"
+mtools_root="${WSA_MTOOLS_ROOT:-$local_tools/mtools}"
+qemu_lib="$qemu_root/usr/lib/x86_64-linux-gnu"
+qemu_img="$qemu_root/usr/bin/qemu-img"
+grub_mkimage="$grub_root/usr/bin/grub-mkimage"
+grub_modules="$grub_root/usr/lib/grub/x86_64-efi"
+mkfs_fat="$fat_root/usr/sbin/mkfs.fat"
+mcopy="$mtools_root/usr/bin/mcopy"
+mmd="$mtools_root/usr/bin/mmd"
+unpack_bootimg="$aosp_root/out/host/linux-x86/bin/unpack_bootimg"
+simg2img="$aosp_root/out/host/linux-x86/bin/simg2img"
+lz4="$aosp_root/out/host/linux-x86/bin/lz4"
+adb_exe="$aosp_root/out/host/windows-x86/bin/adb.exe"
+adb_win_api="$aosp_root/out/host/windows-x86/lib/AdbWinApi.dll"
+
+for required in \
+    "$product_out/kernel" \
+    "$product_out/system.img" \
+    "$product_out/product.img" \
+    "$product_out/system_ext.img" \
+    "$product_out/userdata.img" \
+    "$product_out/vendor.img" \
+    "$product_out/vendor_dlkm.img" \
+    "$product_out/odm.img" \
+    "$product_out/odm_dlkm.img" \
+    "$product_out/system_dlkm.img" \
+    "$fstab_source" \
+    "$product_out/vendor_boot.img" \
+    "$product_out/init_boot.img" \
+    "$product_out/vendor-bootconfig.img" \
+    "$unpack_bootimg" \
+    "$simg2img" \
+    "$lz4"; do
+  [[ -f "$required" ]] || {
+    echo "Required AOSP B2 artifact is missing: $required" >&2
+    exit 1
+  }
+done
+
+[[ -x "$grub_mkimage" && -d "$grub_modules" ]] || {
+  echo "GRUB EFI tools are missing below $grub_root" >&2
+  exit 1
+}
+[[ -x "$qemu_img" ]] || {
+  echo "Local qemu-img is missing below $qemu_root" >&2
+  exit 1
+}
+command -v sgdisk >/dev/null 2>&1 || {
+  echo "sgdisk is required to create GPT layouts" >&2
+  exit 1
+}
+command -v mkfs.ext4 >/dev/null 2>&1 || {
+  echo "mkfs.ext4 is required to initialize metadata" >&2
+  exit 1
+}
+
+ensure_deb_tool() {
+  local package="$1"
+  local root="$2"
+  local executable="$3"
+  if [[ -x "$executable" ]]; then
+    return
+  fi
+  mkdir -p "$root/debs" "$root"
+  (
+    cd "$root/debs"
+    apt-get download "$package"
+  )
+  find "$root/debs" -maxdepth 1 -type f -name '*.deb' \
+    -exec dpkg-deb -x {} "$root" \;
+  [[ -x "$executable" ]] || {
+    echo "Failed to prepare local tool package $package below $root" >&2
+    exit 1
+  }
+}
+
+ensure_deb_tool dosfstools "$fat_root" "$mkfs_fat"
+ensure_deb_tool mtools "$mtools_root" "$mcopy"
+[[ -x "$mmd" ]] || {
+  echo "mmd is missing from $mtools_root" >&2
+  exit 1
+}
+
+case "$output_dir" in
+  /|"$HOME"|"$aosp_root")
+    echo "Refusing unsafe B2 output directory: $output_dir" >&2
+    exit 1
+    ;;
+esac
+
+system_vhdx="$output_dir/wsa-b2-system.vhdx"
+data_vhdx="$output_dir/wsa-b2-data.vhdx"
+if [[ -e "$system_vhdx" || -e "$data_vhdx" ]]; then
+  if [[ "${WSA_PACKAGE_OVERWRITE:-0}" != 1 ]]; then
+    echo "B2 VHDX output already exists; set WSA_PACKAGE_OVERWRITE=1" >&2
+    exit 1
+  fi
+  rm -f -- "$system_vhdx" "$data_vhdx"
+fi
+
+mkdir -p "$output_dir/host-tools" "$output_dir/apks"
+mkdir -p "$HOME/aosp/work"
+work_dir="$(mktemp -d "$HOME/aosp/work/b2-package.XXXXXX")"
+cleanup() {
+  rm -rf -- "$work_dir"
+}
+trap cleanup EXIT
+
+"$unpack_bootimg" --boot_img "$product_out/vendor_boot.img" \
+  --out "$work_dir/vendor_boot" >/dev/null
+"$unpack_bootimg" --boot_img "$product_out/init_boot.img" \
+  --out "$work_dir/init_boot" >/dev/null
+
+[[ -f "$work_dir/vendor_boot/vendor_ramdisk00" ]] || {
+  echo "vendor_boot.img has no first vendor ramdisk" >&2
+  exit 1
+}
+[[ -f "$work_dir/init_boot/ramdisk" ]] || {
+  echo "init_boot.img has no generic ramdisk" >&2
+  exit 1
+}
+
+"$lz4" -dc "$work_dir/vendor_boot/vendor_ramdisk00" \
+  >"$work_dir/vendor.cpio"
+"$lz4" -dc "$work_dir/init_boot/ramdisk" \
+  >"$work_dir/init.cpio"
+
+python3 - "$work_dir/vendor.cpio" "$fstab_source" <<'PY'
+import sys
+from pathlib import Path
+
+archive_path = Path(sys.argv[1])
+replacement = Path(sys.argv[2]).read_bytes()
+archive = bytearray(archive_path.read_bytes())
+target = b"first_stage_ramdisk/system/etc/fstab.wsa_hyperv"
+offset = 0
+found = False
+
+while offset + 110 <= len(archive):
+    while archive[offset : offset + 6] != b"070701":
+        offset += 1
+        if offset + 110 > len(archive):
+            break
+    if archive[offset : offset + 6] != b"070701":
+        break
+
+    header = offset
+    name_size = int(archive[header + 94 : header + 102], 16)
+    file_size = int(archive[header + 54 : header + 62], 16)
+    name_start = header + 110
+    name = bytes(archive[name_start : name_start + name_size - 1])
+    data_start = (name_start + name_size + 3) & ~3
+    data_end = data_start + file_size
+
+    if name == target:
+        original_size = data_end - data_start
+        if len(replacement) > original_size:
+            raise SystemExit(
+                f"{target.decode()} grew from {original_size} to {len(replacement)} bytes"
+            )
+        archive[data_start:data_end] = (
+            replacement + b" " * (original_size - len(replacement))
+        )
+        found = True
+        break
+
+    if name == b"TRAILER!!!":
+        break
+    offset = (data_end + 3) & ~3
+
+if not found:
+    raise SystemExit(f"CPIO entry not found: {target.decode()}")
+
+if b"\r" in archive[data_start:data_end]:
+    raise SystemExit("Hyper-V fstab still contains carriage returns")
+
+archive_path.write_bytes(archive)
+PY
+
+cat "$work_dir/vendor.cpio" "$work_dir/init.cpio" \
+  >"$work_dir/initramfs.cpio"
+
+vendor_cmdline="$(
+  "$unpack_bootimg" --boot_img "$product_out/vendor_boot.img" 2>/dev/null |
+    sed -n 's/^vendor command line args: //p'
+)"
+bootconfig_args="$(
+  tr '\n' ' ' <"$product_out/vendor-bootconfig.img"
+)"
+kernel_cmdline="$(printf '%s %s' "$vendor_cmdline" "$bootconfig_args" |
+  sed -E 's/(^|[[:space:]])bootconfig([[:space:]]|$)/\1\2/g' |
+  tr -s ' ')"
+if [[ " $kernel_cmdline " != *" androidboot.force_normal_boot=1 "* ]]; then
+  kernel_cmdline="$kernel_cmdline androidboot.force_normal_boot=1"
+fi
+
+grep -q 'androidboot.hardware=wsa_hyperv' <<<"$kernel_cmdline" || {
+  echo "Hyper-V hardware bootconfig is absent from vendor_boot.img" >&2
+  exit 1
+}
+grep -q 'androidboot.fstab_suffix=wsa_hyperv' <<<"$kernel_cmdline" || {
+  echo "Hyper-V fstab bootconfig is absent from vendor_boot.img" >&2
+  exit 1
+}
+
+cat >"$work_dir/grub.cfg" <<EOF
+serial --unit=0 --speed=115200 --word=8 --parity=no --stop=1
+terminal_input serial
+terminal_output serial
+search --no-floppy --file /vmlinuz --set=root
+echo "WSA_B2_PHASE=UEFI_GRUB_OK"
+linux /vmlinuz $kernel_cmdline
+initrd /initramfs.cpio
+boot
+EOF
+
+"$grub_mkimage" \
+  --output "$work_dir/BOOTX64.EFI" \
+  --format x86_64-efi \
+  --directory "$grub_modules" \
+  --prefix '(hd0,gpt1)' \
+  --config "$work_dir/grub.cfg" \
+  echo fat gzio linux normal part_gpt search search_fs_file serial terminal
+
+truncate -s 256M "$work_dir/esp.img"
+"$mkfs_fat" -n WSAEFI -F 32 "$work_dir/esp.img" >/dev/null
+"$mmd" -i "$work_dir/esp.img" ::/EFI
+"$mmd" -i "$work_dir/esp.img" ::/EFI/BOOT
+"$mcopy" -i "$work_dir/esp.img" "$work_dir/BOOTX64.EFI" \
+  ::/EFI/BOOT/BOOTX64.EFI
+"$mcopy" -i "$work_dir/esp.img" "$product_out/kernel" ::/vmlinuz
+"$mcopy" -i "$work_dir/esp.img" "$work_dir/initramfs.cpio" \
+  ::/initramfs.cpio
+"$mcopy" -i "$work_dir/esp.img" "$work_dir/grub.cfg" ::/grub.cfg
+
+truncate -s 9G "$work_dir/system.raw"
+sgdisk --zap-all \
+  --new=1:2048:+256M --typecode=1:ef00 --change-name=1:ESP \
+  --new=2:0:+1400M --typecode=2:8300 --change-name=2:sda2 \
+  --new=3:0:+360M --typecode=3:8300 --change-name=3:sda3 \
+  --new=4:0:+300M --typecode=4:8300 --change-name=4:sda4 \
+  --new=5:0:+360M --typecode=5:8300 --change-name=5:sda5 \
+  --new=6:0:+32M --typecode=6:8300 --change-name=6:sda6 \
+  --new=7:0:+32M --typecode=7:8300 --change-name=7:sda7 \
+  --new=8:0:+32M --typecode=8:8300 --change-name=8:sda8 \
+  --new=9:0:+64M --typecode=9:8300 --change-name=9:sda9 \
+  --new=10:0:+64M --typecode=10:8300 --change-name=10:sda10 \
+  --new=11:0:+8M --typecode=11:8300 --change-name=11:sda11 \
+  --new=12:0:+8M --typecode=12:8300 --change-name=12:frp \
+  "$work_dir/system.raw" >/dev/null
+dd if="$work_dir/esp.img" of="$work_dir/system.raw" \
+  bs=1M seek=1 conv=notrunc,sparse status=progress
+
+partition_start() {
+  local disk="$1"
+  local number="$2"
+  sgdisk --info="$number" "$disk" |
+    sed -n 's/First sector: \([0-9]*\).*/\1/p'
+}
+
+unsparse_image() {
+  local source="$1"
+  local destination="$2"
+  if python3 - "$source" <<'PY'
+import sys
+
+with open(sys.argv[1], "rb") as stream:
+    is_sparse = int.from_bytes(stream.read(4), "little") == 0xED26FF3A
+raise SystemExit(0 if is_sparse else 1)
+PY
+  then
+    "$simg2img" "$source" "$destination"
+  else
+    cp --sparse=always -- "$source" "$destination"
+  fi
+}
+
+partition_images=(
+  "2:system.img:1400"
+  "3:product.img:360"
+  "4:system_ext.img:300"
+  "5:vendor.img:360"
+  "6:vendor_dlkm.img:32"
+  "7:odm.img:32"
+  "8:odm_dlkm.img:32"
+  "9:system_dlkm.img:64"
+)
+for entry in "${partition_images[@]}"; do
+  IFS=: read -r partition image maximum_mib <<<"$entry"
+  unsparse_image "$product_out/$image" "$work_dir/$image.raw"
+  sector="$(partition_start "$work_dir/system.raw" "$partition")"
+  image_bytes="$(stat -c %s "$work_dir/$image.raw")"
+  (( image_bytes <= maximum_mib * 1024 * 1024 )) || {
+    echo "$image exceeds its $maximum_mib MiB GPT partition" >&2
+    exit 1
+  }
+  dd if="$work_dir/$image.raw" of="$work_dir/system.raw" \
+    bs=1M seek=$((sector / 2048)) \
+    conv=notrunc,sparse status=progress
+done
+
+truncate -s 64M "$work_dir/metadata.img"
+mkfs.ext4 -q -F -L metadata "$work_dir/metadata.img"
+truncate -s 9G "$work_dir/data.raw"
+sgdisk --zap-all \
+  --new=1:2048:+8192M --typecode=1:8300 --change-name=1:sdb1 \
+  "$work_dir/data.raw" >/dev/null
+
+metadata_sector="$(partition_start "$work_dir/system.raw" 10)"
+userdata_sector="$(partition_start "$work_dir/data.raw" 1)"
+for sector in "$metadata_sector" "$userdata_sector"; do
+  [[ -n "$sector" ]] || {
+    echo "Could not determine data partition start" >&2
+    exit 1
+  }
+  (( sector % 2048 == 0 )) || {
+    echo "Data partition is not MiB-aligned: sector $sector" >&2
+    exit 1
+  }
+done
+
+dd if="$work_dir/metadata.img" of="$work_dir/system.raw" \
+  bs=1M seek=$((metadata_sector / 2048)) \
+  conv=notrunc,sparse status=progress
+unsparse_image "$product_out/userdata.img" "$work_dir/userdata.raw"
+dd if="$work_dir/userdata.raw" of="$work_dir/data.raw" \
+  bs=1M seek=$((userdata_sector / 2048)) \
+  conv=notrunc,sparse status=progress
+
+python3 - "$work_dir/system.raw" "$work_dir/data.raw" <<'PY'
+import os
+import sys
+
+os.sync()
+for path in sys.argv[1:]:
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.posix_fadvise(
+            descriptor,
+            0,
+            0,
+            os.POSIX_FADV_DONTNEED,
+        )
+    finally:
+        os.close(descriptor)
+PY
+
+env LD_LIBRARY_PATH="$qemu_lib" "$qemu_img" convert \
+  -p -m 1 -T none -S 4M -f raw -O vhdx -o block_size=2097152 \
+  "$work_dir/system.raw" "$system_vhdx"
+env LD_LIBRARY_PATH="$qemu_lib" "$qemu_img" convert \
+  -p -m 1 -T none -S 4M -f raw -O vhdx -o block_size=2097152 \
+  "$work_dir/data.raw" "$data_vhdx"
+
+[[ -x "$adb_exe" ]] ||
+  { echo "Windows ADB is missing: $adb_exe" >&2; exit 1; }
+[[ -f "$adb_win_api" ]] ||
+  { echo "Windows ADB support DLL is missing: $adb_win_api" >&2; exit 1; }
+cp -- "$adb_exe" "$output_dir/host-tools/adb.exe"
+cp -- "$adb_win_api" "$output_dir/host-tools/AdbWinApi.dll"
+
+for package in WsaDexProbe WsaNativeProbe WsaWebViewProbe; do
+  apk="$(
+    find "$product_out" -type f -name "${package}.apk" -print -quit
+  )"
+  [[ -n "$apk" ]] || {
+    echo "B2 probe APK is missing: $package" >&2
+    exit 1
+  }
+  cp -- "$apk" "$output_dir/apks/${package}.apk"
+done
+
+cp -- "$work_dir/grub.cfg" "$output_dir/grub.cfg"
+cp -- "$work_dir/BOOTX64.EFI" "$output_dir/BOOTX64.EFI"
+cp -- "$work_dir/initramfs.cpio" "$output_dir/initramfs.cpio"
+cp -- "$product_out/kernel" "$output_dir/vmlinuz"
+cp -- "$aosp_root/vendor/wsa/wsa_hyperv_x86_64/kernel/manifest.txt" \
+  "$output_dir/kernel-manifest.txt"
+
+{
+  echo "product=aosp_hyperv_x86_64-cp4a-userdebug"
+  echo "system_vhdx=$system_vhdx"
+  echo "data_vhdx=$data_vhdx"
+  echo "kernel_cmdline=$kernel_cmdline"
+  echo "system_sha256=$(sha256sum "$product_out/system.img" | cut -d' ' -f1)"
+  echo "vendor_sha256=$(sha256sum "$product_out/vendor.img" | cut -d' ' -f1)"
+  echo "userdata_sha256=$(sha256sum "$product_out/userdata.img" | cut -d' ' -f1)"
+  echo "packaged_utc=$(date -u +%FT%TZ)"
+} >"$output_dir/manifest.txt"
+
+(
+  cd "$output_dir"
+  sha256sum \
+    wsa-b2-system.vhdx \
+    wsa-b2-data.vhdx \
+    BOOTX64.EFI \
+    grub.cfg \
+    initramfs.cpio \
+    vmlinuz \
+    host-tools/adb.exe \
+    host-tools/AdbWinApi.dll \
+    apks/WsaDexProbe.apk \
+    apks/WsaNativeProbe.apk \
+    apks/WsaWebViewProbe.apk \
+    >SHA256SUMS
+)
+
+env LD_LIBRARY_PATH="$qemu_lib" "$qemu_img" info "$system_vhdx"
+env LD_LIBRARY_PATH="$qemu_lib" "$qemu_img" info "$data_vhdx"
+sgdisk --print "$work_dir/system.raw"
+sgdisk --print "$work_dir/data.raw"
+(
+  cd "$output_dir"
+  sha256sum -c SHA256SUMS
+)

@@ -1,0 +1,146 @@
+package org.wsa.probe.dex;
+
+import android.app.Activity;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.content.res.Configuration;
+import android.os.Bundle;
+import android.text.InputType;
+import android.util.Log;
+import android.view.ViewGroup;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+
+public class MainActivity extends Activity {
+    private static final String TAG = "WsaDexProbe";
+    private TextView status;
+    private EditText input;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        int padding = (int) (16 * getResources().getDisplayMetrics().density);
+        root.setPadding(padding, padding, padding, padding);
+
+        status = new TextView(this);
+        status.setTextIsSelectable(true);
+        input = new EditText(this);
+        input.setHint("focus/input isolation probe");
+        input.setInputType(InputType.TYPE_CLASS_TEXT);
+
+        root.addView(
+                status,
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(
+                input,
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT));
+        setContentView(root);
+
+        SharedPreferences preferences = getSharedPreferences("probe", Context.MODE_PRIVATE);
+        int run = preferences.getInt("run", 0) + 1;
+        preferences.edit().putInt("run", run).apply();
+        updateStatus(getResources().getConfiguration(), run);
+
+        String networkUrl = getIntent().getStringExtra("network_url");
+        if (networkUrl != null && !networkUrl.isEmpty()) {
+            testNetwork(networkUrl);
+        }
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration configuration) {
+        super.onConfigurationChanged(configuration);
+        SharedPreferences preferences = getSharedPreferences("probe", Context.MODE_PRIVATE);
+        updateStatus(configuration, preferences.getInt("run", 0));
+    }
+
+    private void updateStatus(Configuration configuration, int run) {
+        int displayId = getDisplay().getDisplayId();
+        int width = getResources().getDisplayMetrics().widthPixels;
+        int height = getResources().getDisplayMetrics().heightPixels;
+        String orientation =
+                configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+                        ? "landscape"
+                        : "portrait";
+        String value =
+                "mode="
+                        + getClass().getSimpleName()
+                        + "\ndisplayId="
+                        + displayId
+                        + "\nsize="
+                        + width
+                        + "x"
+                        + height
+                        + "px\nsizeDp="
+                        + configuration.screenWidthDp
+                        + "x"
+                        + configuration.screenHeightDp
+                        + "\ndensityDpi="
+                        + getResources().getDisplayMetrics().densityDpi
+                        + "\norientation="
+                        + orientation
+                        + "\nrun="
+                        + run;
+        status.setText(value);
+        Log.i(TAG, value.replace('\n', ' '));
+    }
+
+    private void testNetwork(String networkUrl) {
+        new Thread(
+                        () -> {
+                            String result;
+                            try {
+                                URL url = new URL(networkUrl);
+                                HttpURLConnection connection =
+                                        (HttpURLConnection) url.openConnection();
+                                connection.setConnectTimeout(5000);
+                                connection.setReadTimeout(5000);
+                                int responseCode = connection.getResponseCode();
+                                StringBuilder body = new StringBuilder();
+                                try (BufferedReader reader =
+                                        new BufferedReader(
+                                                new InputStreamReader(
+                                                        connection.getInputStream(),
+                                                        StandardCharsets.UTF_8))) {
+                                    String line;
+                                    while ((line = reader.readLine()) != null) {
+                                        body.append(line);
+                                    }
+                                }
+                                connection.disconnect();
+                                result =
+                                        "network-ok code="
+                                                + responseCode
+                                                + " body="
+                                                + body;
+                            } catch (Exception exception) {
+                                result =
+                                        "network-fail "
+                                                + exception.getClass().getSimpleName()
+                                                + " "
+                                                + exception.getMessage();
+                            }
+                            String finalResult = result;
+                            runOnUiThread(
+                                    () -> {
+                                        status.append("\n" + finalResult);
+                                        Log.i(TAG, finalResult);
+                                    });
+                        },
+                        "wsa-network-probe")
+                .start();
+    }
+}

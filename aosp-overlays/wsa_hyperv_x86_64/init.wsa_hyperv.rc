@@ -1,0 +1,27 @@
+on early-init
+    setprop ro.hw_timeout_multiplier 3
+    setprop hypervisor.memory_reclaim.supported 1
+
+on fs
+    mount_all --early
+    chmod 0622 /dev/kmsg
+
+on late-fs
+    mount_all --late
+    write /dev/kmsg "WSA_HYPERV_GUEST_BUILD_FINGERPRINT: ${ro.build.fingerprint}"
+
+on post-fs-data
+    mkdir /data/vendor/modem_dump 0777 system system
+    mkdir /data/vendor/radio 0777 system system
+
+on boot
+    setprop ro.hardware.audio.primary goldfish
+
+on property:sys.boot_completed=1
+    write /dev/kmsg "WSA_HYPERV_ANDROID_BOOT_COMPLETED"
+
+service wsa_hyperv_serial_logging /system/bin/logcat -b all -v threadtime -f /dev/ttyS0 *:I
+    class main
+    user logd
+    group root logd
+    seclabel u:r:logpersist:s0

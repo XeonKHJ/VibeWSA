@@ -1,0 +1,1403 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+aosp_root="${AOSP_SOURCE_ROOT:-/home/$USER/aosp/src}"
+project="$aosp_root/platform_testing"
+build_file="$project/Android.bp"
+
+if [[ ! -f "$project/Android.bp" ]]; then
+  echo "AOSP platform_testing project is invalid: $project" >&2
+  exit 1
+fi
+
+cuttlefish_device_mk="$aosp_root/device/google/cuttlefish/shared/device.mk"
+python3 - "$cuttlefish_device_mk" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+original = "$(call soong_config_set_bool,cuttlefish_config,use_general_files,true)\n"
+patched = """ifneq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+$(call soong_config_set_bool,cuttlefish_config,use_general_files,true)
+endif
+"""
+if patched in text:
+    print("Cuttlefish generic init package guard is already applied")
+elif text.count(original) == 1:
+    path.write_text(text.replace(original, patched))
+    print("applied Cuttlefish generic init package guard for Hyper-V")
+else:
+    raise SystemExit("could not uniquely locate Cuttlefish use_general_files switch")
+PY
+
+cuttlefish_bluetooth_mk="$aosp_root/device/google/cuttlefish/shared/bluetooth/device_vendor.mk"
+python3 - "$cuttlefish_bluetooth_mk" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+original = "ifeq ($(BOARD_HAVE_BLUETOOTH), true)\n"
+patched = """BOARD_HAVE_BLUETOOTH_EFFECTIVE := $(BOARD_HAVE_BLUETOOTH)
+ifeq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+BOARD_HAVE_BLUETOOTH_EFFECTIVE := false
+endif
+ifeq ($(BOARD_HAVE_BLUETOOTH_EFFECTIVE), true)
+"""
+if patched in text:
+    print("Cuttlefish Bluetooth Hyper-V exclusion is already applied")
+elif text.count(original) == 1:
+    path.write_text(text.replace(original, patched))
+    print("applied Cuttlefish Bluetooth Hyper-V exclusion")
+else:
+    raise SystemExit("could not uniquely locate Cuttlefish Bluetooth condition")
+PY
+
+cuttlefish_phone_vendor_mk="$aosp_root/device/google/cuttlefish/shared/phone/device_vendor.mk"
+python3 - "$cuttlefish_phone_vendor_mk" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+original = """PRODUCT_VENDOR_PROPERTIES += \\
+    ro.frp.pst=/dev/block/by-name/frp
+"""
+patched = """ifneq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+PRODUCT_VENDOR_PROPERTIES += \\
+    ro.frp.pst=/dev/block/by-name/frp
+endif
+"""
+if patched in text:
+    print("Cuttlefish FRP Hyper-V override is already applied")
+elif text.count(original) == 1:
+    path.write_text(text.replace(original, patched))
+    print("applied Cuttlefish FRP Hyper-V override")
+else:
+    raise SystemExit("could not uniquely locate Cuttlefish FRP property")
+PY
+
+cuttlefish_shared_device_mk="$aosp_root/device/google/cuttlefish/shared/device.mk"
+python3 - "$cuttlefish_shared_device_mk" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+original = """PRODUCT_PACKAGES += \\
+    CuttlefishService \\
+    socket_vsock_proxy \\
+"""
+patched = """ifneq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+PRODUCT_PACKAGES += CuttlefishService
+endif
+
+PRODUCT_PACKAGES += \\
+    socket_vsock_proxy \\
+"""
+if patched in text:
+    print("Cuttlefish service Hyper-V exclusion is already applied")
+elif text.count(original) == 1:
+    path.write_text(text.replace(original, patched))
+    print("applied Cuttlefish service Hyper-V exclusion")
+else:
+    raise SystemExit("could not uniquely locate CuttlefishService package")
+PY
+
+soong_file="$aosp_root/build/soong/ui/build/soong.go"
+python3 - "$soong_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+original = "\tinvocationEnv := make(map[string]string)\n"
+patched = """	invocationEnv := make(map[string]string)
+	for _, name := range []string{"GOMEMLIMIT", "GOGC", "GOMAXPROCS"} {
+		if value := os.Getenv(name); value != "" {
+			invocationEnv[name] = value
+		}
+	}
+"""
+if patched in text:
+    print("Soong Go memory environment propagation is already applied")
+elif text.count(original) == 1:
+    path.write_text(text.replace(original, patched))
+    print("applied Soong Go memory environment propagation")
+else:
+    raise SystemExit("could not uniquely locate Soong invocation environment")
+PY
+
+python3 - "$build_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+original = """test_package {
+    name: "emulator_tests",
+    tests: [
+        "mediaframeworktest",
+        "CtsFragmentTestCases",
+        "HelloWorldTests",
+    ],
+"""
+patched = original.replace("    tests: [", "    tests_if_exist_common: [")
+if patched in text and original not in text:
+    print("platform_testing runtime patch is already applied")
+elif text.count(original) == 1:
+    path.write_text(text.replace(original, patched))
+    print("applied platform_testing runtime patch")
+else:
+    raise SystemExit("could not uniquely locate the emulator_tests package")
+PY
+
+platform_testing_file="$aosp_root/platform_testing/Android.bp"
+python3 - "$platform_testing_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+module_name = 'name: "continuous_instrumentation_tests"'
+marker = text.index(module_name)
+package_start = text.rfind("test_package {", 0, marker)
+device_fields = text.index("\n    device_first_tests:", marker)
+section = text[package_start:device_fields]
+if "\n    tests: [],\n" in section:
+    print("continuous_instrumentation_tests patch is already applied")
+else:
+    start = text.index("\n    tests: [", marker, device_fields)
+    path.write_text(text[:start] + "\n    tests: [],\n" + text[device_fields:])
+    print("made continuous_instrumentation_tests dependencies optional")
+PY
+
+python3 - "$platform_testing_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+module_name = 'name: "platform_tests"'
+marker = text.index(module_name)
+package_start = text.rfind("test_package {", 0, marker)
+next_package = text.index("\ntest_package {", marker)
+section = text[package_start:next_package]
+if "\n    tests: [],\n" in section:
+    print("platform_tests required lists are already cleared")
+else:
+    start = text.index("\n    tests: [", marker, next_package)
+    device_first = text.index("\n    device_first_tests:", marker, next_package)
+    text = text[:start] + "\n    tests: [],\n" + text[device_first:]
+    device_first = text.index("\n    device_first_tests:", marker)
+    device_both = text.index("\n    device_both_tests:", device_first)
+    text = text[:device_first] + "\n    device_first_tests: [],\n" + text[device_both:]
+    device_both = text.index("\n    device_both_tests:", marker)
+    host_tests = text.index("\n    host_tests:", device_both)
+    text = text[:device_both] + "\n    device_both_tests: [],\n" + text[host_tests:]
+    host_tests = text.index("\n    host_tests:", marker)
+    optional_common = text.index("\n    tests_if_exist_common:", host_tests)
+    text = text[:host_tests] + "\n    host_tests: [],\n" + text[optional_common:]
+    path.write_text(text)
+    print("cleared platform_tests required device and host lists")
+PY
+
+python3 - "$platform_testing_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+module_name = 'name: "continuous_instrumentation_metric_tests"'
+marker = text.index(module_name)
+package_start = text.rfind("test_package {", 0, marker)
+device_fields = text.index("\n    device_first_tests:", marker)
+section = text[package_start:device_fields]
+if "\n    tests: [],\n" in section:
+    print("continuous_instrumentation_metric_tests patch is already applied")
+else:
+    start = text.index("\n    tests: [", marker, device_fields)
+    text = text[:start] + "\n    tests: [],\n" + text[device_fields:]
+
+device_fields = text.index("\n    device_first_tests:", marker)
+device_both = text.index("\n    device_both_tests:", device_fields)
+text = text[:device_fields] + "\n    device_first_tests: [],\n" + text[device_both:]
+host_tests = text.index("\n    host_tests:", marker)
+dist = text.index("\n    dist:", host_tests)
+text = text[:host_tests] + "\n    host_tests: [],\n" + text[dist:]
+path.write_text(text)
+print("cleared continuous_instrumentation_metric_tests required lists")
+PY
+
+python3 - "$platform_testing_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+
+
+def clear_field(value: str, module: str, field: str, next_field: str) -> str:
+    module_name = f'name: "{module}"'
+    marker = value.index(module_name)
+    package_end = value.index("\ntest_package {", marker)
+    start = value.index(f"\n    {field}:", marker, package_end)
+    end = value.index(f"\n    {next_field}:", start, package_end)
+    replacement = f"\n    {field}: [],\n"
+    if value[start:end] == replacement:
+        return value
+    return value[:start] + replacement + value[end:]
+
+
+updated = text
+for module in ("continuous_native_tests", "continuous_native_metric_tests"):
+    updated = clear_field(
+        updated,
+        module,
+        "device_first_tests",
+        "device_both_tests",
+    )
+    updated = clear_field(
+        updated,
+        module,
+        "device_both_tests",
+        "tests_if_exist_device_both",
+    )
+
+if updated != text:
+    path.write_text(updated)
+    print("cleared continuous native test aggregate required lists")
+else:
+    print("continuous native test aggregate patch is already applied")
+PY
+
+system_image_file="$aosp_root/build/make/target/product/generic/Android.bp"
+python3 - "$system_image_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+entries = (
+    '        "schedtest", // base_system\n',
+    '        "tradeinmode", // base_system\n',
+    '                "DeviceDiagnostics", // handheld_system - internal\n',
+)
+duplicates = [entry for entry in entries if text.count(entry) > 1]
+if duplicates:
+    raise SystemExit("could not uniquely locate pruned system image entries")
+
+updated = text
+for entry in entries:
+    updated = updated.replace(entry, "", 1)
+if updated != text:
+    path.write_text(updated)
+    print("removed pruned modules from generic system image defaults")
+else:
+    print("generic system image runtime patch is already applied")
+PY
+
+python3 - "$aosp_root" <<'PY'
+from pathlib import Path
+import os
+import re
+import sys
+
+root = Path(sys.argv[1])
+entry = re.compile(
+    r'(?m)^[ \t]*"test_com\.android\.[^"\n]+",[ \t]*\n'
+)
+inline = re.compile(
+    r'(?m)^([ \t]*apex_available:[ \t]*)'
+    r'\["test_com\.android\.[^"\]]+"\],[ \t]*$'
+)
+removed = 0
+for directory, child_dirs, files in os.walk(root):
+    child_dirs[:] = [
+        child
+        for child in child_dirs
+        if child not in (".git", ".repo", "out")
+    ]
+    if "Android.bp" not in files:
+        continue
+    path = Path(directory) / "Android.bp"
+    text = path.read_text(errors="ignore")
+    updated, line_count = entry.subn("", text)
+    updated, inline_count = inline.subn(r"\1[],", updated)
+    count = line_count + inline_count
+    if count:
+        path.write_text(updated)
+        removed += count
+
+if removed:
+    print(f"removed {removed} pruned test APEX availability references")
+else:
+    print("test APEX availability patch is already applied")
+PY
+
+screenshot_file="$aosp_root/platform_testing/libraries/screenshot/Android.bp"
+python3 - "$screenshot_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+module_name = 'name: "platform-screenshot-diff-test"'
+if module_name not in text:
+    print("screenshot test module patch is already applied")
+else:
+    start = text.index("android_test {")
+    end_marker = "\n}\n\nandroid_library"
+    end = text.index(end_marker, start) + 2
+    block = text[start:end]
+    if module_name not in block:
+        raise SystemExit("could not uniquely locate the screenshot test module")
+    path.write_text(text[:start] + text[end:])
+    print("removed platform-screenshot-diff-test module")
+PY
+
+settings_test_file="$aosp_root/frameworks/base/packages/SettingsProvider/Android.bp"
+python3 - "$settings_test_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+module_name = 'name: "SettingsProviderTest"'
+if module_name not in text:
+    print("SettingsProviderTest patch is already applied")
+else:
+    marker = text.index(module_name)
+    start = text.rfind("android_test {", 0, marker)
+    end = text.index("\n}\n\naconfig_declarations", start) + 2
+    block = text[start:end]
+    if module_name not in block:
+        raise SystemExit("could not uniquely locate SettingsProviderTest")
+    path.write_text(text[:start] + text[end:])
+    print("removed SettingsProviderTest module")
+PY
+
+statsd_tests_file="$aosp_root/packages/modules/StatsD/tests/Android.bp"
+python3 - "$statsd_tests_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+module_name = 'name: "CtsStatsdHostTestCases"'
+if module_name not in text:
+    print("CtsStatsdHostTestCases patch is already applied")
+else:
+    marker = text.index(module_name)
+    start = text.rfind("java_test_host {", 0, marker)
+    block = text[start:]
+    if module_name not in block:
+        raise SystemExit("could not uniquely locate CtsStatsdHostTestCases")
+    path.write_text(text[:start].rstrip() + "\n")
+    print("removed CtsStatsdHostTestCases module")
+PY
+
+nativehelper_tests_file="$aosp_root/libnativehelper/tests/Android.bp"
+python3 - "$nativehelper_tests_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+module_name = 'name: "LibnativehelperInternalTestCases"'
+if module_name not in text:
+    print("LibnativehelperInternalTestCases patch is already applied")
+else:
+    marker = text.index(module_name)
+    start = text.rfind("android_test {", 0, marker)
+    block = text[start:]
+    if module_name not in block:
+        raise SystemExit("could not uniquely locate LibnativehelperInternalTestCases")
+    path.write_text(text[:start].rstrip() + "\n")
+    print("removed LibnativehelperInternalTestCases module")
+PY
+
+connectivity_unit_file="$aosp_root/packages/modules/Connectivity/tests/unit/Android.bp"
+python3 - "$connectivity_unit_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+module_name = 'name: "ConnectivityUnitTestsLib"'
+if module_name not in text:
+    print("ConnectivityUnitTestsLib patch is already applied")
+else:
+    marker = text.index(module_name)
+    start = text.rfind("android_library {", 0, marker)
+    if module_name not in text[start:]:
+        raise SystemExit("could not uniquely locate ConnectivityUnitTestsLib")
+    path.write_text(text[:start].rstrip() + "\n")
+    print("removed ConnectivityUnitTestsLib and dependent test modules")
+PY
+
+dns_tests_file="$aosp_root/packages/modules/DnsResolver/tests/Android.bp"
+python3 - "$dns_tests_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+
+def remove_cc_test(name: str, value: str) -> str:
+    marker = f'name: "{name}"'
+    if marker not in value:
+        return value
+    marker_at = value.index(marker)
+    start = value.rfind("cc_test {", 0, marker_at)
+    if start < 0:
+        raise SystemExit(f"could not locate cc_test for {name}")
+    depth = 0
+    end = None
+    for index in range(start, len(value)):
+        if value[index] == "{":
+            depth += 1
+        elif value[index] == "}":
+            depth -= 1
+            if depth == 0:
+                end = index + 1
+                break
+    if end is None or marker not in value[start:end]:
+        raise SystemExit(f"could not parse cc_test for {name}")
+    while end < len(value) and value[end] == "\n":
+        end += 1
+    return value[:start] + value[end:]
+
+updated = text
+for module in ("resolv_stats_test_utils_test", "doh_ffi_test", "resolv_integration_test"):
+    updated = remove_cc_test(module, updated)
+if updated != text:
+    path.write_text(updated)
+    print("removed DnsResolver non-fuzzer cc_test modules")
+else:
+    print("DnsResolver cc_test patch is already applied")
+PY
+
+connectivity_common_file="$aosp_root/packages/modules/Connectivity/tests/common/Android.bp"
+python3 - "$connectivity_common_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+marker = "// Combine Connectivity, NetworkStack and Tethering jarjar rules for coverage target."
+if marker not in text:
+    print("ConnectivityCoverageTests patch is already applied")
+else:
+    path.write_text(text[:text.index(marker)].rstrip() + "\n")
+    print("removed Connectivity coverage test aggregation")
+PY
+
+connectivity_testutils_file="$aosp_root/packages/modules/Connectivity/staticlibs/testutils/Android.bp"
+for cronet_build_file in \
+  "$aosp_root/external/cronet/stable/Android.bp" \
+  "$aosp_root/external/cronet/tot/Android.bp"; do
+  python3 - "$cronet_build_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+original = 'build = ["Android.extras.bp"]'
+disabled = "build = []"
+if original in text and disabled not in text:
+    print(f"{path}: extras graph is already restored")
+elif text.count(disabled) == 1:
+    path.write_text(text.replace(disabled, original))
+    print(f"{path}: restored Android.extras.bp")
+else:
+    raise SystemExit(f"could not uniquely restore Android.extras.bp in {path}")
+PY
+done
+
+python3 - "$aosp_root" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+root = Path(sys.argv[1])
+targets = (
+    (
+        "external/cronet/tot/components/cronet/android/Android.bp",
+        "cc_library_shared",
+        "tot_cronet_components_cronet_android_cronet_tests__testing",
+    ),
+    (
+        "external/cronet/stable/components/cronet/android/Android.bp",
+        "cc_library_shared",
+        "stable_cronet_components_cronet_android_cronet_tests__testing",
+    ),
+    (
+        "external/cronet/tot/Android.bp",
+        "cc_library_shared",
+        "tot_cronet_components_cronet_android_cronet_unittests_android__library__testing",
+    ),
+    (
+        "external/cronet/stable/Android.bp",
+        "cc_library_shared",
+        "stable_cronet_components_cronet_android_cronet_unittests_android__library__testing",
+    ),
+    (
+        "external/cronet/tot/net/Android.bp",
+        "cc_library_shared",
+        "tot_cronet_net_net_unittests__library__testing",
+    ),
+    (
+        "external/cronet/stable/net/Android.bp",
+        "cc_library_shared",
+        "stable_cronet_net_net_unittests__library__testing",
+    ),
+    (
+        "external/cronet/Android.bp",
+        "android_test_helper_app",
+        "cronet_tester_app",
+    ),
+    (
+        "external/cronet/Android.bp",
+        "android_test_helper_app",
+        "stable_cronet_tester_app",
+    ),
+    (
+        "external/cronet/Android.bp",
+        "android_test_helper_app",
+        "cronet_net_tester_app",
+    ),
+    (
+        "external/cronet/Android.bp",
+        "android_test_helper_app",
+        "stable_cronet_net_tester_app",
+    ),
+    (
+        "external/cronet/Android.bp",
+        "android_test",
+        "NetHttpCoverageTests",
+    ),
+    (
+        "build/make/tools/aconfig/aconfig_storage_file/Android.bp",
+        "rust_test_host",
+        "aconfig_storage_file.test",
+    ),
+    (
+        "build/make/tools/aconfig/aconfig_storage_file/Android.bp",
+        "rust_test_host",
+        "aconfig_storage_file.test.v4_enabled",
+    ),
+    (
+        "build/make/tools/releasetools/Android.bp",
+        "python_test_host",
+        "releasetools_test",
+    ),
+    (
+        "frameworks/base/libs/androidfw/Android.bp",
+        "cc_test",
+        "libandroidfw_tests",
+    ),
+    (
+        "frameworks/base/libs/androidfw/Android.bp",
+        "cc_benchmark",
+        "libandroidfw_benchmarks",
+    ),
+    (
+        "packages/modules/Virtualization/libs/vbmeta/Android.bp",
+        "rust_test_host",
+        "libvbmeta_rust.test",
+    ),
+    (
+        "art/test/Android.bp",
+        "art_cc_test",
+        "ArtGtestsTargetInstallApex",
+    ),
+    (
+        "art/test/Android.bp",
+        "art_cc_test",
+        "ArtGtestsTargetChroot",
+    ),
+    (
+        "art/test/Android.bp",
+        "cc_genrule",
+        "art-test-target-chroot",
+    ),
+    (
+        "art/test/Android.bp",
+        "phony",
+        "art_test_target_gtest_dependencies",
+    ),
+    (
+        "art/test/Android.bp",
+        "phony",
+        "art_test_target_run_test_dependencies",
+    ),
+    (
+        "art/test/Android.bp",
+        "cc_genrule",
+        "art-test-target-runner",
+    ),
+    (
+        "art/test/Android.bp",
+        "cc_genrule",
+        "art-test-target-zip",
+    ),
+    (
+        "art/test/Android.bp",
+        "art_cc_test",
+        "art-test-target",
+    ),
+    (
+        "build/make/tools/aconfig/aconfig_storage_read_api/Android.bp",
+        "rust_test_host",
+        "aconfig_storage_read_api.test",
+    ),
+    (
+        "external/kotlinx.serialization/Android.bp",
+        "java_test",
+        "kotlinx_serialization_core_test",
+    ),
+    (
+        "art/test/Android.bp",
+        "filegroup",
+        "art-gtest-jars",
+    ),
+    (
+        "build/make/tools/aconfig/aconfig_storage_write_api/Android.bp",
+        "rust_test_host",
+        "aconfig_storage_write_api.test",
+    ),
+    (
+        "packages/modules/Connectivity/bpf/netd/Android.bp",
+        "cc_test",
+        "netd_updatable_unit_test",
+    ),
+    (
+        "packages/modules/Connectivity/bpf/tests/mts/Android.bp",
+        "cc_test",
+        "bpf_existence_test",
+    ),
+    (
+        "packages/modules/Connectivity/service/native/libs/libeventpolling/Android.bp",
+        "cc_test",
+        "libeventpolling_test",
+    ),
+    (
+        "packages/modules/Connectivity/service-t/native/libs/libnetworkstats/Android.bp",
+        "cc_test",
+        "libnetworkstats_test",
+    ),
+    (
+        "packages/modules/Connectivity/tests/native/connectivity_native_test/Android.bp",
+        "cc_test",
+        "connectivity_native_test",
+    ),
+    (
+        "bionic/linker/Android.bp",
+        "cc_fuzz",
+        "ElfReader_fuzzer",
+    ),
+    (
+        "system/tools/aidl/Android.bp",
+        "java_test",
+        "aidl_test_java_client",
+    ),
+    (
+        "system/tools/aidl/Android.bp",
+        "java_test",
+        "aidl_test_java_service",
+    ),
+    (
+        "system/tools/aidl/Android.bp",
+        "java_test",
+        "aidl_test_java_client_sdk29",
+    ),
+    (
+        "system/tools/aidl/Android.bp",
+        "java_test",
+        "aidl_test_java_service_sdk29",
+    ),
+    (
+        "system/tools/aidl/Android.bp",
+        "java_test",
+        "aidl_test_java_client_sdk1",
+    ),
+    (
+        "system/tools/aidl/Android.bp",
+        "java_test",
+        "aidl_test_java_service_sdk1",
+    ),
+    (
+        "system/tools/aidl/Android.bp",
+        "java_test",
+        "aidl_test_java_client_permission",
+    ),
+    (
+        "system/tools/aidl/Android.bp",
+        "java_test",
+        "aidl_test_java_service_permission",
+    ),
+    (
+        "cts/apps/CtsVerifierHomeApp/Android.bp",
+        "android_test_helper_app",
+        "CtsVerifierHomeApp",
+    ),
+    (
+        "system/apex/apexd/Android.bp",
+        "cc_test",
+        "ApexTestCases",
+    ),
+    (
+        "system/tools/aidl/Android.bp",
+        "python_test_host",
+        "aidl_integration_test",
+    ),
+    (
+        "cts/libs/install/Android.bp",
+        "java_library",
+        "cts-install-lib-java",
+    ),
+    (
+        "cts/libs/install/Android.bp",
+        "android_library",
+        "cts-install-lib",
+    ),
+    (
+        "packages/modules/Virtualization/android/virtmgr/Android.bp",
+        "rust_test",
+        "virtualizationmanager_device_test",
+    ),
+    (
+        "hardware/interfaces/automotive/vehicle/2.0/default/Android.bp",
+        "cc_test",
+        "android.hardware.automotive.vehicle@2.0-default-impl-unit-tests",
+    ),
+    (
+        "system/apex/apexd/Android.bp",
+        "java_genrule",
+        "gen_manifest_mismatch_apex",
+    ),
+    (
+        "system/apex/apexd/Android.bp",
+        "java_genrule",
+        "gen_corrupt_superblock_apex",
+    ),
+    (
+        "system/apex/apexd/Android.bp",
+        "java_genrule",
+        "gen_corrupt_apex",
+    ),
+    (
+        "system/apex/apexd/Android.bp",
+        "java_genrule",
+        "apex.apexd_test_digest",
+    ),
+    (
+        "system/apex/apexd/Android.bp",
+        "java_genrule",
+        "apex.apexd_test_f2fs_digest",
+    ),
+    (
+        "system/apex/apexd/Android.bp",
+        "java_genrule",
+        "apex.apexd_test_erofs_digest",
+    ),
+    (
+        "system/apex/apexd/Android.bp",
+        "java_genrule",
+        "gen_key_mismatch_apex",
+    ),
+    (
+        "system/apex/apexd/Android.bp",
+        "java_genrule",
+        "gen_key_mismatch_apex_v2",
+    ),
+    (
+        "system/apex/apexd/Android.bp",
+        "java_genrule",
+        "gen_manifest_mismatch_rebootless_apex",
+    ),
+    (
+        "system/apex/apexd/Android.bp",
+        "java_genrule",
+        "gen_corrupt_rebootless_apex",
+    ),
+    (
+        "system/apex/apexd/Android.bp",
+        "cc_test",
+        "ApexServiceTestCases",
+    ),
+    (
+        "system/apex/apexd/Android.bp",
+        "cc_benchmark",
+        "ApexBenchmark",
+    ),
+    (
+        "system/apex/apexd/Android.bp",
+        "genrule",
+        "gen_apexd_test_mount_empty_erofs_image",
+    ),
+    (
+        "system/apex/apexd/Android.bp",
+        "prebuilt_etc",
+        "apexd_test_mount_empty_erofs_image",
+    ),
+    (
+        "system/apex/apexer/Android.bp",
+        "python_test_host",
+        "apexer_test",
+    ),
+    (
+        "system/apex/apexer/Android.bp",
+        "genrule_defaults",
+        "apexer_test_host_tools_list",
+    ),
+    (
+        "system/apex/apexer/Android.bp",
+        "genrule",
+        "apexer_test_host_tools",
+    ),
+    (
+        "system/apex/tools/Android.bp",
+        "python_test_host",
+        "apex_compression_test",
+    ),
+    (
+        "packages/modules/Virtualization/libs/apexutil/Android.bp",
+        "rust_test",
+        "libapexutil_rust.test",
+    ),
+    (
+        "tools/mainline/train_build/Android.bp",
+        "python_library_host",
+        "apexer_test_host_tools_in_subpackage",
+    ),
+    (
+        "tools/mainline/train_build/Android.bp",
+        "python_test_host",
+        "trim_action_test",
+    ),
+    (
+        "tools/mainline/train_build/Android.bp",
+        "python_test_host",
+        "versioning_action_test",
+    ),
+    (
+        "frameworks/base/packages/CtsShim/build/Android.bp",
+        "android_app",
+        "CtsShimAddApkToApexDiffCert",
+    ),
+)
+
+
+def remove_module(value: str, module_type: str, name: str) -> str:
+    module_name = f'name: "{name}"'
+    if module_name not in value:
+        return value
+    if value.count(module_name) != 1:
+        raise SystemExit(f"could not uniquely locate {name}")
+
+    marker = value.index(module_name)
+    declaration = re.compile(
+        rf"(?m)^{re.escape(module_type)} \{{\s*$"
+    )
+    starts = list(declaration.finditer(value[:marker]))
+    if not starts:
+        raise SystemExit(f"could not locate {module_type} for {name}")
+    start = starts[-1].start()
+
+    depth = 0
+    quote = False
+    escaped = False
+    line_comment = False
+    block_comment = False
+    end = None
+    for index in range(start, len(value)):
+        char = value[index]
+        next_char = value[index + 1] if index + 1 < len(value) else ""
+        if line_comment:
+            if char == "\n":
+                line_comment = False
+            continue
+        if block_comment:
+            if char == "*" and next_char == "/":
+                block_comment = False
+            continue
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                quote = False
+            continue
+        if char == "/" and next_char == "/":
+            line_comment = True
+        elif char == "/" and next_char == "*":
+            block_comment = True
+        elif char == '"':
+            quote = True
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                end = index + 1
+                break
+
+    if end is None or module_name not in value[start:end]:
+        raise SystemExit(f"could not parse {module_type} for {name}")
+    while end < len(value) and value[end] == "\n":
+        end += 1
+    return value[:start] + value[end:]
+
+
+removed = []
+for relative, module_type, module in targets:
+    path = root / relative
+    text = path.read_text()
+    updated = remove_module(text, module_type, module)
+    if updated != text:
+        path.write_text(updated)
+        removed.append(module)
+
+bluetooth_file = root / "hardware/interfaces/bluetooth/bluetooth_hal/Android.bp"
+bluetooth_text = bluetooth_file.read_text()
+bluetooth_tests = re.findall(
+    r'(?ms)^cc_test \{(?P<body>.*?)^\}',
+    bluetooth_text,
+)
+bluetooth_modules = []
+for block in bluetooth_tests:
+    names = re.findall(r'\bname:\s*"([^"]+)"', block)
+    if len(names) != 1:
+        raise SystemExit("could not uniquely locate Bluetooth HAL test name")
+    bluetooth_modules.append(names[0])
+
+updated = bluetooth_text
+for module in bluetooth_modules:
+    updated = remove_module(updated, "cc_test", module)
+if updated != bluetooth_text:
+    bluetooth_file.write_text(updated)
+    removed.extend(bluetooth_modules)
+
+if removed:
+    print("removed AOSP test modules: " + ", ".join(removed))
+else:
+    print("AOSP test module patch is already applied")
+PY
+
+python3 - "$connectivity_testutils_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+original = '''    defaults: [
+        "framework-connectivity-test-defaults",
+    ],
+'''
+if original not in text:
+    print("Connectivity net-test-utils default patch is already applied")
+elif text.count(original) == 1:
+    path.write_text(text.replace(original, ""))
+    print("removed Connectivity net-test-utils missing defaults")
+else:
+    raise SystemExit("could not uniquely locate Connectivity net-test-utils defaults")
+PY
+
+lshal_file="$aosp_root/frameworks/native/cmds/lshal/Android.bp"
+python3 - "$lshal_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+module_name = 'name: "lshal_test"'
+if module_name not in text:
+    print("lshal_test patch is already applied")
+else:
+    marker = text.index(module_name)
+    start = text.rfind("cc_test {", 0, marker)
+    if module_name not in text[start:]:
+        raise SystemExit("could not uniquely locate lshal_test")
+    path.write_text(text[:start].rstrip() + "\n")
+    print("removed lshal_test module")
+PY
+
+fdtrack_file="$aosp_root/bionic/libfdtrack/Android.bp"
+python3 - "$fdtrack_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+module_name = 'name: "fdtrack_test"'
+if module_name not in text:
+    print("fdtrack_test patch is already applied")
+else:
+    marker = text.index(module_name)
+    start = text.rfind("cc_test {", 0, marker)
+    end = text.index("\n}\n\ngenrule", start) + 2
+    if module_name not in text[start:end]:
+        raise SystemExit("could not uniquely locate fdtrack_test")
+    path.write_text(text[:start] + text[end:])
+    print("removed fdtrack_test module")
+PY
+
+art_runtime_file="$aosp_root/art/runtime/Android.bp"
+python3 - "$art_runtime_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+module_name = 'name: "art_runtime_tests"'
+if module_name not in text:
+    print("art_runtime_tests patch is already applied")
+else:
+    marker = text.index(module_name)
+    start = text.rfind("art_cc_test {", 0, marker)
+    depth = 0
+    end = None
+    for index in range(start, len(text)):
+        if text[index] == "{":
+            depth += 1
+        elif text[index] == "}":
+            depth -= 1
+            if depth == 0:
+                end = index + 1
+                break
+    if end is None or module_name not in text[start:end]:
+        raise SystemExit("could not uniquely locate art_runtime_tests")
+    while end < len(text) and text[end] == "\n":
+        end += 1
+    path.write_text(text[:start] + text[end:])
+    print("removed bundled art_runtime_tests module")
+PY
+
+art_apex_file="$aosp_root/art/build/apex/Android.bp"
+python3 - "$art_apex_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+module_name = 'name: "com.android.art.testing"'
+if module_name not in text:
+    print("com.android.art.testing patch is already applied")
+else:
+    marker = text.index(module_name)
+    start = text.rfind("apex_test {", 0, marker)
+    depth = 0
+    end = None
+    for index in range(start, len(text)):
+        if text[index] == "{":
+            depth += 1
+        elif text[index] == "}":
+            depth -= 1
+            if depth == 0:
+                end = index + 1
+                break
+    if end is None or module_name not in text[start:end]:
+        raise SystemExit("could not uniquely locate com.android.art.testing")
+    while end < len(text) and text[end] == "\n":
+        end += 1
+    path.write_text(text[:start] + text[end:])
+    print("removed com.android.art.testing apex_test module")
+PY
+
+python3 - "$art_apex_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+
+def remove_named_module(value: str, module_type: str, name: str) -> str:
+    module_name = f'name: "{name}"'
+    if module_name not in value:
+        return value
+    marker = value.index(module_name)
+    start = value.rfind(module_type + " {", 0, marker)
+    depth = 0
+    end = None
+    for index in range(start, len(value)):
+        if value[index] == "{":
+            depth += 1
+        elif value[index] == "}":
+            depth -= 1
+            if depth == 0:
+                end = index + 1
+                break
+    if end is None or module_name not in value[start:end]:
+        raise SystemExit(f"could not uniquely locate {name}")
+    while end < len(value) and value[end] == "\n":
+        end += 1
+    return value[:start] + value[end:]
+
+updated = text
+for module_type, name in (
+    ("java_genrule", "art-check-testing-apex-gen"),
+    ("cc_prebuilt_binary", "art-check-testing-apex-gen-fakebin"),
+):
+    updated = remove_named_module(updated, module_type, name)
+if updated != text:
+    path.write_text(updated)
+    print("removed ART testing APEX checker modules")
+else:
+    print("ART testing APEX checker patch is already applied")
+PY
+
+python3 - "$art_runtime_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+module_name = 'name: "art_standalone_runtime_tests"'
+if module_name not in text:
+    print("art_standalone_runtime_tests patch is already applied")
+else:
+    marker = text.index(module_name)
+    start = text.rfind("art_cc_test {", 0, marker)
+    depth = 0
+    end = None
+    for index in range(start, len(text)):
+        if text[index] == "{":
+            depth += 1
+        elif text[index] == "}":
+            depth -= 1
+            if depth == 0:
+                end = index + 1
+                break
+    if end is None or module_name not in text[start:end]:
+        raise SystemExit("could not uniquely locate art_standalone_runtime_tests")
+    while end < len(text) and text[end] == "\n":
+        end += 1
+    path.write_text(text[:start] + text[end:])
+    print("removed art_standalone_runtime_tests module")
+PY
+
+cuttlefish_config_utils_file="$aosp_root/device/google/cuttlefish/host/libs/config/config_utils.cpp"
+python3 - "$cuttlefish_config_utils_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+original = '''bool HostSupportsQemuCli() {
+  static bool supported =
+#ifdef __linux__
+      InSandbox() ||
+'''
+patched = '''bool HostSupportsQemuCli() {
+  static bool supported =
+#ifdef __linux__
+      StringFromEnv("WSA_ALLOW_AOSP_CUTTLEFISH_HOST", "") == "1" ||
+      InSandbox() ||
+'''
+if patched in text:
+    print("Cuttlefish host package capability override is already applied")
+elif text.count(original) == 1:
+    path.write_text(text.replace(original, patched))
+    print("applied Cuttlefish host package capability override")
+else:
+    raise SystemExit("could not uniquely locate HostSupportsQemuCli")
+PY
+
+cuttlefish_files_file="$aosp_root/device/google/cuttlefish/common/libs/utils/files.cpp"
+python3 - "$cuttlefish_files_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+original = '''Result<void> ChangeGroup(const std::string& path,
+                         const std::string& group_name) {
+  auto groupId = GroupIdFromName(group_name);
+'''
+patched = '''Result<void> ChangeGroup(const std::string& path,
+                         const std::string& group_name) {
+  const char* allow_aosp_host =
+      std::getenv("WSA_ALLOW_AOSP_CUTTLEFISH_HOST");
+  if (group_name == "cvdnetwork" && allow_aosp_host != nullptr &&
+      std::string(allow_aosp_host) == "1") {
+    return {};
+  }
+  auto groupId = GroupIdFromName(group_name);
+'''
+if patched in text:
+    print("Cuttlefish cvdnetwork ownership override is already applied")
+elif text.count(original) == 1:
+    path.write_text(text.replace(original, patched))
+    print("applied Cuttlefish cvdnetwork ownership override")
+else:
+    raise SystemExit("could not uniquely locate ChangeGroup")
+PY
+
+cuttlefish_host_config_file="$aosp_root/device/google/cuttlefish/host/libs/vm_manager/host_configuration.cpp"
+python3 - "$cuttlefish_host_config_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+include = "#include <string>\n"
+patched_include = "#include <cstdlib>\n#include <string>\n"
+if patched_include in text:
+    pass
+elif text.count(include) == 1:
+    text = text.replace(include, patched_include)
+else:
+    raise SystemExit("could not uniquely locate host_configuration includes")
+
+original = '  auto in_cvdnetwork = UserInGroup("cvdnetwork", config_commands);\n'
+patched = '''  const char* allow_aosp_host =
+      std::getenv("WSA_ALLOW_AOSP_CUTTLEFISH_HOST");
+  const bool skip_cvdnetwork_group =
+      allow_aosp_host != nullptr &&
+      std::string(allow_aosp_host) == "1";
+  auto in_cvdnetwork = skip_cvdnetwork_group ||
+                       UserInGroup("cvdnetwork", config_commands);
+'''
+if patched in text:
+    print("Cuttlefish cvdnetwork membership override is already applied")
+elif text.count(original) == 1:
+    path.write_text(text.replace(original, patched))
+    print("applied Cuttlefish cvdnetwork membership override")
+else:
+    if patched_include in path.read_text():
+        path.write_text(text)
+    raise SystemExit("could not uniquely locate cvdnetwork membership check")
+PY
+
+cuttlefish_validate_file="$aosp_root/device/google/cuttlefish/host/commands/run_cvd/validate.cpp"
+python3 - "$cuttlefish_validate_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+original = '''Result<void> ValidateTapDevices(
+    const CuttlefishConfig::InstanceSpecific& instance) {
+  CF_EXPECT(
+'''
+patched = '''Result<void> ValidateTapDevices(
+    const CuttlefishConfig::InstanceSpecific& instance) {
+  if (!instance.enable_tap_devices()) {
+    return {};
+  }
+  CF_EXPECT(
+'''
+if patched in text:
+    print("Cuttlefish no-TAP validation guard is already applied")
+elif text.count(original) == 1:
+    path.write_text(text.replace(original, patched))
+    print("applied Cuttlefish no-TAP validation guard")
+else:
+    raise SystemExit("could not uniquely locate ValidateTapDevices")
+PY
+
+activity_manager_file="$aosp_root/frameworks/base/services/core/java/com/android/server/am/ActivityManagerService.java"
+python3 - "$activity_manager_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+original = """        // Bail early if not published yet
+        final DropBoxManager dbox;
+"""
+patched = """        // Bail early if not published yet
+        if (ServiceManager.checkService(Context.DROPBOX_SERVICE) == null) {
+            return;
+        }
+        final DropBoxManager dbox;
+"""
+if patched in text:
+    print("DropBox boot-time service guard is already applied")
+elif text.count(original) == 1:
+    path.write_text(text.replace(original, patched))
+    print("applied DropBox boot-time service guard")
+else:
+    raise SystemExit("could not uniquely locate DropBox boot-time service lookup")
+PY
+
+cpu_monitor_file="$aosp_root/frameworks/base/services/core/java/com/android/server/cpu/CpuMonitorService.java"
+python3 - "$cpu_monitor_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+original = '            Slogf.wtf(TAG, "Failed to initialize CPU info reader.'
+patched = '            Slogf.w(TAG, "Failed to initialize CPU info reader.'
+if patched in text:
+    print("virtual CPU monitor fallback is already applied")
+elif text.count(original) == 1:
+    path.write_text(text.replace(original, patched))
+    print("applied non-fatal virtual CPU monitor fallback")
+else:
+    raise SystemExit("could not uniquely locate CPU monitor initialization failure")
+PY
+
+test_suites_file="$aosp_root/build/soong/test_suites/test_suites.go"
+python3 - "$test_suites_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+original = "func generateCtsCoverageReports(ctx android.SingletonContext, allTestSuiteSrcs map[string]android.Paths) {\n"
+guard = original + "\tif ctx.Config().AllowMissingDependencies() {\n\t\treturn\n\t}\n"
+if guard in text:
+    pass
+elif text.count(original) == 1:
+    path.write_text(text.replace(original, guard))
+    text = path.read_text()
+else:
+    raise SystemExit("could not uniquely locate generateCtsCoverageReports")
+
+required_inputs = '''\tfor _, moduleName := range apiXmlModules {
+\t\tapiXmlFiles = append(apiXmlFiles, foundApiXmlFiles[moduleName])
+\t}
+'''
+guarded_inputs = '''\tfor _, moduleName := range apiXmlModules {
+\t\tif foundApiXmlFiles[moduleName] == nil {
+\t\t\treturn
+\t\t}
+\t\tapiXmlFiles = append(apiXmlFiles, foundApiXmlFiles[moduleName])
+\t}
+\t_, hasCtsApiMapFile := allApiMapFile["cts"]
+\t_, hasCtsVHostApiMapFile := allApiMapFile["cts-v-host"]
+\tif ctsVerifierApiMapFile == nil ||
+\t\t!hasCtsApiMapFile ||
+\t\t!hasCtsVHostApiMapFile ||
+\t\ttestSuiteOutput["cts"] == nil ||
+\t\ttestSuiteOutput["cts-v-host"] == nil {
+\t\treturn
+\t}
+'''
+legacy_guarded_inputs = guarded_inputs.replace(
+    '\t_, hasCtsApiMapFile := allApiMapFile["cts"]\n'
+    '\t_, hasCtsVHostApiMapFile := allApiMapFile["cts-v-host"]\n',
+    "",
+).replace(
+    '\t\t!hasCtsApiMapFile ||\n'
+    '\t\t!hasCtsVHostApiMapFile ||\n',
+    '\t\tallApiMapFile["cts"] == nil ||\n'
+    '\t\tallApiMapFile["cts-v-host"] == nil ||\n',
+)
+if guarded_inputs in text:
+    print("testsuites pruned-input guards are already applied")
+elif legacy_guarded_inputs in text:
+    path.write_text(text.replace(legacy_guarded_inputs, guarded_inputs))
+    print("updated testsuites pruned-input guards")
+elif text.count(required_inputs) == 1:
+    path.write_text(text.replace(required_inputs, guarded_inputs))
+    print("applied testsuites pruned-input guards")
+else:
+    raise SystemExit("could not uniquely locate CTS coverage report inputs")
+PY

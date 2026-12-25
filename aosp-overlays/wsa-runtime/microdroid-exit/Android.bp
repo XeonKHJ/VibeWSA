@@ -1,0 +1,8 @@
+cc_library_shared {
+    name: "MicrodroidExitNativeLib",
+    defaults: ["avf_build_flags_cc"],
+    srcs: ["src/native/exitbinary.cpp"],
+    header_libs: ["vm_payload_headers"],
+    stl: "libc++_static",
+    apex_available: ["com.android.virt"],
+}
