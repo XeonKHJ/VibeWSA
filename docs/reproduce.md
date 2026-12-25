@@ -339,6 +339,7 @@ $ip = (Get-NetNeighbor -InterfaceAlias 'vEthernet (Default Switch)' -AddressFami
 | `aosp-overlays/`（产品 mk、BoardConfig、init、fstab、sepolicy、测试 APK、`wsa-bridge`） | 第 3 节 → `m -j4`（必要时加探针 APK）→ 打包 → B2 与 C1 验收 |
 | 来宾代理或 [宿主桥协议](protocol.md) | 两端与协议文档同一提交修改 → 第 3 节 → `m -j4` → 打包 → C1 验收 |
 | 只改宿主 `host/` | C1 验收（脚本会重新构建 `wsa-hostctl`） |
+| C2 的 WinUI 3、`SwapChainPanel`、D3D/DXGI、解码或输入代码 | C2 功能验收，并按 [验收手册](verification.md#c2画面与宿主呈现基线) 记录同场景性能基线；后端替换不能绕过 C1 |
 | `tools/apply-aosp-runtime-patches.sh` | 第 3 节 → `m -j4` → 打包 → B2 与 C1 验收 |
 | 从产品中移除包或文件 | 构建前先执行 `m installclean`；构建后检查 `installed-files.txt` 与最终镜像，避免陈旧文件被重新打包 |
 | 内核配置（`build-hyperv-aosp-kernel.sh`） | 内核 → `m -j4` → 打包 → B2 与 C1 验收 |

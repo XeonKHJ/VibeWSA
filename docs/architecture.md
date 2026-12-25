@@ -15,7 +15,9 @@
 | B2 图形 | Hyper-V VKMS 只有 primary `card0`，没有 Cuttlefish 的 render node；仅 Hyper-V 产品将该节点标为 `gpu_device`，并保留 minigbm/HWC 文件、属性与 service contexts。Cuttlefish 参考产品标签不变。 |
 | B2 网络探针 | Default Switch 的 HNS 隔离 guest→host/gateway；不要把宿主 HTTP listener 当作验收前提。B2 默认从 Windows 物理默认路由取下一跳，普通 APK 经 Guest NetVSC 发出真实 HTTP 请求，可由参数覆盖端点。 |
 | C1 控制通道 | 来宾代理 `org.wsa.bridge` 是平台签名、非 privileged 的 `system_ext` 常驻应用，运行在独立 SELinux 域 `wsa_bridge_app`，在 `AF_VSOCK` 端口 `0x5753` 监听；宿主用 `AF_HYPERV` 连接 VM GUID 与映射出的服务 GUID。协议见 [宿主桥协议](protocol.md)。主机到来宾的连接不需要注册服务 GUID，因此不改动宿主注册表。 |
-| 宿主权限 | Windows 只允许管理员级令牌连接 VM 的 Hyper-V Socket（非管理员令牌得到 `WSAEACCES`）。这是宿主侧的访问控制，不绕过：宿主代理以管理员身份或作为服务运行。影响：C2 的 Win32 窗口客户端若以普通用户运行，须经由提升权限的宿主代理转发，而不是自行连接来宾。 |
+| C2 宿主窗口 | Windows 端先采用 **WinUI 3 Window + C++/WinRT + `SwapChainPanel` + D3D11 + DXGI + 硬件视频解码**。画面从硬件解码器输出到 D3D11 纹理，再经 DXGI swap chain 呈现；禁止用 `Image`/`SoftwareBitmap` 走逐帧 UI 线程刷新。首版先用 D3D11，不为潜在收益提前引入 D3D12。 |
+| C2 性能后路 | 上述栈是可替换的首选，不是永久锁定。C2 后要记录端到端延迟、帧率、丢帧、CPU/GPU/解码器占用和纹理拷贝路径；若真实数据证明 `WinUI 3`/`SwapChainPanel` 呈现是首要瓶颈，可更换为 D3D12 后端或纯 Win32 + DirectX 窗口，但必须保留协议、独立 `displayId`/输入路由和替换前后同场景数据。不得仅凭实现复杂度判断“性能不好”。 |
+| 宿主权限 | Windows 只允许管理员级令牌连接 VM 的 Hyper-V Socket（非管理员令牌得到 `WSAEACCES`）。这是宿主侧的访问控制，不绕过：宿主代理以管理员身份或作为服务运行。影响：C2 的 WinUI 3 窗口客户端若以普通用户运行，须经由提升权限的宿主代理转发，而不是自行连接来宾。 |
 | 来宾锁屏 | Hyper-V 产品设置 `ro.lockscreen.disable.default=true`：全新 userdata 上不显示 Android 锁屏。原因：锁屏会让默认显示器进入 sleeping，宿主启动的 Activity 立即被暂停、task 不可见；Windows 已负责会话锁定。影响：来宾自身不再有锁屏屏障，访问控制依赖 Windows 登录与 Hyper-V Socket 的管理员限制。已有 userdata 不受该属性影响。 |
 | 首版 APK | 纯 DEX 或带 x86_64 原生库，且不强依赖 GMS、Play Integrity 或受保护媒体。未声明的硬件功能不承诺兼容。 |
 
@@ -23,8 +25,8 @@
 
 - **Hyper-V 设备层**：串口诊断；内核具备 Android 用户空间所需能力，并支持 VMBus、Hyper-V 存储/网卡和 vsock。启动存储与挂载所需驱动应在早期可用。使用来宾虚拟以太网，由 Windows 管理 Wi-Fi；不模拟扫描、SSID 或 Wi-Fi Direct。
 - **AOSP 集成层**：用受限的系统服务创建显示器、管理 task、转发输入；来宾代理承载宿主协议。系统权限只授予需要它的组件，并按目标显示器检查调用。业务逻辑放在集成层，只有现有平台接口不足时才改 Framework。
-- **Windows 宿主层**：VM 管理器负责创建、启停和镜像更新；Win32 客户端管理窗口及用户操作；宿主代理提供受控 RPC。Hyper-V Socket 走宿主 `AF_HYPERV` 到来宾 `AF_VSOCK`，不依赖开放 ADB。控制和画面使用独立连接。
-- **画面层**：先做软件渲染、低分辨率单显示流，测量吞吐和延迟后再选编码方案。每路画面带窗口和几何版本信息，帧队列有上限并可丢弃过时帧。未授权显示内容或受保护表面不应被桥接；不依赖 GPU-P。
+- **Windows 宿主层**：VM 管理器负责创建、启停和镜像更新；WinUI 3 客户端管理窗口及用户操作，底层仍对应受管 HWND；宿主代理提供受控 RPC。Hyper-V Socket 走宿主 `AF_HYPERV` 到来宾 `AF_VSOCK`，不依赖开放 ADB。控制和画面使用独立连接。
+- **画面层**：C2 先做单个低分辨率显示流，使用 D3D11/DXGI + 硬件视频解码，通过 `SwapChainPanel` 呈现；采集/编码、跨 VM 传输和宿主呈现要分别计时。每路画面带窗口和几何版本信息，帧队列有上限并可丢弃过时帧。未授权显示内容或受保护表面不应被桥接；不依赖 GPU-P。
 
 ## 窗口契约
 

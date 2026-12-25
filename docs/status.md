@@ -13,6 +13,7 @@
 | Linux/KVM 对照环境 | 普通用户已加入 `kvm`；`/dev/kvm` 可读写 |
 | Windows 代理 | WSL 镜像网络；`http://localhost:1080` 能访问 AOSP 源码 |
 | Windows Hyper-V 宿主 | 已提升权限；`vmms` 运行；`WsaHyperVB1` 为 Gen 2，停止后保留在 `C:\ProgramData\WsaHyperV\B1` |
+| C2 宿主呈现方案 | 已决策先用 WinUI 3 Window + C++/WinRT + `SwapChainPanel` + D3D11 + DXGI + 硬件视频解码；C2 后以实测基线决定是否换 D3D12 或纯 Win32 + DirectX，尚未实现 |
 | 验收结果 | A1、A2、B1、B2、C1 通过；C2-D1 未验证 |
 | 复现 | 按 [复现手册](reproduce.md) 执行；源码树由 `tools/verify-aosp-tree.sh` 校验，B2 已按当前仓库状态在独立 VM 重新通过（[记录](#复现性维护--2026-12-25--通过)），C1 步骤见复现手册第 7 节 |
 | 已知阻塞 | 无；日常 `WsaHyperVB2` 仍是 C1 之前的镜像，不含来宾代理 |

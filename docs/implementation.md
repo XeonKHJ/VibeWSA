@@ -27,7 +27,7 @@ A2 已提供 [测试夹具](../aosp-overlays/wsa-tests/README.md)。未裁剪的
 
 - [x] **C1：控制通道。** Hyper-V Socket 传输（无需注册表登记、仅管理员、无人监听时超时、EOF 语义）已实测；平台签名的来宾代理 `WsaBridge` 与宿主 `wsa-hostctl` 按 [宿主桥协议](protocol.md) 实现握手、安装、启动、关闭、会话接管和请求校验。冷启动验收 26/26 通过，Socket 阶段没有 ADB；B2 在新镜像上回归通过。证据见 [交接记录](status.md#c1--2026-12-25--通过)。
   - 必须保留的产品决策：`wsa_bridge_app` 只带 `unconstrained_vsock_violators`（不授予 `connect`）；`ro.lockscreen.disable.default=true`；宿主连接需要管理员。
-- [ ] **C2：单应用窗口。** Windows 创建 HWND；来宾创建显示器与 Surface、按目标显示器启动 task。加入独立画面通道和按显示器路由的输入，先跑通一个窗口，不把整屏画面当作产物。依赖：C1。验收：C2。
+- [ ] **C2：单应用窗口。** 来宾创建显示器与 Surface、按目标显示器启动 task；Windows 创建 WinUI 3 `HWND`，首选 **C++/WinRT + `SwapChainPanel` + D3D11 + DXGI + 硬件视频解码** 呈现。加入独立画面通道和按显示器路由的输入，先跑通一个窗口，不把整屏画面当作产物。依赖：C1。验收：C2，并记录可用于决定是否更换呈现后端的基线。
 - [ ] **C3：双窗口与窗口生命周期。** 实现真实 resize、DPI 变更、最大化、无边框全屏、横竖布局、焦点和资源回收。用双应用验证画面与输入隔离，并记录应用不支持的行为。依赖：C2。验收：C3，且 B2 的数据持久化回归仍通过。
 
 ## D. 发行前收敛
