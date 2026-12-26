@@ -48,7 +48,8 @@ final class WindowOutput implements AutoCloseable {
         boolean matchesGeometry(DisplaySpec other) {
             return width == other.width
                     && height == other.height
-                    && densityDpi == other.densityDpi;
+                    && densityDpi == other.densityDpi
+                    && lowLatency == other.lowLatency;
         }
     }
 
@@ -176,7 +177,7 @@ final class WindowOutput implements AutoCloseable {
                             requested.height,
                             requested.densityDpi,
                             current.spec.frameRate,
-                            current.spec.lowLatency),
+                            requested.lowLatency),
                     current.geometryVersion + 1);
         } catch (IOException | RuntimeException e) {
             synchronized (stateLock) {

@@ -161,6 +161,26 @@ public sealed class BridgeClient : IDisposable
             },
             BridgeProtocol.RequestTimeout);
 
+    public JsonObject UpdateGeometry(
+        long windowId,
+        int width,
+        int height,
+        int densityDpi,
+        int expectedGeometryVersion,
+        bool lowLatency) =>
+        Request(
+            BridgeProtocol.UpdateGeometry,
+            new JsonObject
+            {
+                ["windowId"] = windowId,
+                ["width"] = width,
+                ["height"] = height,
+                ["densityDpi"] = densityDpi,
+                ["expectedGeometryVersion"] = expectedGeometryVersion,
+                ["lowLatency"] = lowLatency,
+            },
+            BridgeProtocol.RequestTimeout);
+
     public JsonObject SetFocus(long windowId, bool focused) =>
         Request(
             BridgeProtocol.SetFocus,

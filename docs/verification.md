@@ -9,7 +9,7 @@
 | B1 | Hyper-V | 冷启动专用 VM。串口日志能区分 UEFI、内核、早期用户空间三个阶段；来宾能识别预期的虚拟系统磁盘与数据盘。记录是否使用替代诊断通道。 |
 | B2 | Hyper-V | `getprop sys.boot_completed` 返回 `1`、`getenforce` 返回 `Enforcing`；普通 APK 能通过虚拟网络发出请求。三类 APK 均完成一次实际操作，其中 JNI APK 验证原生调用、WebView APK 加载测试页面。写入应用数据，关机再开机后读取同一数据。 |
 | C1 | Hyper-V + Windows | 仅通过 Hyper-V Socket 完成版本握手和一次安装/启动。断开后重连；未知主版本、超限消息和无效窗口标识被拒绝，服务可继续处理合法请求。 |
-| C2 | Hyper-V + Windows | 在一个 Windows 窗口中启动选定 APK，非默认 `displayId` 的应用画面在目标 HWND 内显示；键盘和鼠标能操作该应用。关闭后在来宾确认对应流、显示器和受管 task 已回收。 |
+| C2 | Hyper-V + Windows | 在一个 Windows 窗口中启动选定 APK，非默认 `displayId` 的应用画面在目标 HWND 内显示；键盘和鼠标能操作该应用。原生 resize/maximize/restore 必须让 Android display 实际变化并重启对应流，而不是只缩放旧帧。关闭后在来宾确认对应流、显示器和受管 task 已回收。 |
 | C3 | Hyper-V + Windows | 按下方双窗口用例完整执行，且 B2 的持久化用例仍通过。屏幕录制只能作辅助，须有来宾几何、display 和输入证据。 |
 | D1 | Hyper-V + Windows | 用 `user` 镜像重跑 B2 和 C3 的用户可见步骤，确认无开放开发调试入口，未实现的硬件不被错误宣告。替换系统镜像后读取原有应用数据。 |
 
@@ -20,6 +20,8 @@
 首个 C2 基线固定为 `720x1280 @ 320 dpi`，请求 30 fps。连续 10 秒的热稳态应至少呈现 20 fps、丢帧率不超过 5%，`StreamHello` 时钟偏移校正后的来宾到宿主呈现 P95 不超过 150 ms，并且报告 `hardware_decode=true`。这是第一轮可行性门槛，不是最终游戏帧延迟承诺。目标未达到时，先区分来宾采集/编码、跨 VM 传输、解码、纹理拷贝和 `WinUI 3` 合成等阶段；只有数据定位到宿主呈现栈时，才考虑改用 D3D12 后端或纯 Win32 + DirectX。替换前后使用相同场景和统计口径，窗口、控制协议及输入映射不得因渲染后端切换而改变。
 
 **2026-12-26 实测通过：** 4-vCPU Hyper-V 冷启动，`displayId=2`，热稳态 30.9 fps、0% 丢帧、P95 27.194 ms、`hardware_decode=true`；Host 对应 `C:\ProgramData\WsaHyperV\C2\c2-host.log` 与 `c2-summary.txt`，画面证据为 `c2-frame.png`。Socket 阶段 ADB `0/0`，只读观察记录 `C2_POINTER_OK`、`C2_TEXT=C2_OK`，关闭后 display/task 数均为 0。
+
+**2026-12-27 原生 resize 跟进通过：** 同一单 HWND 验证 `720x1280 -> 896x704 -> 2560x1360 -> 896x704`；小工作区额外验证 `720x880 -> 656x512 -> 1440x816 -> 656x512 -> 896x704`。Android `displayId` 保持 2，geometry version 随代递增，每代获得新 StreamHello/首帧。codec replacement 等待移出 UI thread 后，在 transition 中第二次 HWND move 约 `4.1 ms` 返回且进程始终 `Responding=True`。跟进 C2 run 的 click/text/close、frame-rate 与 drop-rate 通过；软件编码器 warm-up 仍让 P95 波动，最新一次为 `175.417 ms`，超过固定性能门槛，因此不覆盖原有 30.9 fps / P95 27.194 ms 的完整 C2 基线。
 
 ## C3：双窗口验收
 

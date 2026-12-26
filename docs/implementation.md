@@ -27,7 +27,7 @@ A2 已提供 [测试夹具](../aosp-overlays/wsa-tests/README.md)。未裁剪的
 
 - [x] **C1：控制通道。** Hyper-V Socket 传输（无需注册表登记、仅管理员、无人监听时超时、EOF 语义）已实测；平台签名的来宾代理 `WsaBridge` 与宿主 `wsa-hostctl` 按 [宿主桥协议](protocol.md) 实现握手、安装、启动、关闭、会话接管和请求校验。冷启动验收 26/26 通过，Socket 阶段没有 ADB；B2 在新镜像上回归通过。证据见 [交接记录](status.md#c1--2026-12-25--通过)。
   - 必须保留的产品决策：`wsa_bridge_app` 只带 `unconstrained_vsock_violators`（不授予 `connect`）；`ro.lockscreen.disable.default=true`；宿主连接需要管理员。
-- [x] **C2：单应用窗口。** 来宾在 `displayId=2` 创建私有可信虚拟显示器与 `MediaCodec` H.264 Surface；Windows 在 WinUI 3 `HWND` 中用 **C++/WinRT + `SwapChainPanel` + D3D11/DXGI + Media Foundation 硬件解码** 呈现。画面使用独立 `0x5754` 流，`SetFocus` 与按 display/UID 限定的键鼠输入已通过；真实 Hyper-V 验收为 30.9 fps、0% 丢帧、P95 27.194 ms，C1/B2 回归通过。证据见 [交接记录](status.md#c2--2026-12-26--通过)。
+- [x] **C2：单应用窗口。** 来宾在 `displayId=2` 创建私有可信虚拟显示器与 `MediaCodec` H.264 Surface；Windows 在 WinUI 3 `HWND` 中用 **C++/WinRT + `SwapChainPanel` + D3D11/DXGI + Media Foundation 硬件解码** 呈现。画面使用独立 `0x5754` 流，`SetFocus` 与按 display/UID 限定的键鼠输入已通过；单窗口还协商 v1.2，支持原生 resize/maximize/restore 和真实 Android geometry 代际。原固定尺寸 Hyper-V 验收为 30.9 fps、0% 丢帧、P95 27.194 ms，C1/B2 回归通过。证据见 [交接记录](status.md#c2--2026-12-26--通过)。
   - 性能基线决定保留当前宿主呈现栈；没有证据要求改为 D3D12 或纯 Win32。首个 C2 验收 VM 使用 4 vCPU，软件编码器与硬件解码器的职责记录在 [架构](architecture.md)。
 - [x] **C3：双窗口与窗口生命周期。** v1.2、双 `WindowRuntime`、guest encoder/display 代际替换、真实 resize/DPI、最大化、无边框全屏、横竖布局、焦点和资源回收已在真实 Hyper-V 通过；6-vCPU 双窗热稳态为 29.1/29.6 fps、0 丢帧、P95 19.524/45.477 ms，同源码 B2/C1/C2 回归通过。依赖：C2。证据见 [交接记录](status.md#c3--2026-12-26--通过)。
 

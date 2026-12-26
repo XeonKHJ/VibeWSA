@@ -306,7 +306,7 @@ python -c "import socket; s=socket.socket(socket.AF_HYPERV, socket.SOCK_STREAM, 
 
 ## 8. C2：单应用 WinUI 3 窗口
 
-C2 建在 C1 之上：`0x5753` 控制连接只负责握手、安装、窗口、焦点和输入；画面使用独立的 `0x5754` H.264 流。协议 v1.1 见 [宿主桥协议](protocol.md)。
+C2 建在 C1 之上：`0x5753` 控制连接只负责握手、安装、窗口、焦点、几何和输入；画面使用独立的 `0x5754` H.264 流。当前可 resize 单窗协商协议 v1.2，固定基线仍可与旧 v1.1 兼容；格式见 [宿主桥协议](protocol.md)。
 
 **[WSL]** 准备覆盖层与来宾产物：
 
@@ -353,7 +353,7 @@ WinUI 3 Window
 C2 验收按顺序执行：
 
 - Socket 阶段不启动 ADB；
-- 协议 1.1 握手，安装 `WsaDexProbe.apk`；
+- 协议 1.2 握手，安装 `WsaDexProbe.apk`；
 - `OpenApp` 建立 `720x1280 @ 320 dpi` 的私有可信虚拟显示器，并确认 `displayId != 0`；
 - 在 `0x5754` 收到 codec/config/keyframe，Microsoft H.264 MFT 使用 DXVA/D3D11 输出 NV12 纹理；
 - 等首帧并稳定 3 秒后，把指针送到 probe 的 EditText，探针记录 `C2_POINTER_OK`；
@@ -361,6 +361,10 @@ C2 验收按顺序执行：
 - 连续采样 10 秒，记录 fps、丢帧、端到端延迟/P95、硬件解码证明和 PNG；
 - `CloseWindow` 后确认 task、虚拟显示器和流均为 0；
 - 之后才用 ADB 只读确认 installer、SELinux 域、输入日志和 AVC 数量。
+
+如果当前 Windows 工作区放不下请求的 `720x1280`，宿主先以 WinUI 首次稳定客户区为准并记录 `initial_winui_client=...`；此时 `OpenApp` 会收到实际客户区而不是让 DWM 自动裁切固定尺寸。原性能基线只在可容纳 720x1280 的工作区比较。
+
+脚本保持固定的 720x1280 性能口径。人工运行 `wsa-c2-window.exe` 时可用原生 Windows 边框 resize、最大化和 restore；每次最终客户区都向下量化到 16 像素边界并通过 `UpdateGeometry` 改变 Android display、编码器与视频连接。验收 resize 后必须在 ADB 日志看到 `C3_GEOMETRY` 的真实新尺寸与方向，并确认新 `StreamHello.geometryVersion`、首帧和点击坐标继续匹配。
 
 预期 `C:\ProgramData\WsaHyperV\C2\c2-summary.txt` 至少包含：
 

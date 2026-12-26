@@ -24,4 +24,4 @@ $hostctl = 'host\src\wsa-hostctl\bin\Release\net10.0-windows\wsa-hostctl.exe'
 
 每次调用都是一个独立会话；连接关闭后，来宾丢弃该会话的窗口映射（应用 task 保留）。完整验收用 [probe-hyperv-c1.ps1](../tools/probe-hyperv-c1.ps1)，见 [复现手册](../docs/reproduce.md)。
 
-C2 窗口必须在管理员 PowerShell 中运行，直到后续宿主特权代理（D 阶段）完成。其 Hyper-V Socket 控制流复用 `org.wsa.bridge`：单窗口要求 v1.1，双窗口与动态几何要求 v1.2；每个窗口的画面端口均为 `0x5754`。
+C2 窗口必须在管理员 PowerShell 中运行，直到后续宿主特权代理（D 阶段）完成。其 Hyper-V Socket 控制流复用 `org.wsa.bridge`：固定单窗可要求 v1.1，当前可 resize 单窗与双窗口要求 v1.2；每个窗口的画面端口均为 `0x5754`。

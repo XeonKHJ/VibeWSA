@@ -148,12 +148,13 @@
 目标：在一个 WinUI 3 `HWND` 中显示非默认 Android `displayId` 的应用画面，并验证宿主鼠标/键盘只作用于该窗口；关闭时回收 task、虚拟显示器、编码器和两端流。实现和取舍见 [架构](architecture.md)、[宿主桥协议](protocol.md) 及 [C2 宿主工具](../host/src/wsa-c2-window/README.md)。
 
 - **最终实现：**
-  - 协议从 v1.0 增至 v1.1。`OpenApp` 增加 `width`、`height`、`densityDpi`、可选 `fps`；`SetFocus` 与 `Input` 生效；C1 不带几何的 `OpenApp` 保持默认显示器行为。
+  - 协议先从 v1.0 增至 v1.1，再由当前单窗宿主协商 v1.2。`OpenApp` 增加 `width`、`height`、`densityDpi`、可选 `fps`；`SetFocus`、`Input` 与动态 `UpdateGeometry` 生效；C1 不带几何的 `OpenApp` 保持默认显示器行为。
   - `WsaBridge` 使用 `DisplayManager.createVirtualDisplay` 创建私有、可信、独立焦点显示器。显示器的 Surface 是 `MediaCodec` H.264 编码器输入；Activity 通过 `ActivityOptions.setLaunchDisplayId(displayId)` 启动，不能退回 display 0。
   - 视频与控制分开：控制继续走 `0x5753`，C2 Annex-B H.264 走 `0x5754`，`StreamHello` 校验活动 `sessionId/windowId`。帧头携带来宾单调时钟、Codec flags 和几何版本；断线重连会重发 codec config/keyframe。
   - 鼠标事件带 `displayId` 和目标应用 UID；键盘也带相同路由约束，只有 `focused=true` 的窗口接受输入。
-  - Windows 宿主是解包、自包含的 x64 **WinUI 3 Window + C++/WinRT + `SwapChainPanel` + D3D11/DXGI**。Media Foundation 选择能启用 `AVDecVideoAcceleration_H264` 的 H.264 MFT，解码输出为 D3D11 NV12 纹理，再经 D3D 视频处理器呈现；没有 `Image`、`SoftwareBitmap` 或软件解码 fallback。C2 固定几何的 `AppWindow` 按请求的 WinUI effective-pixel client 初始化，并禁用无协议 resize/maximize，避免 720x1280 视频流被错误拉入默认横向窗口。
-  - C2 的同步输入队列追补：连续 pointer drag `move` 只保留队尾最新坐标，`down`、`up`、`cancel`、键盘和焦点不合并；来宾只对 v1.1/C2 的 move 等待 `WAIT_FOR_RESULT`，点击/释放仍等待 `WAIT_FOR_FINISHED`，v1.2/C3 保持原语义。该修复消除超过 guest 处理速率时旧坐标排队和孤立 `cancel`。专项 host 回归得到 `host_pass=True`、29.8 fps、0% 丢帧、P95 72.875 ms，pointer/text/close 均通过；该次只读 ADB 观察未连上，不作为新的完整观察证据，原有完整 C2 证据仍有效。C3 复跑在高分辨率代际仍可能遇到既有软件 Codec2 首帧偶发失败，后续 GPU-P/E2 才会从根源移除编码代际。
+  - Windows 宿主是解包、自包含的 x64 **WinUI 3 Window + C++/WinRT + `SwapChainPanel` + D3D11/DXGI**。Media Foundation 选择能启用 `AVDecVideoAcceleration_H264` 的 H.264 MFT，解码输出为 D3D11 NV12 纹理，再经 D3D 视频处理器呈现；没有 `Image`、`SoftwareBitmap` 或软件解码 fallback。当前单窗 `AppWindow` 按请求初始化，并允许原生边框 resize/maximize/restore；每次最终客户区都发送 v1.2 `UpdateGeometry`，替换 guest display/encoder/video/MFT 代际而不是缩放旧帧。
+  - C2 的同步输入队列追补：连续 pointer drag `move` 只保留队尾最新坐标，`down`、`up`、`cancel`、键盘和焦点不合并；只有明确带 `coalesced=true` 的 move 等待 `WAIT_FOR_RESULT`，点击/释放仍等待 `WAIT_FOR_FINISHED`，C3 不设置该字段。跟进 run 的 click/text/close、frame-rate 与 drop-rate 均通过；软件 encoder 冷启动仍会让 benchmark P95 波动，最新一次 `175.417 ms` 未通过固定 150 ms 门槛，因此不覆盖原有完整 C2 性能 PASS。C3 复跑在高分辨率代际也仍可能遇到既有软件 Codec2 首帧偶发失败，后续 GPU-P/E2 才会从根源移除编码代际。
+  - **原生 resize 跟进验证：** 最终布局先按当前桌面可用空间启动，再用真实 HWND resize/maximize/restore 验证 `720x1280 -> 896x704 -> 2560x1360 -> 896x704`；小工作区运行额外验证 `720x880 -> 656x512 -> 1440x816 -> 656x512 -> 896x704`。每代获得新 `StreamHello`/首帧，guest `displayId` 全程保持 2。最终 off-thread 等待期间第二次 HWND move 约 `4.1 ms` 返回且进程始终 `Responding=True`。证据为 `C:\ProgramData\WsaHyperV\Demo\winui-nonblocking-resize.stdout.log`、`native-resize-final.png` 以及 `winui-layout-final.stdout.log`。
 - **最终冷启动验收（真实 Hyper-V Gen 2，2026-12-26）：**
   - **[WSL]** `m WsaBridge selinux_policy`、`m WsaDexProbe`、完整 `m -j4` 通过；**[Windows]** MSVC v145 / Windows SDK 10.0.28000 / Windows App SDK 1.8.260209005 的 WinUI 3 Release x64 构建通过，0 warning。
   - **[Windows 管理员]** `wsl --shutdown` 后运行 `tools\probe-hyperv-c2.ps1 -HostWindowPath host\src\wsa-c2-window\bin\Release\x64\wsa-c2-window.exe -BootTimeoutSeconds 1800 -ObserveWithAdb -Cleanup`。
@@ -163,6 +164,7 @@
   - `CloseWindow` 后 `taskRemoved=true`；ADB 观察确认 `wsa-window-1` 虚拟显示器数 0、探针 task 数 0、Bridge AVC 拒绝数 0。截图 `C:\ProgramData\WsaHyperV\C2\c2-frame.png` 显示独立应用画面，大小 83,010 字节。
   - Socket 阶段之后只读观察：APK 安装者为 `org.wsa.bridge`，进程域为 `u:r:wsa_bridge_app`，`getenforce=Enforcing`。
 - **回归：**
+  - 原生 resize 协议跟进后的同源码 C1 冷启动仍为 `26/26 PASS`、ADB `0/0`、SELinux `Enforcing`、AVC 0；旧 5 参数 .NET `UpdateGeometry` 保留，新 6 参数 overload 通过反射核对。
   - C1 的 `wsa-hostctl c1-acceptance` 以 `26/26 PASS` 运行在最终镜像上；`server=org.wsa.bridge/0.2.0`，默认 `displayId=0`，ADB 仍为 `0/0`，AVC 0。
   - B2 脚本在最终镜像上 `result=PASS`：Gen 2、Secure Boot Off、网络、DEX、JNI `x86_64`、WebView 和重启前后 DEX 计数 `1 -> 2` 均通过。
 - **试错与经验：**
@@ -179,7 +181,7 @@
   - WSL `~/aosp/logs/c2-bridge-module-*.log`、`c2-build-*.log`、`c2-package-*.log`、`c2-probe-module-*.log`。
   - 启动过的 C2 VHDX 和验证机已删除；`WsaHyperVB1`、`WsaHyperVB2` 和 `C:\ProgramData\WsaHyperV\B2` 未改动。
 - **已知限制：**
-  - C2 只验证一个窗口和固定几何；resize、DPI 变更、最大化、全屏、旋转和多窗口是 C3。
+  - 当前 C2 单窗口已支持 resize/maximize/restore 和 DPI 跟随；全屏、旋转硬件以及多窗口隔离仍属于 C3。
   - 来宾仍用软件 H.264 编码；Windows 端是硬件解码。C2 性能目标在 4-vCPU 验收 VM 上通过，不代表任意 2-vCPU 配置。
   - 未验证：仅 Hyper-V Administrators 非完整管理员令牌、画面/控制连接中来宾重启、DRM/受保护 Surface。C2 未实现音频、剪贴板和文件共享。
 - **下一步：** C3。第二个窗口/虚拟显示器、真实 resize/DPI/focus 生命周期，以及双窗口输入隔离。

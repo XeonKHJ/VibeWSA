@@ -455,6 +455,9 @@ final class BridgeSession implements Runnable {
 
     private void input(Connection.Frame frame) throws BridgeError, IOException {
         JSONObject request = json(frame);
+        if (request.has("coalesced") && !(request.opt("coalesced") instanceof Boolean)) {
+            throw BridgeError.badRequest("coalesced must be a boolean");
+        }
         int windowId = boundWindow(request);
         WindowRecord record;
         synchronized (windows) {
@@ -488,7 +491,7 @@ final class BridgeSession implements Runnable {
                         record.width,
                         record.height,
                         record.inputState,
-                        protocolMinor < 2);
+                        request.optBoolean("coalesced", false));
                 break;
             } catch (BridgeError e) {
                 if (!"INPUT_REJECTED".equals(e.code) || attempt >= 2) {

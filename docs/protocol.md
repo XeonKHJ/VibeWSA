@@ -46,9 +46,9 @@ Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBrid
 | `0x0012` | `InstallCommit` | 宿主→来宾 | `{}` | `{"packageName":"...","versionCode":N}` |
 | `0x0020` | `OpenApp` | 宿主→来宾 | C1：`{"windowId":W,"packageName":"...","activity":"可选"}`；C2：再加 `width`、`height`、`densityDpi`、可选 `fps` 和可选 `lowLatency` | C1：原响应；C2：再含 `streamPort`、`width`、`height`、`densityDpi`、`fps`、`codec`、`geometryVersion` |
 | `0x0021` | `CloseWindow` | 宿主→来宾 | `{"windowId":W}` | `{"windowId":W,"taskRemoved":true}`；C2 另外返回 `streamClosed` 与 `displayReleased` |
-| `0x0022` | `UpdateGeometry` | 宿主→来宾 | C3：`{"windowId":W,"width":X,"height":Y,"densityDpi":D,"expectedGeometryVersion":G}` | `{"windowId":W,"width":X,"height":Y,"densityDpi":D,"displayId":N,"geometryVersion":G2,"streamReset":bool}` |
+| `0x0022` | `UpdateGeometry` | 宿主→来宾 | v1.2：`{"windowId":W,"width":X,"height":Y,"densityDpi":D,"expectedGeometryVersion":G,"lowLatency":可选bool}` | `{"windowId":W,"width":X,"height":Y,"densityDpi":D,"displayId":N,"geometryVersion":G2,"streamReset":bool}` |
 | `0x0023` | `SetFocus` | 宿主→来宾 | `{"windowId":W,"focused":true}` | `{"windowId":W,"focused":true}` |
-| `0x0024` | `Input` | 宿主→来宾 | C2 请求；C3 再加 `geometryVersion` | `{"windowId":W,"accepted":true,"kind":"..."}` |
+| `0x0024` | `Input` | 宿主→来宾 | C2 请求；v1.2 再加 `geometryVersion`；合并后的 pointer `move` 可加 `coalesced:true` | `{"windowId":W,"accepted":true,"kind":"..."}` |
 | `0x0030` | `StreamHello` | 宿主→来宾（`0x5754`） | C2：`{"sessionId":"<16 hex>","windowId":W}`；C3 再加 `expectedGeometryVersion` | `{"codec":"video/avc","width":...,"height":...,"densityDpi":...,"fps":...,"displayId":D,"annexB":true,"geometryVersion":G,"guestMonotonicUs":...}` |
 | `0x0031` | `VideoFrame` | 来宾→宿主（`0x5754`） | 负载见下方 | 无 |
 | `0x8000 \| type` | 响应 | 来宾→宿主 | 见上 | |
@@ -62,7 +62,7 @@ Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBrid
 
 `OpenApp` 成功后，宿主用同一个 VM 再连接 `0x5754`，发送 `StreamHello`。来宾确认 `sessionId` 与 `windowId` 属于当前活动会话后，先回 `0x8030`，再发送 `VideoFrame`。一个窗口最多保留一条视频流；重复连接会替换旧流并关闭旧连接。
 
-C2 固定单流可发送 `lowLatency=true`，将 AVC encoder 配置为 `latency=0/max-bframes=0`。C3 高频 resize/最大化窗口必须省略该字段；高分辨率软件 AVC 可能不支持该约束，强制启用会在代际切换后只产一帧或卡住。
+C2 初始小流可发送 `lowLatency=true`，将 AVC encoder 配置为 `latency=0/max-bframes=0`。高频 resize/最大化在 `UpdateGeometry.lowLatency=false` 时必须创建默认配置的新代际；高分辨率软件 AVC 可能不支持该约束，强制保留会在代际切换后只产一帧或卡住。C3 从初次 `OpenApp` 即省略该字段。
 
 `VideoFrame` 是来宾主动消息，连接头的 `requestId` 为单调递增序号。负载全部为小端序：
 
@@ -77,9 +77,9 @@ C2 固定单流可发送 `lowLatency=true`，将 AVC encoder 配置为 `latency=
 
 `guestMonotonicUs` 与 Surface 编码器的 `presentationTimeUs` 使用来宾单调时钟。宿主用 `StreamHello` 往返时长的一半估计时钟偏移后，记录端到端到达/呈现延迟；这份数据是 C2 性能基线，而不是跨重启的持久时间。
 
-### v1.2 C3 几何扩展
+### v1.2 动态几何扩展
 
-只有协商到 `minor >= 2` 的客户端可发送 `UpdateGeometry`。宽高、DPI 和最大像素限制沿用 `OpenApp`；Windows 宿主把客户区编码尺寸向下取整到 16 的倍数，避免软件 H.264 Macroblock padding 在硬件 MFT 中形成永不输出的流。`expectedGeometryVersion` 必须等于宿主最后确认的版本。旧请求到达时返回 `BAD_REQUEST`，不重新设置显示器，也不重启流。
+只有协商到 `minor >= 2` 的客户端可发送 `UpdateGeometry`。宽高、DPI 和最大像素限制沿用 `OpenApp`；Windows 宿主把客户区编码尺寸向下取整到 16 的倍数，避免软件 H.264 Macroblock padding 在硬件 MFT 中形成永不输出的流。`expectedGeometryVersion` 必须等于宿主最后确认的版本。旧请求到达时返回 `BAD_REQUEST`，不重新设置显示器，也不重启流。省略 `lowLatency` 等价于 `false`；该字段变化也会触发新的编码器代际。
 
 几何提交顺序固定如下：
 
@@ -91,11 +91,11 @@ C2 固定单流可发送 `lowLatency=true`，将 AVC encoder 配置为 `latency=
 
 与当前几何完全相同时，来宾返回同一 `geometryVersion`、`streamReset=false`，宿主不得重建 decode/present pipeline。DPI 变化即使像素尺寸未变也会增加版本，因为 Android density/config 会变化。
 
-C3 `Input` 的 `geometryVersion` 必须等于窗口当前版本。失配输入返回 `INPUT_REJECTED`，避免 resize 期间的坐标用旧尺寸送到新 display。`VideoFrame` 的 geometry version 必须与该连接的 `StreamHello` 一致；宿主丢弃失配帧而不是缩放旧帧。
+v1.2 `Input` 的 `geometryVersion` 必须等于窗口当前版本。失配输入返回 `INPUT_REJECTED`，避免 resize 期间的坐标用旧尺寸送到新 display。`VideoFrame` 的 geometry version 必须与该连接的 `StreamHello` 一致；宿主丢弃失配帧而不是缩放旧帧。`coalesced` 只标记宿主已把连续 drag move 合并为当前最新坐标；来宾可把该 move 的注入同步降为等待结果，`down`、`up`、`cancel` 和键盘仍等待完成。
 
 ## 会话与窗口
 
-- 第一帧必须是 `Hello`。`major` 不等于 1 时回 `UNSUPPORTED_VERSION`（附 `supported`）并断开；`minor` 取双方较小值。C2 宿主要求 `minor >= 1`，C3 宿主要求 `minor >= 2`；v1.0 对端不能创建独立窗口。
+- 第一帧必须是 `Hello`。`major` 不等于 1 时回 `UNSUPPORTED_VERSION`（附 `supported`）并断开；`minor` 取双方较小值。固定几何 C2 宿主可要求 `minor >= 1`，动态单窗或多窗宿主要求 `minor >= 2`；v1.0 对端不能创建独立窗口。
 - 每次 `Hello` 成功产生新的 `sessionId`。来宾同时只保留一个会话；新会话握手成功后，旧连接收到 `SESSION_REPLACED` 并被关闭。
 - `windowId` 由宿主分配，取值 `1..2147483647`，只在所属会话内有效。断开后来宾丢弃该会话的窗口映射（task 不被结束）；新会话引用旧会话的 `windowId` 会被拒绝。
 - 带 `windowId` 的请求先校验窗口：`windowId` 缺失、不是整数、为 0 或越界，`OpenApp` 使用本会话已占用的标识，或其他请求使用本会话中不存在的标识，均回 `INVALID_WINDOW`。

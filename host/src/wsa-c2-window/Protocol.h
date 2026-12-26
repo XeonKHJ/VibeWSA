@@ -78,7 +78,8 @@ public:
         uint32_t width,
         uint32_t height,
         uint32_t densityDpi,
-        uint32_t expectedGeometryVersion);
+        uint32_t expectedGeometryVersion,
+        bool lowLatency = false);
     winrt::Windows::Data::Json::JsonObject SetFocus(uint32_t windowId, bool focused);
     winrt::Windows::Data::Json::JsonObject Input(const winrt::Windows::Data::Json::JsonObject& payload);
 

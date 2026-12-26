@@ -16,9 +16,9 @@
 | B2 网络探针 | Default Switch 的 HNS 隔离 guest→host/gateway；不要把宿主 HTTP listener 当作验收前提。B2 默认从 Windows 物理默认路由取下一跳，普通 APK 经 Guest NetVSC 发出真实 HTTP 请求，可由参数覆盖端点。 |
 | C1 控制通道 | 来宾代理 `org.wsa.bridge` 是平台签名、非 privileged 的 `system_ext` 常驻应用，运行在独立 SELinux 域 `wsa_bridge_app`，在 `AF_VSOCK` 端口 `0x5753` 监听；宿主用 `AF_HYPERV` 连接 VM GUID 与映射出的服务 GUID。协议见 [宿主桥协议](protocol.md)。主机到来宾的连接不需要注册服务 GUID，因此不改动宿主注册表。 |
 | C2 宿主窗口 | Windows 端使用 **WinUI 3 Window + C++/WinRT + `SwapChainPanel` + D3D11 + DXGI + Media Foundation 硬件 H.264 解码**。画面从硬件 MFT 输出到 D3D11 NV12 纹理，再经 video processor 和 DXGI composition swap chain 呈现；禁止用 `Image`/`SoftwareBitmap` 逐帧走 UI 线程。C2 冷启动已在 720x1280 验证该路径。 |
-| C2 画面与输入 | 来宾 `DisplayManager` 创建私有、可信、独立焦点的虚拟显示器，`MediaCodec` H.264 输出到 Surface；控制/输入走 `0x5753`，画面走独立 `0x5754`。首版编码按每像素/30 换算为约 1 Mbps，并用 5 秒 GOP；新流显式请求 sync frame。输入同时限定 `displayId` 与目标 UID。C2 关闭时不保留 task、显示器和流。 |
+| C2 画面与输入 | 来宾 `DisplayManager` 创建私有、可信、独立焦点的虚拟显示器，`MediaCodec` H.264 输出到 Surface；控制/输入走 `0x5753`，画面走独立 `0x5754`。首版编码按每像素/30 换算为约 1 Mbps，并用 5 秒 GOP；新流显式请求 sync frame。单窗口宿主现在协商 v1.2，Windows 原生 resize/maximize/restore 经 `UpdateGeometry` 改变 Android display 和编码器代际，而不是缩放旧帧。输入同时限定 `displayId`、目标 UID 与几何版本。C2 关闭时不回留 task、显示器和流。 |
 | C2 性能后路 | 当前基线 4-vCPU、`720x1280 @ 320 dpi / 30 fps`：30.9 fps、0% 丢帧、P95 27.194 ms，已满足阈值，因此继续保留 D3D11 路径。若未来同场景数据显示 `WinUI 3`/`SwapChainPanel` 呈现为首要瓶颈，可换 D3D12 后端或纯 Win32 + DirectX；必须保留协议、独立 `displayId`/输入路由及替换前后数据。 |
-| C3 多窗口生命周期 | `wsa-c2-window` 的 C3 分支使用一个控制连接和多个 `WindowRuntime`；每个 runtime 独立拥有 WinUI `Window/HWND`、`SwapChainPanel`、视频连接、D3D11/MFT 解码器、几何版本、焦点状态和性能计数。v1.2 `UpdateGeometry` 保留 Android task/display，先准备新编码器，再替换 virtual display 的 Surface，并关闭旧视频连接。 |
+| C3 多窗口生命周期 | `wsa-c2-window` 的 C3 分支使用一个控制连接和多个 `WindowRuntime`；每个 runtime 独立拥有 WinUI `Window/HWND`、`SwapChainPanel`、视频连接、D3D11/MFT 解码器、几何版本、焦点状态和性能计数。单窗口 C2 复用同一 v1.2 几何约束；C3 只额外负责多 runtime 的隔离。`UpdateGeometry` 保留 Android task/display，先准备新编码器，再替换 virtual display 的 Surface，并关闭旧视频连接。 |
 | 宿主权限 | Windows 只允许管理员级令牌连接 VM 的 Hyper-V Socket（非管理员令牌得到 `WSAEACCES`）。这是宿主侧的访问控制，不绕过：宿主代理以管理员身份或作为服务运行。影响：C2 的 WinUI 3 窗口客户端若以普通用户运行，须经由提升权限的宿主代理转发，而不是自行连接来宾。 |
 | 来宾锁屏 | Hyper-V 产品设置 `ro.lockscreen.disable.default=true`：全新 userdata 上不显示 Android 锁屏。原因：锁屏会让默认显示器进入 sleeping，宿主启动的 Activity 立即被暂停、task 不可见；Windows 已负责会话锁定。影响：来宾自身不再有锁屏屏障，访问控制依赖 Windows 登录与 Hyper-V Socket 的管理员限制。已有 userdata 不受该属性影响。 |
 | 首版 APK | 纯 DEX 或带 x86_64 原生库，且不强依赖 GMS、Play Integrity 或受保护媒体。未声明的硬件功能不承诺兼容。 |
@@ -43,6 +43,6 @@
 | 旋转 | 区分宿主显示器方向变化与单个应用窗口的横竖布局切换。尊重应用方向限制；遇到不可调整或锁方向的应用，按比例留边，不拉伸。 |
 | 焦点 / 最小化 | 按已绑定的 `displayId` 路由键鼠；失焦时清理按下状态。最小化可暂停画面，但不结束 task。客户区留边不转成应用点击。 |
 
-协议定义 `Hello`、`OpenApp`、`UpdateGeometry`、`SetFocus`、`Input`、`CloseWindow` 和错误响应。消息有长度上限，控制请求有超时；未知主版本拒绝连接。来宾以 VM 会话和有效窗口映射约束操作，不提供任意 shell 或宿主文件访问。C1 使用 v1.0 默认显示器；C2 使用 v1.1 独立 `0x5754` 画面；C3 使用 v1.2 动态几何和每窗流重启。`expectedGeometryVersion` 同时约束 `StreamHello` 与输入，防止 resize 期间旧连接或旧坐标进入新 display。完整格式见 [宿主桥协议](protocol.md)。
+协议定义 `Hello`、`OpenApp`、`UpdateGeometry`、`SetFocus`、`Input`、`CloseWindow` 和错误响应。消息有长度上限，控制请求有超时；未知主版本拒绝连接。来宾以 VM 会话和有效窗口映射约束操作，不提供任意 shell 或宿主文件访问。C1 使用 v1.0 默认显示器；固定 C2 可用 v1.1 独立 `0x5754` 画面；可 resize 的单窗口 C2 和多窗口 C3 使用 v1.2 动态几何与每窗流重启。`expectedGeometryVersion` 同时约束 `StreamHello` 与输入，防止 resize 期间旧连接或旧坐标进入新 display。完整格式见 [宿主桥协议](protocol.md)。
 
 蓝牙、摄像头、音频、剪贴板和文件共享都不是首版窗口里程碑的前置条件。其中蓝牙若要兼容未修改 APK，需单独设计 Android 蓝牙栈接口；Windows 的高层 BLE API 不能直接充当 Android HCI 控制器。

@@ -433,7 +433,8 @@ JsonObject ControlClient::UpdateGeometry(
     uint32_t width,
     uint32_t height,
     uint32_t densityDpi,
-    uint32_t expectedGeometryVersion)
+    uint32_t expectedGeometryVersion,
+    bool lowLatency)
 {
     JsonObject payload;
     payload.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(windowId));
@@ -443,6 +444,9 @@ JsonObject ControlClient::UpdateGeometry(
     payload.SetNamedValue(
         L"expectedGeometryVersion",
         JsonValue::CreateNumberValue(expectedGeometryVersion));
+    payload.SetNamedValue(
+        L"lowLatency",
+        JsonValue::CreateBooleanValue(lowLatency));
     return Request(kUpdateGeometry, payload);
 }
 

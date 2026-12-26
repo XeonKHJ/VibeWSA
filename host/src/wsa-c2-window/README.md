@@ -66,18 +66,27 @@ no software decode, `Image`, or `SoftwareBitmap` fallback. Input is scoped by th
 single `windowId` and normal mouse, pointer, arrow, editing, modifier, digit,
 letter, and F-key events are mapped to Android key/motion events.
 
-C2 keeps the guest geometry fixed for its lifetime. The WinUI client is
-initialized to the requested `--width`/`--height` and the presenter disables
-resize/maximize so the guest stream cannot be stretched or cropped into a
-different aspect ratio. On scaled Windows displays, Win32 physical window pixels
-are larger than the WinUI effective-pixel client; the Android view dimensions
-remain the requested values. Use C3 mode for protocol-backed resize.
+C2 negotiates protocol 1.2 and follows the native WinUI/AppWindow client size.
+Dragging the Windows border, maximizing and restoring request a real Android
+virtual-display geometry update; the encoder, video stream and MFT are replaced
+at the new geometry version instead of stretching the old pixels. The initial
+client starts from `--width`/`--height`, but the first stable XAML layout is
+authoritative when Windows clamps the window to the available working area.
+Later sizes are rounded down to a 16-pixel encoder boundary. On scaled Windows
+displays, Win32 physical window pixels differ from WinUI effective pixels;
+Android still uses the reported effective-pixel geometry.
+The replacement D3D/MFT objects are still created on the UI thread, but first-frame
+and two-second stream-health waits run off-thread so the HWND remains responsive
+during codec generation replacement.
 
 Pointer drag moves use a coalescing input queue: consecutive `move` events retain
 only the latest position, while `down`, `up`, `cancel`, keyboard and focus events
 keep their order. The guest waits for finished dispatch for critical events but
 only for injection acceptance for drag moves, avoiding a one-round-trip backlog
 when the mouse emits faster than Android can draw.
+The first C2 encoder may use the `lowLatency` option, while geometry transitions
+explicitly switch later generations to the stable default software-AVC
+configuration.
 
 ## C3 two-window mode
 

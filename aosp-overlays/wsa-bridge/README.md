@@ -11,10 +11,9 @@ Android 侧的宿主桥服务，实现 [宿主桥协议](../../docs/protocol.md)
 | 安装 | PackageInstaller 会话，`setAppPackageName` 约束包名；APK 字节只来自宿主连接 | PackageInstaller 默认（`fw.revocable_fd=false`）经 system_server 的 FileBridge 写入暂存文件，应用域无需写 `apk_tmp_file`（该权限被 neverallow 禁止） |
 | 启动 | `getLaunchIntentForPackage` 或已导出的指定 Activity，`FLAG_ACTIVITY_NEW_TASK`；C1 默认显示器、C2 由 `ActivityOptions` 指定独立显示器 | 不借助系统权限启动未导出组件，目标显示器失败不回退 |
 | C2 显示 | `DisplayManager` 私有可信虚拟显示器 + `MediaCodec` H.264 输入 Surface | 应用由 `ActivityOptions` 启动到独立 `displayId`；编码后的 Annex-B NAL 经 `0x5754` 画面连接发送 |
-| C2 输入 | `SetFocus` 门控 + `InputManager.injectInputEvent(..., targetUid)` | 事件同时限定 `displayId` 和目标 UID；不向其他窗口或默认显示器串输入 |
-
-| C3 几何 | `VirtualDisplay.resize` 保留 display/task；新 `MediaCodec` Surface 按 generation 替换 | v1.2 `expectedGeometryVersion` 拒绝旧 StreamHello/输入；只关闭和重连发生变化的窗口 |
-| 编码延迟 | 保持原 VBR/约 1 Mbps；C2 显式 `lowLatency=true` 时使用 `latency=0` + `max-bframes=0`，C3 省略该字段，5 秒 GOP | 固定 C2 小流低延迟；resize/最大化/全屏代际不让部分软件 AVC 因不支持 latency 卡住 |
+| C2 输入 | `SetFocus` 门控 + `InputManager.injectInputEvent(..., targetUid)` | 事件同时限定 `displayId` 和目标 UID；`coalesced` drag move 只等待注入结果，关键输入仍等待分发完成 |
+| 动态几何 | `VirtualDisplay.resize` 保留 display/task；新 `MediaCodec` Surface 按 generation 替换 | v1.2 单窗 C2/C3 共用；`expectedGeometryVersion` 拒绝旧 StreamHello/输入，只关闭和重连发生变化的窗口 |
+| 编码延迟 | 保持原 VBR/约 1 Mbps；首个 C2 小流可显式 `lowLatency=true` 使用 `latency=0` + `max-bframes=0`，C3 省略该字段，5 秒 GOP | resize/最大化/全屏时宿主显式发送 `lowLatency=false`，避免部分软件 AVC 因不支持 latency 卡住 |
 
 日志标签 `WsaBridge`：监听端口、会话建立/替换/结束、安装与窗口映射、被拒绝的请求。
 
