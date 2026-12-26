@@ -90,6 +90,12 @@ void AppendCommonInput(JsonObject& payload)
     payload.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(kWindowId));
 }
 
+struct QueuedInput
+{
+    std::function<void()> action;
+    bool pointerMove{};
+};
+
 struct C2Application : ApplicationT<C2Application>
 {
     Window m_window{nullptr};
@@ -110,9 +116,10 @@ struct C2Application : ApplicationT<C2Application>
     std::atomic<bool> m_windowCloseAttempted{};
     std::atomic<bool> m_videoStopped{};
     std::atomic<bool> m_videoReady{};
+    bool m_pointerDown{};
     std::mutex m_asyncInputMutex;
     std::condition_variable m_asyncInputCondition;
-    std::deque<std::function<void()>> m_asyncInputs;
+    std::deque<QueuedInput> m_asyncInputs;
     std::unordered_map<uint32_t, uint32_t> m_pressedKeyCodes;
 
     void OnLaunched(LaunchActivatedEventArgs const&)
@@ -166,6 +173,10 @@ struct C2Application : ApplicationT<C2Application>
             if (m_controlReady.load(std::memory_order_acquire))
             {
                 const bool focused = args.WindowActivationState() != WindowActivationState::Deactivated;
+                if (!focused)
+                {
+                    m_pointerDown = false;
+                }
                 QueueControl([this, focused] {
                     try
                     {
@@ -207,24 +218,38 @@ struct C2Application : ApplicationT<C2Application>
             args.Handled(true);
         });
         m_root.PointerPressed([this](IInspectable const& sender, PointerRoutedEventArgs const& args) {
+            if (m_pointerDown)
+            {
+                args.Handled(true);
+                return;
+            }
+            m_pointerDown = true;
             m_root.CapturePointer(args.Pointer());
             SendPointer(sender, args, L"down");
             args.Handled(true);
         });
         m_root.PointerMoved([this](IInspectable const& sender, PointerRoutedEventArgs const& args) {
-            if (args.Pointer().IsInContact())
+            if (m_pointerDown && args.Pointer().IsInContact())
             {
                 SendPointer(sender, args, L"move");
                 args.Handled(true);
             }
         });
         m_root.PointerReleased([this](IInspectable const& sender, PointerRoutedEventArgs const& args) {
-            SendPointer(sender, args, L"up");
+            if (m_pointerDown)
+            {
+                SendPointer(sender, args, L"up");
+                m_pointerDown = false;
+            }
             m_root.ReleasePointerCapture(args.Pointer());
             args.Handled(true);
         });
         m_root.PointerCanceled([this](IInspectable const& sender, PointerRoutedEventArgs const& args) {
-            SendPointer(sender, args, L"cancel");
+            if (m_pointerDown)
+            {
+                SendPointer(sender, args, L"cancel");
+                m_pointerDown = false;
+            }
             m_root.ReleasePointerCapture(args.Pointer());
             args.Handled(true);
         });
@@ -571,7 +596,7 @@ struct C2Application : ApplicationT<C2Application>
             {
                 ReportError(std::string("Input(pointer) failed: ") + error.what());
             }
-        });
+        }, phase == L"move");
     }
 
     void SendKey(Windows::System::VirtualKey key, bool down, bool extended, uint32_t repeat)
@@ -628,14 +653,22 @@ struct C2Application : ApplicationT<C2Application>
         });
     }
 
-    void QueueControl(std::function<void()> action)
+    void QueueControl(std::function<void()> action, bool pointerMove = false)
     {
         std::lock_guard lock(m_asyncInputMutex);
+        if (pointerMove && !m_asyncInputs.empty() && m_asyncInputs.back().pointerMove)
+        {
+            m_asyncInputs.back().action = std::move(action);
+            m_asyncInputCondition.notify_one();
+            return;
+        }
         if (m_asyncInputs.size() >= 256)
         {
             m_asyncInputs.pop_front();
         }
-        m_asyncInputs.push_back(std::move(action));
+        m_asyncInputs.push_back(QueuedInput{
+            .action = std::move(action),
+            .pointerMove = pointerMove });
         m_asyncInputCondition.notify_one();
     }
 
@@ -654,7 +687,7 @@ struct C2Application : ApplicationT<C2Application>
                     {
                         break;
                     }
-                    action = std::move(m_asyncInputs.front());
+                    action = std::move(m_asyncInputs.front().action);
                     m_asyncInputs.pop_front();
                 }
                 action();

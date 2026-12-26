@@ -487,7 +487,8 @@ final class BridgeSession implements Runnable {
                         record.targetUid,
                         record.width,
                         record.height,
-                        record.inputState);
+                        record.inputState,
+                        protocolMinor < 2);
                 break;
             } catch (BridgeError e) {
                 if (!"INPUT_REJECTED".equals(e.code) || attempt >= 2) {

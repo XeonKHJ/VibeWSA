@@ -304,8 +304,15 @@ final class AppOperations {
     }
 
     void injectInput(org.json.JSONObject request, int displayId, int targetUid, int width,
-            int height, InputInjector.State state) throws BridgeError {
-        inputInjector.inject(request, displayId, targetUid, width, height, state);
+            int height, InputInjector.State state, boolean fastPointerMoves) throws BridgeError {
+        inputInjector.inject(
+                request,
+                displayId,
+                targetUid,
+                width,
+                height,
+                state,
+                fastPointerMoves);
     }
 
     boolean removeTask(int taskId) throws BridgeError {

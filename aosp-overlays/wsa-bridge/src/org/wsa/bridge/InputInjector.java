@@ -34,7 +34,7 @@ final class InputInjector {
     }
 
     void inject(JSONObject request, int displayId, int targetUid, int width, int height,
-            State state) throws BridgeError {
+            State state, boolean fastPointerMoves) throws BridgeError {
         long previousDownTime = state.downTime;
         boolean previousPointerDown = state.pointerDown;
         String kind = request.optString("kind", "");
@@ -48,8 +48,12 @@ final class InputInjector {
             throw BridgeError.badRequest("input kind must be pointer or key");
         }
         try {
+            int syncMode = fastPointerMoves && pointer
+                    && "move".equals(request.optString("action", ""))
+                    ? InputEventInjectionSync.WAIT_FOR_RESULT
+                    : InputEventInjectionSync.WAIT_FOR_FINISHED;
             boolean injected = inputManager.injectInputEvent(
-                    event, InputEventInjectionSync.WAIT_FOR_FINISHED, targetUid);
+                    event, syncMode, targetUid);
             if (!injected) {
                 throw new BridgeError("INPUT_REJECTED",
                         "InputManager rejected the event for display " + displayId, false);

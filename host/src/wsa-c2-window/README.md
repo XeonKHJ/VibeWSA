@@ -73,6 +73,12 @@ different aspect ratio. On scaled Windows displays, Win32 physical window pixels
 are larger than the WinUI effective-pixel client; the Android view dimensions
 remain the requested values. Use C3 mode for protocol-backed resize.
 
+Pointer drag moves use a coalescing input queue: consecutive `move` events retain
+only the latest position, while `down`, `up`, `cancel`, keyboard and focus events
+keep their order. The guest waits for finished dispatch for critical events but
+only for injection acceptance for drag moves, avoiding a one-round-trip backlog
+when the mouse emits faster than Android can draw.
+
 ## C3 two-window mode
 
 Open a second activity in the same installed APK:
