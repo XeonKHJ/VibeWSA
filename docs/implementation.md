@@ -35,4 +35,19 @@ A2 已提供 [测试夹具](../aosp-overlays/wsa-tests/README.md)。未裁剪的
 
 - [ ] **D1：产品裁剪与发行检查。** 从产品配置移除未提供的硬件 feature、HAL 或预装应用，每批改动复跑 APK 与窗口验收。构建 `user` 镜像，确认不依赖开发调试入口；验证替换系统镜像后 userdata 保留。依赖：C3。验收：D1。
 
-首版验收后，再单独排期音频、宿主文件选择、剪贴板、GPU 加速和外设代理。若 B 或 C 阶段发现设备/窗口约束，先在当前层做最小探针并记录结论，不用增加功能掩盖问题。
+## E. 后续图形加速
+
+GPU-P 不属于首版 D1 范围；D1 完成后再独立立项，避免破坏已经通过的 C3 兼容路径。
+
+- [ ] **E1：GPU-P Android 硬件渲染。** 为 Android 6.18 内核移植并审计 Microsoft WSL `dxgkrnl`/VMBus 依赖；由 Hyper-V 宿主分配 GPU-P adapter，并让对应 Mesa/Dozen 或厂商用户态驱动通过 `/dev/dxg` 使用 Windows GPU。依赖：D1。实现范围：
+  - Android 的 Gralloc、AHardwareBuffer、HWC、EGL/Vulkan 与 SurfaceFlinger 必须接入 GPU-P allocation，而不只是创建 `/dev/dxg` 节点；
+  - E1 仍可保留 C3 的 H.264 通道作兼容与对照，但必须证明真实 APK 的 GLES/Vulkan 渲染和 SurfaceFlinger 合成走宿主硬件 GPU，而不是 SwiftShader/软件合成；
+  - 同场景比较 C3 的来宾 CPU、帧率、P95、显存与稳定性，不能因硬件渲染回归输入、resize、窗口隔离或 SELinux。
+- [ ] **E2：共享 Surface 零编解码呈现。** 在 E1 成功后，把来宾 GPU framebuffer/Surface 与 Windows D3D11/DXGI 直接桥接，最终从 C2/C3 主链路移除 `MediaCodec` H.264 编码、H.264 MFT 解码和视频帧 socket。依赖：E1。实现范围：
+  - 设计可撤销的跨 VM allocation handle、像素格式/stride 映射和 DMA-BUF/Fence 生命周期；宿主只能在来宾 GPU 绘制完成后读取共享资源；
+  - Windows 通过共享资源导入 D3D11 纹理并接入现有 SwapChain/HWND，不走 raw 像素整帧复制，也不退化成 CPU `memcpy`；
+  - 目标验收必须确认画面链路中没有 AVC/H.264 编码器或解码器、没有逐帧 MediaCodec/VM 视频流，并以同分辨率 C3 场景重跑双窗口、resize、全屏、输入、关闭和 B2/C1 回归。
+
+E1/E2 只在真实 Hyper-V Gen 2 上判定；Cuttlefish 或仅出现 `/dev/dxg` 不能代替 GPU-P、Android Framework 集成或共享 Surface 的目标验证。若宿主闭源 GPU-P/用户态驱动接口无法满足共享资源导出，记录为阻塞，不把 H.264 编解码方案伪装成零拷贝。
+
+首版验收后，再单独排期音频、宿主文件选择、剪贴板和外设代理。若 B/C/E 阶段发现设备或窗口约束，先在当前层做最小探针并记录结论，不用增加功能掩盖问题。
