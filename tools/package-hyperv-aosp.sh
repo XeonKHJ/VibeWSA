@@ -284,16 +284,16 @@ truncate -s 256M "$work_dir/esp.img"
 truncate -s 9G "$work_dir/system.raw"
 sgdisk --zap-all \
   --new=1:2048:+256M --typecode=1:ef00 --change-name=1:ESP \
-  --new=2:0:+1400M --typecode=2:8300 --change-name=2:sda2 \
-  --new=3:0:+360M --typecode=3:8300 --change-name=3:sda3 \
-  --new=4:0:+300M --typecode=4:8300 --change-name=4:sda4 \
-  --new=5:0:+360M --typecode=5:8300 --change-name=5:sda5 \
-  --new=6:0:+32M --typecode=6:8300 --change-name=6:sda6 \
-  --new=7:0:+32M --typecode=7:8300 --change-name=7:sda7 \
-  --new=8:0:+32M --typecode=8:8300 --change-name=8:sda8 \
-  --new=9:0:+64M --typecode=9:8300 --change-name=9:sda9 \
-  --new=10:0:+64M --typecode=10:8300 --change-name=10:sda10 \
-  --new=11:0:+8M --typecode=11:8300 --change-name=11:sda11 \
+  --new=2:0:+1400M --typecode=2:8300 --change-name=2:system \
+  --new=3:0:+360M --typecode=3:8300 --change-name=3:product \
+  --new=4:0:+300M --typecode=4:8300 --change-name=4:system_ext \
+  --new=5:0:+360M --typecode=5:8300 --change-name=5:vendor \
+  --new=6:0:+32M --typecode=6:8300 --change-name=6:vendor_dlkm \
+  --new=7:0:+32M --typecode=7:8300 --change-name=7:odm \
+  --new=8:0:+32M --typecode=8:8300 --change-name=8:odm_dlkm \
+  --new=9:0:+64M --typecode=9:8300 --change-name=9:system_dlkm \
+  --new=10:0:+64M --typecode=10:8300 --change-name=10:metadata \
+  --new=11:0:+8M --typecode=11:8300 --change-name=11:misc \
   --new=12:0:+8M --typecode=12:8300 --change-name=12:frp \
   "$work_dir/system.raw" >/dev/null
 dd if="$work_dir/esp.img" of="$work_dir/system.raw" \
@@ -304,6 +304,21 @@ partition_start() {
   local number="$2"
   sgdisk --info="$number" "$disk" |
     sed -n 's/First sector: \([0-9]*\).*/\1/p'
+}
+
+assert_partition_name() {
+  local disk="$1"
+  local number="$2"
+  local expected="$3"
+  local actual
+  actual="$(
+    sgdisk --info="$number" "$disk" |
+      sed -n "s/Partition name: '\(.*\)'/\1/p"
+  )"
+  [[ "$actual" == "$expected" ]] || {
+    echo "GPT partition $number is named '$actual', expected '$expected'" >&2
+    exit 1
+  }
 }
 
 unsparse_image() {
@@ -351,8 +366,25 @@ truncate -s 64M "$work_dir/metadata.img"
 mkfs.ext4 -q -F -L metadata "$work_dir/metadata.img"
 truncate -s 9G "$work_dir/data.raw"
 sgdisk --zap-all \
-  --new=1:2048:+8192M --typecode=1:8300 --change-name=1:sdb1 \
+  --new=1:2048:+8192M --typecode=1:8300 --change-name=1:userdata \
   "$work_dir/data.raw" >/dev/null
+
+for entry in \
+    2:system \
+    3:product \
+    4:system_ext \
+    5:vendor \
+    6:vendor_dlkm \
+    7:odm \
+    8:odm_dlkm \
+    9:system_dlkm \
+    10:metadata \
+    11:misc \
+    12:frp; do
+  IFS=: read -r number name <<<"$entry"
+  assert_partition_name "$work_dir/system.raw" "$number" "$name"
+done
+assert_partition_name "$work_dir/data.raw" 1 userdata
 
 metadata_sector="$(partition_start "$work_dir/system.raw" 10)"
 userdata_sector="$(partition_start "$work_dir/data.raw" 1)"

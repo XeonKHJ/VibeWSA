@@ -330,10 +330,7 @@ HardwareDecoder::~HardwareDecoder()
 void HardwareDecoder::Cancel()
 {
     m_stopping.store(true, std::memory_order_release);
-    if (m_transform)
-    {
-        m_transform->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-    }
+    // The decode worker owns active MFT calls; the UI thread must join it before shutdown.
 }
 
 void HardwareDecoder::CreateDecoder()
@@ -640,22 +637,32 @@ int HardwareDecoder::ProcessPendingOutputs(
             com_ptr<IMFMediaType> changedOutput;
             check_hresult(
                 m_transform->GetOutputCurrentType(0, changedOutput.put()));
-            check_hresult(
-                m_transform->SetOutputType(0, changedOutput.get(), 0));
             GUID subtype{};
             UINT32 width = 0;
             UINT32 height = 0;
-            if (SUCCEEDED(changedOutput->GetGUID(MF_MT_SUBTYPE, &subtype)) &&
-                SUCCEEDED(MFGetAttributeSize(
-                    changedOutput.get(), MF_MT_FRAME_SIZE, &width, &height)))
+            check_hresult(changedOutput->GetGUID(MF_MT_SUBTYPE, &subtype));
+            check_hresult(MFGetAttributeSize(
+                changedOutput.get(), MF_MT_FRAME_SIZE, &width, &height));
+            if (subtype != MFVideoFormat_NV12
+                || width != m_metadata.width
+                || height != m_metadata.height)
             {
-                WCHAR text[40]{};
-                StringFromGUID2(subtype, text, static_cast<int>(std::size(text)));
-                std::cout << "hardware_h264_mft_output_change="
-                          << width << "x" << height
-                          << " subtype=" << winrt::to_string(text)
-                          << '\n';
+                throw std::runtime_error(
+                    "H.264 MFT changed to an output type incompatible with the stream");
             }
+            const HRESULT setResult =
+                m_transform->SetOutputType(0, changedOutput.get(), 0);
+            if (FAILED(setResult) && setResult != MF_E_INVALIDMEDIATYPE)
+            {
+                check_hresult(setResult);
+            }
+            WCHAR text[40]{};
+            StringFromGUID2(subtype, text, static_cast<int>(std::size(text)));
+            std::cout << "hardware_h264_mft_output_change="
+                      << width << "x" << height
+                      << " subtype=" << winrt::to_string(text)
+                      << " retained=" << (FAILED(setResult) ? "true" : "false")
+                      << '\n';
             MFT_OUTPUT_STREAM_INFO outputInfo{};
             check_hresult(m_transform->GetOutputStreamInfo(0, &outputInfo));
             m_providesSamples =
@@ -959,6 +966,11 @@ StreamMetadata VideoPipeline::Start()
             catch (const std::exception& error)
             {
                 std::cerr << "decoder error: " << error.what() << '\n';
+                m_stopping.store(true, std::memory_order_release);
+            }
+            catch (...)
+            {
+                std::cerr << "decoder error: unknown exception\n";
                 m_stopping.store(true, std::memory_order_release);
             }
         });

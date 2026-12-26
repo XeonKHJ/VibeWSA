@@ -19,7 +19,7 @@ final class Protocol {
     static final int PAYLOAD_TIMEOUT_MS = 30_000;
     static final int WRITE_TIMEOUT_MS = 30_000;
     static final int INSTALL_COMMIT_TIMEOUT_MS = 170_000;
-    static final int LAUNCH_TIMEOUT_MS = 10_000;
+    static final int LAUNCH_TIMEOUT_MS = 25_000;
     static final int DEFAULT_FRAME_RATE = 30;
     static final int MIN_FRAME_RATE = 1;
     static final int MAX_FRAME_RATE = 60;

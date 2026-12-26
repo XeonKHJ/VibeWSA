@@ -106,7 +106,8 @@ public sealed class BridgeClient : IDisposable
         int? width = null,
         int? height = null,
         int? densityDpi = null,
-        int? fps = null)
+        int? fps = null,
+        bool lowLatency = false)
     {
         var payload = new JsonObject { ["windowId"] = windowId, ["packageName"] = packageName };
         if (activity is not null)
@@ -125,6 +126,10 @@ public sealed class BridgeClient : IDisposable
             if (fps.HasValue)
             {
                 payload["fps"] = fps.Value;
+            }
+            if (lowLatency)
+            {
+                payload["lowLatency"] = true;
             }
         }
         else if (fps.HasValue)

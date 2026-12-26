@@ -35,7 +35,7 @@ PRODUCT_PACKAGES += \
     WsaBridge
 
 PRODUCT_VENDOR_PROPERTIES += \
-    ro.frp.pst=/dev/block/sda12 \
+    ro.frp.pst=/dev/block/by-name/frp \
     ro.vendor.wsa.platform=hyperv \
     ro.radio.noril=1
 

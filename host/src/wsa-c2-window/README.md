@@ -103,10 +103,14 @@ layouts, maximize/fullscreen/restore, minimize/restore, independent close, per-
 window hardware decode and per-window frame statistics. Use
 `tools\probe-hyperv-c3.ps1 -ObserveWithAdb -Cleanup` for the complete Hyper-V
 VM lifecycle and guest-side log/display/task checks.
+The C3 script uses six vCPUs and a ten-second post-geometry warm-up before the
+ten-second dual-encoder benchmark; the original single-window C2 baseline stays
+on four vCPUs.
 
 The guest software encoder can take more than 10 seconds for its first cold
-frame, so acceptance waits up to 30 seconds for the first presented frame, then
-clears warm-up latency/backlog and measures a full 10-second interval. The C2
+frame, so acceptance waits up to 90 seconds for the first presented frame, then
+allows ten seconds after input for the encoder to settle before clearing
+warm-up latency/backlog and measuring a full 10-second interval. The C2
 probe VM uses 4 vCPUs; `New-WsaHyperVVm` keeps its 2-vCPU default for B2/C1.
 AF_HYPERV video receive is blocking, and shutdown closes the socket before
 joining the network thread.

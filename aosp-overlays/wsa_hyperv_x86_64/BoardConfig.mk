@@ -25,6 +25,7 @@ BOARD_KERNEL_CMDLINE += \
 
 BOARD_BOOTCONFIG += \
     androidboot.hardware=wsa_hyperv \
+    androidboot.boot_devices=LNXSYSTM:00/LNXSYBUS:00/ACPI0004:00/MSFT1000:00 \
     androidboot.force_normal_boot=1 \
     androidboot.fstab_suffix=wsa_hyperv \
     androidboot.slot_suffix=_a \

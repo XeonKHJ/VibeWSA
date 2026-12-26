@@ -10,6 +10,7 @@ import android.os.Looper;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
+import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.MotionEvent;
 import android.view.ViewGroup;
@@ -90,7 +91,7 @@ public class MainActivity extends Activity {
                                         + " displayId="
                                         + getDisplay().getDisplayId()
                                         + " activity="
-                                        + getClass().getSimpleName());
+                                        + MainActivity.this.getClass().getSimpleName());
                     }
 
                     @Override
@@ -151,6 +152,8 @@ public class MainActivity extends Activity {
         int displayId = getDisplay().getDisplayId();
         int width = getResources().getDisplayMetrics().widthPixels;
         int height = getResources().getDisplayMetrics().heightPixels;
+        DisplayMetrics displayMetrics = new DisplayMetrics();
+        getDisplay().getRealMetrics(displayMetrics);
         String orientation =
                 configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
                         ? "landscape"
@@ -186,6 +189,10 @@ public class MainActivity extends Activity {
                         + width
                         + " height="
                         + height
+                        + " displayWidth="
+                        + displayMetrics.widthPixels
+                        + " displayHeight="
+                        + displayMetrics.heightPixels
                         + " densityDpi="
                         + getResources().getDisplayMetrics().densityDpi
                         + " orientation="

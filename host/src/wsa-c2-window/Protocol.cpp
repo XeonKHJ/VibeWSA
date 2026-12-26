@@ -401,7 +401,7 @@ void ControlClient::Install(const std::filesystem::path& apkPath, std::string_vi
 
 JsonObject ControlClient::OpenApp(
     uint32_t windowId, std::string_view packageName, std::string_view activity,
-    uint32_t width, uint32_t height, uint32_t densityDpi, uint32_t fps)
+    uint32_t width, uint32_t height, uint32_t densityDpi, uint32_t fps, bool lowLatency)
 {
     JsonObject payload;
     payload.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(windowId));
@@ -414,6 +414,10 @@ JsonObject ControlClient::OpenApp(
     payload.SetNamedValue(L"height", JsonValue::CreateNumberValue(height));
     payload.SetNamedValue(L"densityDpi", JsonValue::CreateNumberValue(densityDpi));
     payload.SetNamedValue(L"fps", JsonValue::CreateNumberValue(fps));
+    if (lowLatency)
+    {
+        payload.SetNamedValue(L"lowLatency", JsonValue::CreateBooleanValue(true));
+    }
     return Request(kOpenApp, payload);
 }
 

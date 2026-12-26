@@ -410,14 +410,15 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass `
   -Cleanup
 ```
 
-脚本创建 4-vCPU 的 `WsaHyperVC3`，构建宿主，先后打开 `WsaDexProbe/.MainActivity` 和 `.LockedActivity`：
+脚本创建 6-vCPU 的 `WsaHyperVC3`，构建宿主，先后打开 `WsaDexProbe/.MainActivity` 和 `.LockedActivity`：
 
 - 验证两个 HWND、两个不同 display 和两条硬件解码流；
 - 分别输入 `C3_ONE` 与 `C3_TWO`，只允许当前窗口收到；
-- 把响应式窗口改为 `900x700`、`600x900`，把锁竖屏窗口改为 `900x600`，必须从来宾日志看到真实像素/方向变化；
+- 把响应式窗口改为 `896x704`、`592x896`，把锁竖屏窗口改为 `896x592`，必须从来宾日志看到真实像素/方向变化；
 - 最大化、无边框全屏和恢复都发送最终客户区几何，而不是只缩放 swap chain；
 - 最小化后恢复，首个窗口 task 仍存在；关闭窗口 1 后窗口 2 仍能接收 `C3_SURVIVOR`；
 - 最终确认两个 virtual display 和两个 probe task 都为 0，Socket 阶段 ADB `0/0`。
+- 最后一次 resize/restore 后先稳定 10 秒，再做 10 秒双窗性能采样；6 vCPU 是两路 guest 软件 H.264 编码器达到 20 fps 门槛的 C3 验收配置，C2 单窗 4-vCPU 基线不变。
 
 预期摘要位于 `C:\ProgramData\WsaHyperV\C3\c3-summary.txt`，截图分别为 `c3-window1.png`/`c3-window2.png`，完整 host 和 observer 日志为 `c3-host.log`/`c3-adb-observation.log`。当前机器只有一块宿主显示器时，跨显示器 DPI 切换按未验证记录；不得从单屏 DPI 值推断跨屏结果。
 
@@ -460,6 +461,7 @@ $ip = (Get-NetNeighbor -InterfaceAlias 'vEthernet (Default Switch)' -AddressFami
 | 只改宿主 `host/` | C1 验收（脚本会重新构建 `wsa-hostctl`） |
 | C2 的 WinUI 3、`SwapChainPanel`、D3D/DXGI、解码或输入代码 | C2 功能验收，并按 [验收手册](verification.md#c2画面与宿主呈现基线) 记录同场景性能基线；后端替换不能绕过 C1 |
 | C3 的多窗口、几何、AppWindow presenter 或输入代码 | C3 双窗/生命周期验收，并重跑 C2 性能与 C1 控制回归 |
+| `OpenApp` 可见等待或 `LAUNCH_TIMEOUT` | C2/C3 冷启动，确认 4-vCPU 下 task 可见等待在宿主 30 秒请求上限内完成 |
 | `tools/apply-aosp-runtime-patches.sh` | 第 3 节 → `m -j4` → 打包 → B2、C1、C2 验收 |
 | 从产品中移除包或文件 | 构建前先执行 `m installclean`；构建后检查 `installed-files.txt` 与最终镜像，避免陈旧文件被重新打包 |
 | 内核配置（`build-hyperv-aosp-kernel.sh`） | 内核 → `m -j4` → 打包 → B2 与 C1 验收 |
@@ -485,7 +487,7 @@ Remove-VM -Name WsaHyperVB2 -Force
 |---|---|
 | Android 分区（system、product、system_ext、vendor、各 dlkm、ODM、misc、FRP）与 userdata | 逐字节相同 |
 | `BOOTX64.EFI`、`grub.cfg`、`initramfs.cpio`、`vmlinuz`、`adb.exe`、APK | 逐字节相同（与 B2 验收包一致） |
-| VHDX 文件、ESP、`sda10` metadata 分区、GPT 头部 | 每次不同：包含 FAT 卷 ID、ext4 UUID、GPT GUID 等随机或时间值 |
+| VHDX 文件、ESP、`metadata` 分区、GPT 头部 | 每次不同：包含 FAT 卷 ID、ext4 UUID、GPT GUID 等随机或时间值 |
 | 内核源码 Gitiles 归档 | 每次下载字节不同（文件 mtime 为生成时间），内容相同；因此按 Git tree 校验 |
 | 内核 `bzImage` | 配置与 `System.map` 相同；镜像字节不同，因为版本横幅包含构建序号（`.version`）、构建时间和 `user@host` |
 | 测试 APK | 取决于 overlay 文件的行尾。B2 首次验收时 Windows 工作副本中的 12 个 overlay 文件为 CRLF，因此当时的 Native/WebView APK 与现在由 LF 源码生成的不同；DEX APK 相同。当前 LF 状态已重新通过 B2 验收 |
@@ -507,7 +509,10 @@ Remove-VM -Name WsaHyperVB2 -Force
 | 重启时 `adb reboot` 返回 `255` | 传输连接按预期断开 | 以重连后的 `get-state` 与 `sys.boot_completed` 判定 |
 | SurfaceFlinger 反复重启，报 `gralloc-mapper is missing` | 删除上游 graphics sepolicy 时丢失 `same_process_hal_file` 标签 | 保留 Hyper-V 产品中的 HWC/minigbm 标签，并将 `card0` 标为 `gpu_device` |
 | `media.swcodec` 在 `C2AllocatorIon::setUsageMapper` 崩溃 | 缺少 `/dev/dma_heap/system`，回退到不存在的 `/dev/ion` | 内核内置 `DMABUF_HEAPS_SYSTEM` |
-| BootControl HAL 失败 | FRP 与 misc 共用分区 | FRP 使用独立分区 `sda12` |
+| 冷启动偶发找不到 `/system`/`/metadata`，串口显示 `sda`/`sdb` 反转 | Hyper-V storvsc 异步探测两个 SCSI LUN，块设备枚举顺序无保证 | GPT 固定 PARTLABEL；fstab 只用 `/dev/block/by-name/*`；`apply-aosp-runtime-patches.sh` 让 init 把 Hyper-V VMBus SCSI 分区同步到全局 by-name |
+| 双窗口中某一路收帧但不解码，或 resize 后 MFT 卡住 | 软件 H.264 对非 16 对齐尺寸做 macroblock padding；Microsoft H.264 MFT 可能返回 `MF_E_INVALIDMEDIATYPE` 或不输出 | C3 宿主把 guest 编码尺寸量化到 16 的倍数；已匹配 NV12/尺寸的格式变化视为已生效；不让单一路 MFT 异常终止进程 |
+| resize 首个指针/键盘事件被 `InputManager` 拒绝 | Android WindowManager 已换 Surface，但新配置/UID target 尚未稳定 | guest 对 transient `INPUT_REJECTED` 最多重试 3 次；host 等新视频代际首帧呈现后才解除输入门控 |
+| BootControl HAL 失败 | FRP 与 misc 共用分区 | FRP 使用独立 PARTLABEL `frp` |
 | 已删除的 APK/APEX 仍在镜像中 | `out/` 中残留旧安装文件 | 执行 `m installclean`，并核对最终镜像 |
 | 内核源码校验失败 | 源码被修改或归档损坏 | 删除缓存归档与源码目录后重新运行内核脚本 |
 | 从 `/mnt/c` 运行脚本时报 `$'\r'` | 脚本被检出为 CRLF | 依靠 `.gitattributes`；不要关闭仓库的 LF 规则 |

@@ -44,7 +44,7 @@ Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBrid
 | `0x0010` | `InstallBegin` | 宿主→来宾 | `{"packageName":"...","size":N,"sha256":"<64 hex>"}` | `{}` |
 | `0x0011` | `InstallData` | 宿主→来宾 | APK 字节片段 | 无（出错时回 `Error`） |
 | `0x0012` | `InstallCommit` | 宿主→来宾 | `{}` | `{"packageName":"...","versionCode":N}` |
-| `0x0020` | `OpenApp` | 宿主→来宾 | C1：`{"windowId":W,"packageName":"...","activity":"可选"}`；C2：再加 `width`、`height`、`densityDpi` 和可选 `fps` | C1：原响应；C2：再含 `streamPort`、`width`、`height`、`densityDpi`、`fps`、`codec`、`geometryVersion` |
+| `0x0020` | `OpenApp` | 宿主→来宾 | C1：`{"windowId":W,"packageName":"...","activity":"可选"}`；C2：再加 `width`、`height`、`densityDpi`、可选 `fps` 和可选 `lowLatency` | C1：原响应；C2：再含 `streamPort`、`width`、`height`、`densityDpi`、`fps`、`codec`、`geometryVersion` |
 | `0x0021` | `CloseWindow` | 宿主→来宾 | `{"windowId":W}` | `{"windowId":W,"taskRemoved":true}`；C2 另外返回 `streamClosed` 与 `displayReleased` |
 | `0x0022` | `UpdateGeometry` | 宿主→来宾 | C3：`{"windowId":W,"width":X,"height":Y,"densityDpi":D,"expectedGeometryVersion":G}` | `{"windowId":W,"width":X,"height":Y,"densityDpi":D,"displayId":N,"geometryVersion":G2,"streamReset":bool}` |
 | `0x0023` | `SetFocus` | 宿主→来宾 | `{"windowId":W,"focused":true}` | `{"windowId":W,"focused":true}` |
@@ -62,6 +62,8 @@ Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBrid
 
 `OpenApp` 成功后，宿主用同一个 VM 再连接 `0x5754`，发送 `StreamHello`。来宾确认 `sessionId` 与 `windowId` 属于当前活动会话后，先回 `0x8030`，再发送 `VideoFrame`。一个窗口最多保留一条视频流；重复连接会替换旧流并关闭旧连接。
 
+C2 固定单流可发送 `lowLatency=true`，将 AVC encoder 配置为 `latency=0/max-bframes=0`。C3 高频 resize/最大化窗口必须省略该字段；高分辨率软件 AVC 可能不支持该约束，强制启用会在代际切换后只产一帧或卡住。
+
 `VideoFrame` 是来宾主动消息，连接头的 `requestId` 为单调递增序号。负载全部为小端序：
 
 | 偏移 | 类型 | 字段 |
@@ -77,7 +79,7 @@ Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBrid
 
 ### v1.2 C3 几何扩展
 
-只有协商到 `minor >= 2` 的客户端可发送 `UpdateGeometry`。宽高、DPI 和最大像素限制沿用 `OpenApp`；`expectedGeometryVersion` 必须等于宿主最后确认的版本。旧请求到达时返回 `BAD_REQUEST`，不重新设置显示器，也不重启流。
+只有协商到 `minor >= 2` 的客户端可发送 `UpdateGeometry`。宽高、DPI 和最大像素限制沿用 `OpenApp`；Windows 宿主把客户区编码尺寸向下取整到 16 的倍数，避免软件 H.264 Macroblock padding 在硬件 MFT 中形成永不输出的流。`expectedGeometryVersion` 必须等于宿主最后确认的版本。旧请求到达时返回 `BAD_REQUEST`，不重新设置显示器，也不重启流。
 
 几何提交顺序固定如下：
 
@@ -98,6 +100,7 @@ C3 `Input` 的 `geometryVersion` 必须等于窗口当前版本。失配输入�
 - `windowId` 由宿主分配，取值 `1..2147483647`，只在所属会话内有效。断开后来宾丢弃该会话的窗口映射（task 不被结束）；新会话引用旧会话的 `windowId` 会被拒绝。
 - 带 `windowId` 的请求先校验窗口：`windowId` 缺失、不是整数、为 0 或越界，`OpenApp` 使用本会话已占用的标识，或其他请求使用本会话中不存在的标识，均回 `INVALID_WINDOW`。
 - v1.0（C1）中 `OpenApp` 在默认显示器启动应用的启动器 Activity（或指定的已导出 Activity）。v1.1（C2）指定几何时创建私有、可信、独立焦点的虚拟显示器，使用 `MediaCodec` H.264 输入 Surface，并按响应中的 `displayId` 启动；目标显示器启动失败时返回错误，不回落到默认屏。
+- `OpenApp` 等待 Activity task 可见最多 25 秒，低于宿主 30 秒请求上限；4-vCPU 冷启动或首次 dex2oat 超过旧 10 秒窗口时不得误判为“display off”。
 - `SetFocus(true)` 会同时清除该会话其他窗口的焦点。它是桥内输入门控，不改变 Android 全局焦点策略。`Input` 只接受当前 `focused=true` 的 C2/C3 窗口；输入事件同时携带该窗口 `displayId` 和目标应用 UID，使它们不能进入其他窗口。
 - 每个 C2/C3 窗口最多有一条视频连接；单个窗口的重连只替换自己的连接，不影响其他窗口。
 - C2/C3 虚拟窗口在 `CloseWindow`、会话被替换或控制连接结束时移除对应 task、关闭画面流并释放显示器。没有指定 C2 几何的 C1 旧窗口仍沿用“断线后保留 task，只丢映射”的行为。

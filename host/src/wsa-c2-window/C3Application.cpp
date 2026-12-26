@@ -226,6 +226,11 @@ void WindowRuntime::Initialize(int32_t x, int32_t y)
         static_cast<int32_t>(options.height) + borderHeight });
     appWindow.Move(PointInt32{ x, y });
 
+    const auto initialClient = appWindow.ClientSize();
+    options.width =
+        static_cast<uint32_t>(std::max<int32_t>(64, initialClient.Width / 16 * 16));
+    options.height =
+        static_cast<uint32_t>(std::max<int32_t>(64, initialClient.Height / 16 * 16));
     width.store(options.width);
     height.store(options.height);
     densityDpi.store(options.densityDpi);
@@ -766,6 +771,18 @@ void C3Application::RestartVideo(WindowRuntime& runtime)
             runtime.width.store(metadata.width);
             runtime.height.store(metadata.height);
             runtime.densityDpi.store(metadata.densityDpi);
+            if (!runtime.video->WaitForFirstFrame(std::chrono::seconds(30)))
+            {
+                throw std::runtime_error(
+                    "restarted stream did not present a frame for window "
+                    + std::to_string(runtime.windowId));
+            }
+            if (!runtime.video->WaitForFrames(std::chrono::seconds(2)))
+            {
+                throw std::runtime_error(
+                    "restarted stream did not remain active for window "
+                    + std::to_string(runtime.windowId));
+            }
             runtime.videoReady.store(true, std::memory_order_release);
         }
         catch (...)
@@ -830,8 +847,10 @@ void C3Application::QueueGeometry(WindowRuntime& runtime)
                 / runtime.baseWindowsDpi)),
         72,
         640);
-    const auto width = static_cast<uint32_t>(client.Width);
-    const auto height = static_cast<uint32_t>(client.Height);
+    const auto width =
+        static_cast<uint32_t>(client.Width / 16 * 16);
+    const auto height =
+        static_cast<uint32_t>(client.Height / 16 * 16);
     if (width == runtime.width.load(std::memory_order_acquire)
         && height == runtime.height.load(std::memory_order_acquire)
         && density == runtime.densityDpi.load(std::memory_order_acquire))
@@ -1208,7 +1227,8 @@ void C3Application::SendAcceptanceInput(
     }
     for (const auto& window : m_windows)
     {
-        if (window->windowId != runtime.windowId)
+        if (window->remoteOpen.load(std::memory_order_acquire)
+            && window->windowId != runtime.windowId)
         {
             m_control->SetFocus(window->windowId, false);
         }
@@ -1244,6 +1264,23 @@ void C3Application::SendAcceptanceInput(
     pointerUp.SetNamedValue(L"pressure", JsonValue::CreateNumberValue(0.0));
     m_control->Input(pointerUp);
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    JsonObject selectAll;
+    selectAll.SetNamedValue(
+        L"windowId",
+        JsonValue::CreateNumberValue(runtime.windowId));
+    selectAll.SetNamedValue(
+        L"geometryVersion",
+        JsonValue::CreateNumberValue(
+            runtime.geometryVersion.load(std::memory_order_acquire)));
+    selectAll.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"key"));
+    selectAll.SetNamedValue(L"action", JsonValue::CreateStringValue(L"down"));
+    selectAll.SetNamedValue(L"keyCode", JsonValue::CreateNumberValue(29));
+    selectAll.SetNamedValue(L"characters", JsonValue::CreateStringValue(L""));
+    selectAll.SetNamedValue(L"metaState", JsonValue::CreateNumberValue(0x1000));
+    m_control->Input(selectAll);
+    selectAll.SetNamedValue(L"action", JsonValue::CreateStringValue(L"up"));
+    m_control->Input(selectAll);
 
     const auto key = [this, &runtime](
         uint32_t keyCode,
@@ -1386,6 +1423,7 @@ void C3Application::RunAcceptance()
             "first_frames",
             WaitForPresentedAfter(first, 0, std::chrono::seconds(30))
                 && WaitForPresentedAfter(second, 0, std::chrono::seconds(30)));
+        std::this_thread::sleep_for(std::chrono::seconds(3));
 
         SendAcceptancePointerAndText(first, "C3_ONE");
         SendAcceptancePointerAndText(second, "C3_TWO");
@@ -1393,7 +1431,7 @@ void C3Application::RunAcceptance()
 
         const auto firstVersion = first.geometryVersion.load();
         const auto firstFrames = first.counters.framesPresented.load();
-        RunOnUi([&first] { first.ResizeClient(900, 700); });
+        RunOnUi([&first] { first.ResizeClient(896, 704); });
         check(
             "responsive_resize",
             WaitForGeometry(first, firstVersion, std::chrono::seconds(30))
@@ -1429,7 +1467,7 @@ void C3Application::RunAcceptance()
             WaitForGeometry(first, restoreVersion, std::chrono::seconds(30)));
 
         const auto portraitVersion = first.geometryVersion.load();
-        RunOnUi([&first] { first.ResizeClient(600, 900); });
+        RunOnUi([&first] { first.ResizeClient(592, 896); });
         check(
             "responsive_portrait",
             WaitForGeometry(first, portraitVersion, std::chrono::seconds(30))
@@ -1437,7 +1475,7 @@ void C3Application::RunAcceptance()
 
         const auto lockedVersion = second.geometryVersion.load();
         const auto lockedFrames = second.counters.framesPresented.load();
-        RunOnUi([&second] { second.ResizeClient(900, 600); });
+        RunOnUi([&second] { second.ResizeClient(896, 592); });
         check(
             "locked_window_resize",
             WaitForGeometry(second, lockedVersion, std::chrono::seconds(30))
@@ -1454,6 +1492,7 @@ void C3Application::RunAcceptance()
             WaitForPresentedAfter(
                 first, minimizedFrames, std::chrono::seconds(30)));
 
+        std::this_thread::sleep_for(std::chrono::seconds(10));
         RunOnUi([&first] {
             first.video->BeginBenchmark();
         });

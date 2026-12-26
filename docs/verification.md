@@ -29,13 +29,15 @@
 4. 切换窗口横竖布局，并在支持旋转的宿主显示器上验证方向变化。响应式应用按新几何排版；锁竖屏应用按策略留边、不拉伸。没有相应宿主硬件时，将宿主旋转用例单独标为未验证。
 5. 最小化再恢复，确认 task 未结束。最后关闭一个窗口，确认另一窗口的画面、焦点和输入照常工作。
 
-C3 使用 [probe-hyperv-c3.ps1](../tools/probe-hyperv-c3.ps1) 建立 4-vCPU 临时 VM，并通过两个实际 HWND 运行 `.MainActivity` 与 `.LockedActivity`。验收 host 在控制/画面/输入阶段不得启动 ADB；脚本只在全部窗口关闭后连接 ADB 只读验证：
+C3 使用 [probe-hyperv-c3.ps1](../tools/probe-hyperv-c3.ps1) 建立 6-vCPU 临时 VM，并通过两个实际 HWND 运行 `.MainActivity` 与 `.LockedActivity`。验收 host 在控制/画面/输入阶段不得启动 ADB；脚本只在全部窗口关闭后连接 ADB 只读验证：
 
 - 两个不同 display 和两个 `C3_POINTER_OK` display，`C3_ONE`/`C3_TWO`/`C3_RESIZED`/`C3_LOCKED`/`C3_SURVIVOR` 只能出现在预期窗口；
-- `C3_GEOMETRY` 包含 `900x700`、`600x900` 响应式窗口和 `900x600` 锁竖屏窗口，锁定 activity 仍为 portrait；
+- `C3_GEOMETRY` 包含 `896x704`、`592x896` 响应式窗口和 `896x592` 锁竖屏窗口，锁定 activity 仍为 portrait；这些值是客户区向下量化到 16 像素编码边界后的真实 guest 几何；
 - 两路均使用 hardware MFT，10 秒热稳态各至少 20 fps、丢帧率不超过 5%、P95 不超过 150 ms；
 - 两张 PNG 非空；关闭后两个 `wsa-window-*` display 与 probe task 均为 0，AVC 0；
 - 真实跨屏 DPI 只在机器有多块不同 DPI 显示器且执行过拖动时记录；否则明确为“未验证”。
+
+**2026-12-26 实测通过：** Hyper-V Gen 2 / 6 vCPU / Secure Boot Off 的冷启动，`displayId=2/3`，响应式窗口完成 `896x704 -> 2560x1360 -> 2560x1440 -> 896x704 -> 592x896`，锁竖屏窗口完成 `640x960 -> 896x592` 且保持 portrait。全部生命周期与输入/资源回收检查通过；两窗热稳态分别为 `29.100 fps / 0% 丢帧 / P95 19.524 ms` 与 `29.600 fps / 0% 丢帧 / P95 45.477 ms`，Socket 阶段 ADB `0/0`。只读观察确认 SELinux `Enforcing`、AVC 0、关闭后 display/task 为 0。跨屏 DPI 因机器单显示器仍标为未验证。
 
 ## 证据格式
 

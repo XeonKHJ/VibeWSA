@@ -70,7 +70,8 @@ public:
         uint32_t width,
         uint32_t height,
         uint32_t densityDpi,
-        uint32_t fps);
+        uint32_t fps,
+        bool lowLatency = false);
     winrt::Windows::Data::Json::JsonObject CloseWindow(uint32_t windowId);
     winrt::Windows::Data::Json::JsonObject UpdateGeometry(
         uint32_t windowId,

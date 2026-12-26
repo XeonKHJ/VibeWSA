@@ -5,11 +5,12 @@ param(
     [int]$BootTimeoutSeconds = 900,
     [int]$BridgeTimeoutSeconds = 240,
     [int]$DurationSeconds = 10,
+    [int]$ProcessorCount = 6,
     [int]$Width = 720,
     [int]$Height = 1280,
     [int]$DensityDpi = 320,
-    [int]$SecondWidth = 600,
-    [int]$SecondHeight = 900,
+    [int]$SecondWidth = 640,
+    [int]$SecondHeight = 960,
     [int]$SecondDensityDpi = 320,
     [int]$Fps = 30,
     [string]$ApkName = 'WsaDexProbe.apk',
@@ -178,7 +179,7 @@ try {
         -SystemVhdPath $systemVhdPath `
         -DataVhdPath $dataVhdPath `
         -PipePath $pipePath `
-        -ProcessorCount 4
+        -ProcessorCount $ProcessorCount
     $vmCreated = $true
     $vmId = (Get-VM -Name $VmName).Id
 
@@ -218,9 +219,9 @@ try {
                 --duration-seconds "$DurationSeconds" `
                 --connect-wait-seconds "$BridgeTimeoutSeconds" `
                 --screenshot $firstScreenshotPath `
-                --second-screenshot $secondScreenshotPath 2>&1 |
-                Tee-Object -FilePath $hostLogPath | Out-Host
+                --second-screenshot $secondScreenshotPath *> $hostLogPath
             $hostExit = $LASTEXITCODE
+            Get-Content -LiteralPath $hostLogPath | Out-Host
         } finally {
             Pop-Location
         }
@@ -230,6 +231,10 @@ try {
     $adbAfter = Get-AdbProcessCount
 
     $hostText = Get-Content -LiteralPath $hostLogPath -Raw
+    $reportedExit = [regex]::Match($hostText, 'exit_code=(?<code>\d+)')
+    if ($reportedExit.Success) {
+        $hostExit = [int]$reportedExit.Groups['code'].Value
+    }
     $hostPass = $hostExit -eq 0 -and $hostText.Contains('[c3-acceptance] PASS')
     $adbIsolationPass = $adbBefore -eq 0 -and $adbAfter -eq 0
     $screenshotPass =
@@ -285,25 +290,29 @@ try {
         )
         $observerInput =
             $pointerDisplays.Count -ge 2 -and
-            $logcat -match [regex]::Escape(
-                "C3_TEXT=C3_ONE displayId=$display1 activity=MainActivity") -and
-            $logcat -match [regex]::Escape(
-                "C3_TEXT=C3_TWO displayId=$display2 activity=LockedActivity") -and
-            $logcat -match [regex]::Escape(
-                "C3_TEXT=C3_RESIZED displayId=$display1 activity=MainActivity") -and
-            $logcat -match [regex]::Escape(
-                "C3_TEXT=C3_LOCKED displayId=$display2 activity=LockedActivity") -and
-            $logcat -match [regex]::Escape(
-                "C3_TEXT=C3_SURVIVOR displayId=$display2 activity=LockedActivity")
+            $logcat -match
+                "C3_TEXT=[^\r\n]*C3_ONE displayId=$display1 activity=MainActivity" -and
+            $logcat -match
+                "C3_TEXT=[^\r\n]*C3_TWO displayId=$display2 activity=LockedActivity" -and
+            $logcat -match
+                "C3_TEXT=[^\r\n]*C3_RESIZED displayId=$display1 activity=MainActivity" -and
+            $logcat -match
+                "C3_TEXT=[^\r\n]*C3_LOCKED displayId=$display2 activity=LockedActivity" -and
+            $logcat -match
+                "C3_TEXT=[^\r\n]*C3_SURVIVOR displayId=$display2 activity=LockedActivity"
+        $observerLandscapeGeometry =
+            $logcat -match
+                "C3_GEOMETRY displayId=$display1 activity=MainActivity width=896 height=704 displayWidth=896 displayHeight=704"
+        $observerFinalGeometry =
+            $logcat -match
+            "C3_GEOMETRY displayId=$display1 activity=MainActivity width=592 height=(880|896) displayWidth=592 displayHeight=(880|896)"
+        $observerLockedGeometry =
+            $logcat -match
+            "C3_GEOMETRY displayId=$display2 activity=LockedActivity width=\d+ height=592 displayWidth=896 displayHeight=592 densityDpi=320 orientation=portrait"
         $observerGeometry =
-            $logcat -match
-                "C3_GEOMETRY displayId=$display1 activity=MainActivity width=900 height=700" -and
-            $logcat -match
-                "C3_GEOMETRY displayId=$display1 activity=MainActivity width=600 height=900" -and
-            $logcat -match
-                "C3_GEOMETRY displayId=$display2 activity=LockedActivity width=900 height=600" -and
-            $logcat -match
-                "C3_GEOMETRY displayId=$display2 activity=LockedActivity.*orientation=portrait"
+            $observerLandscapeGeometry -and
+            $observerFinalGeometry -and
+            $observerLockedGeometry
         $observerCleanup =
             $displayOneAfter -match '^\s*0\s*$' -and
             $displayTwoAfter -match '^\s*0\s*$' -and

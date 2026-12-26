@@ -29,7 +29,7 @@ A2 已提供 [测试夹具](../aosp-overlays/wsa-tests/README.md)。未裁剪的
   - 必须保留的产品决策：`wsa_bridge_app` 只带 `unconstrained_vsock_violators`（不授予 `connect`）；`ro.lockscreen.disable.default=true`；宿主连接需要管理员。
 - [x] **C2：单应用窗口。** 来宾在 `displayId=2` 创建私有可信虚拟显示器与 `MediaCodec` H.264 Surface；Windows 在 WinUI 3 `HWND` 中用 **C++/WinRT + `SwapChainPanel` + D3D11/DXGI + Media Foundation 硬件解码** 呈现。画面使用独立 `0x5754` 流，`SetFocus` 与按 display/UID 限定的键鼠输入已通过；真实 Hyper-V 验收为 30.9 fps、0% 丢帧、P95 27.194 ms，C1/B2 回归通过。证据见 [交接记录](status.md#c2--2026-12-26--通过)。
   - 性能基线决定保留当前宿主呈现栈；没有证据要求改为 D3D12 或纯 Win32。首个 C2 验收 VM 使用 4 vCPU，软件编码器与硬件解码器的职责记录在 [架构](architecture.md)。
-- [ ] **C3：双窗口与窗口生命周期。** v1.2、双 `WindowRuntime`、guest encoder/display 代际替换、真实 resize/DPI、最大化、无边框全屏、横竖布局、焦点和资源回收已实现并通过最小构建；仍需真实 Hyper-V C3 五项验收及 B2/C1/C2 回归。依赖：C2。验收：C3，且 B2 的数据持久化回归仍通过。
+- [x] **C3：双窗口与窗口生命周期。** v1.2、双 `WindowRuntime`、guest encoder/display 代际替换、真实 resize/DPI、最大化、无边框全屏、横竖布局、焦点和资源回收已在真实 Hyper-V 通过；6-vCPU 双窗热稳态为 29.1/29.6 fps、0 丢帧、P95 19.524/45.477 ms，同源码 B2/C1/C2 回归通过。依赖：C2。证据见 [交接记录](status.md#c3--2026-12-26--通过)。
 
 ## D. 发行前收敛
 

@@ -30,12 +30,19 @@ final class WindowOutput implements AutoCloseable {
         final int height;
         final int densityDpi;
         final int frameRate;
+        final boolean lowLatency;
 
-        DisplaySpec(int width, int height, int densityDpi, int frameRate) {
+        DisplaySpec(
+                int width,
+                int height,
+                int densityDpi,
+                int frameRate,
+                boolean lowLatency) {
             this.width = width;
             this.height = height;
             this.densityDpi = densityDpi;
             this.frameRate = frameRate;
+            this.lowLatency = lowLatency;
         }
 
         boolean matchesGeometry(DisplaySpec other) {
@@ -80,6 +87,7 @@ final class WindowOutput implements AutoCloseable {
     private final Object stateLock = new Object();
 
     private EncoderGeneration generation;
+    private boolean geometryUpdateInProgress;
     private volatile boolean released;
     private MediaStream stream;
     private byte[] codecConfig;
@@ -150,10 +158,14 @@ final class WindowOutput implements AutoCloseable {
             if (released) {
                 throw BridgeError.invalidWindow("window output has been released");
             }
+            if (geometryUpdateInProgress) {
+                throw BridgeError.invalidWindow("window geometry is already updating");
+            }
             current = generation;
             if (current.spec.matchesGeometry(requested)) {
                 return new GeometryState(current.spec, current.geometryVersion, false);
             }
+            geometryUpdateInProgress = true;
         }
 
         EncoderGeneration next;
@@ -163,47 +175,67 @@ final class WindowOutput implements AutoCloseable {
                             requested.width,
                             requested.height,
                             requested.densityDpi,
-                            current.spec.frameRate),
+                            current.spec.frameRate,
+                            current.spec.lowLatency),
                     current.geometryVersion + 1);
         } catch (IOException | RuntimeException e) {
+            synchronized (stateLock) {
+                geometryUpdateInProgress = false;
+            }
             throw geometryError(requested, e);
         }
 
         MediaStream previousStream;
-        EncoderGeneration previous;
-        synchronized (stateLock) {
-            if (released || generation != current) {
-                releaseEncoder(next);
-                throw BridgeError.invalidWindow("window output changed while resizing");
+        boolean releaseCurrentAfterFailure = false;
+        try {
+            synchronized (stateLock) {
+                if (released || generation != current) {
+                    throw BridgeError.invalidWindow("window output changed while resizing");
+                }
+                try {
+                    display.setSurface(null);
+                    display.resize(next.spec.width, next.spec.height, next.spec.densityDpi);
+                    display.setSurface(next.surface);
+                } catch (RuntimeException e) {
+                    boolean rolledBack = rollbackSurface(current);
+                    geometryUpdateInProgress = false;
+                    if (!rolledBack) {
+                        released = true;
+                        current.active = false;
+                        releaseCurrentAfterFailure = true;
+                    }
+                    throw geometryError(
+                            requested,
+                            new IOException(
+                                    e.getMessage()
+                                            + (rolledBack
+                                                    ? " (old geometry restored)"
+                                                    : " (rollback failed)"),
+                                    e));
+                }
+                previousStream = stream;
+                current.active = false;
+                generation = next;
+                stream = null;
+                resetStreamState();
+                geometryUpdateInProgress = false;
             }
-            try {
-                display.setSurface(null);
-                display.resize(next.spec.width, next.spec.height, next.spec.densityDpi);
-                display.setSurface(next.surface);
-            } catch (RuntimeException e) {
-                boolean rolledBack = rollbackSurface(current);
-                releaseEncoder(next);
-                throw geometryError(
-                        requested,
-                        new IOException(
-                                e.getMessage()
-                                        + (rolledBack
-                                                ? " (old geometry restored)"
-                                                : " (rollback failed)"),
-                                e));
+        } catch (BridgeError e) {
+            synchronized (stateLock) {
+                geometryUpdateInProgress = false;
             }
-            previous = current;
-            previous.active = false;
-            previousStream = stream;
-            generation = next;
-            stream = null;
-            resetStreamState();
+            releaseEncoder(next);
+            if (releaseCurrentAfterFailure) {
+                display.release();
+                releaseEncoder(current);
+            }
+            throw e;
         }
 
         if (previousStream != null) {
             previousStream.close();
         }
-        releaseEncoder(previous);
+        releaseEncoder(current);
         startEncoder(next);
         Log.i(TAG, "window " + windowId + " resized to " + next.spec.width + "x"
                 + next.spec.height + "@" + next.spec.densityDpi
@@ -217,6 +249,9 @@ final class WindowOutput implements AutoCloseable {
         synchronized (stateLock) {
             if (released || generation == null) {
                 throw BridgeError.invalidWindow("window output is not active");
+            }
+            if (geometryUpdateInProgress) {
+                throw BridgeError.badRequest("window geometry update is in progress");
             }
             if (expectedGeometryVersion != null
                     && expectedGeometryVersion != generation.geometryVersion) {
@@ -294,6 +329,10 @@ final class WindowOutput implements AutoCloseable {
             format.setInteger(MediaFormat.KEY_BIT_RATE, bitRate);
             format.setInteger(MediaFormat.KEY_FRAME_RATE, spec.frameRate);
             format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 5);
+            if (spec.lowLatency) {
+                format.setInteger(MediaFormat.KEY_LATENCY, 0);
+                format.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
+            }
             codec = MediaCodec.createEncoderByType(MIME_TYPE);
             codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
             surface = codec.createInputSurface();

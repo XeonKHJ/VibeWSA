@@ -242,7 +242,8 @@ struct C2Application : ApplicationT<C2Application>
                     g_options.width,
                     g_options.height,
                     g_options.densityDpi,
-                    g_options.fps);
+                    g_options.fps,
+                    true);
                 std::cout << "open_app=" << ToUtf8(opened.Stringify().c_str()) << '\n';
                 m_displayId = static_cast<uint64_t>(opened.GetNamedNumber(L"displayId"));
                 m_control = std::move(control);
@@ -394,12 +395,12 @@ struct C2Application : ApplicationT<C2Application>
             m_control->SetFocus(kWindowId, true);
             check("focus", true);
             const bool firstFrame =
-                m_video->WaitForFirstFrame(std::chrono::seconds(30));
+                m_video->WaitForFirstFrame(std::chrono::seconds(90));
             check("first_frame", firstFrame);
             if (!firstFrame)
             {
                 throw std::runtime_error(
-                    "guest did not produce a decoded/presented frame within 30s");
+                    "guest did not produce a decoded/presented frame within 90s");
             }
             std::this_thread::sleep_for(std::chrono::seconds(3));
 
@@ -455,6 +456,7 @@ struct C2Application : ApplicationT<C2Application>
                       << " expected_text=C2_TEXT=C2_OK\n";
             check("text", true);
 
+            std::this_thread::sleep_for(std::chrono::seconds(10));
             m_video->BeginBenchmark();
             const auto presentedAtStart =
                 m_counters.framesPresented.load(std::memory_order_relaxed);

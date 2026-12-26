@@ -278,6 +278,10 @@ final class AppOperations {
                         return new LaunchResult(
                                 task.taskId, task.displayId, component, targetUid, output);
                     }
+                    if (output != null) {
+                        return new LaunchResult(
+                                task.taskId, task.displayId, component, targetUid, output);
+                    }
                     if (hidden == null) {
                         hidden = task;
                     }

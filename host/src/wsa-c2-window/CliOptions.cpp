@@ -200,6 +200,15 @@ CliOptions ParseCliOptions(int argc, wchar_t** argv)
     {
         throw std::invalid_argument("--second-screenshot is required in C3 acceptance mode");
     }
+    if (result.IsC3()
+        && ((result.width % 16) != 0
+            || (result.height % 16) != 0
+            || (result.secondWidth % 16) != 0
+            || (result.secondHeight % 16) != 0))
+    {
+        throw std::invalid_argument(
+            "C3 width and height values must be multiples of 16");
+    }
     return result;
 }
 
@@ -213,8 +222,8 @@ void PrintUsage()
         "  --height N               guest pixels (default 1280)\n"
         "  --density N              density DPI (default 320)\n"
         "  --fps N                  guest H.264 frame rate (default 30)\n"
-        "  --second-width N         second guest width (default 600)\n"
-        "  --second-height N        second guest height (default 900)\n"
+        "  --second-width N         second guest width (default 640)\n"
+        "  --second-height N        second guest height (default 960)\n"
         "  --second-density N       second guest density DPI (default 320)\n"
         "  --second-fps N           second guest frame rate (default 30)\n"
         "  --acceptance             run focus/click/text/frame/close acceptance\n"

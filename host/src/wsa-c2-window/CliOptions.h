@@ -15,8 +15,8 @@ struct CliOptions
     uint32_t height = 1280;
     uint32_t densityDpi = 320;
     uint32_t fps = 30;
-    uint32_t secondWidth = 600;
-    uint32_t secondHeight = 900;
+    uint32_t secondWidth = 640;
+    uint32_t secondHeight = 960;
     uint32_t secondDensityDpi = 320;
     uint32_t secondFps = 30;
     bool acceptance = false;

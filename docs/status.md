@@ -1,8 +1,8 @@
 # 交接记录
 
-**状态：A1、A2、B1、B2、C1、C2 已通过。**
+**状态：A1、A2、B1、B2、C1、C2、C3 已通过。**
 
-**下一项：C3 — 双窗口与窗口生命周期。** C2 已在 WinUI 3 `HWND` 内显示独立 Android `displayId` 的 H.264 画面，并验证按显示器/UID 路由的鼠标与键盘、关闭回收和硬件 D3D11 解码；C3 的 guest/host/probe/PowerShell 实现及最小构建已完成，但尚未获得真实 Hyper-V 五项验收证据，因此仍保持未完成。
+**下一项：D1 — 发行前裁剪与用户镜像验收。** C3 已在真实 Hyper-V Gen 2 VM 中通过双 HWND/双 display、隔离输入、resize、横竖布局、最大化、无边框全屏、恢复、最小化和独立关闭；同一最终源码已重新通过 C1、C2 和 B2。
 
 | 项目 | 当前记录 |
 |---|---|
@@ -14,9 +14,9 @@
 | Windows 代理 | WSL 镜像网络；`http://localhost:1080` 能访问 AOSP 源码 |
 | Windows Hyper-V 宿主 | 已提升权限；`vmms` 运行。历史 `WsaHyperVB1`、`WsaHyperVB2` 和手动体验用 `WsaHyperVC1`/C2 VM 已清理；验收时从独立目录重新创建临时 VM |
 | C2 宿主呈现 | WinUI 3 Window + C++/WinRT + `SwapChainPanel` + D3D11/DXGI + Media Foundation 硬件 H.264 解码；最终冷启动实测 30.9 fps、0% 丢帧、P95 27.194 ms |
-| 验收结果 | A1、A2、B1、B2、C1、C2 通过；C3-D1 未验证 |
+| 验收结果 | A1、A2、B1、B2、C1、C2、C3 通过；D1 未验证 |
 | 复现 | 按 [复现手册](reproduce.md) 执行；源码树由 `tools/verify-aosp-tree.sh` 校验，C1/C2/C3 分别见第 7/8/9 节 |
-| 已知阻塞 | 无代码或环境阻塞；C3 尚待最终镜像打包与真实 Hyper-V 验收。测试 VM 按需创建并在验收后删除 |
+| 已知阻塞 | 无代码或环境阻塞；进入 D1 前需按发行目标重新裁剪并用 `user` 镜像验收。测试 VM 已按需删除 |
 
 ### A1 — 2026-12-23 — 通过
 
@@ -182,5 +182,18 @@
   - 来宾仍用软件 H.264 编码；Windows 端是硬件解码。C2 性能目标在 4-vCPU 验收 VM 上通过，不代表任意 2-vCPU 配置。
   - 未验证：仅 Hyper-V Administrators 非完整管理员令牌、画面/控制连接中来宾重启、DRM/受保护 Surface。C2 未实现音频、剪贴板和文件共享。
 - **下一步：** C3。第二个窗口/虚拟显示器、真实 resize/DPI/focus 生命周期，以及双窗口输入隔离。
+
+### C3 — 2026-12-26 — 通过
+
+- **环境与构建：** **[WSL]** 在 `~/aosp/src` 暂存全部 overlay、应用 AOSP 运行时补丁并通过 `tools/verify-aosp-tree.sh`；`m WsaBridge WsaDexProbe -j4` 与完整 `m -j4` 均退出 0。随后用 `package-hyperv-aosp.sh` 生成 `C:\ProgramData\WsaHyperV\C3` 的两块 VHDX，GPT 分区、内核/GRUB/initramfs、ADB 和三个探针 APK 的清单校验均通过。**[Windows]** Release x64 WinUI 宿主由验收脚本重新构建。
+- **验收命令：** **[Windows 管理员]** `wsl --shutdown` 后运行 `tools\probe-hyperv-c3.ps1 -ObserveWithAdb -Cleanup`。临时 VM 为 `WsaHyperVC3`、Gen 2、6 vCPU、Secure Boot Off；控制、视频和输入阶段 ADB 为 `0/0`。
+- **双窗口与生命周期：** 宿主建立两个真实 HWND；guest 返回独立 `displayId=2/3`。`C3_ONE`、`C3_TWO`、`C3_RESIZED`、`C3_LOCKED`、`C3_SURVIVOR` 只出现在预期窗口；响应式 geometry 从 `896x704` 到最大化 `2560x1360`、全屏 `2560x1440`，恢复到 `896x704` 并最终切换到 `592x896`；锁竖屏 activity 实际宽度 `391`、外部 display `896x592`，保持 portrait。两路 hardware MFT、截图、最小化/恢复和关闭隔离均通过。
+- **代际切换：** resize 保留 task/display。来宾先准备请求尺寸的新 `MediaCodec`，再以很短的临界区替换 virtual display Surface 与几何，最后关闭旧连接并释放旧编码器；`geometryVersion=1..6` 与锁定窗口的版本 `1..2` 均被 StreamHello/输入校验。这样避免在下一代编码器准备期间长期让 virtual display 无 Surface。
+- **性能：** 最终热稳态 10 秒两窗分别为 `29.100 fps / 0 drops / P95 19.524 ms` 和 `29.600 fps / 0 drops / P95 45.477 ms`，超过每路 20 fps、丢帧率 5%、P95 150 ms 门槛。
+- **清理与安全观察：** 两个 `wsa-window-*` display 与两个 probe task 在关闭后均为 0；Bridge installer 为 `org.wsa.bridge`、SELinux 域 `u:r:wsa_bridge_app`、`getenforce=Enforcing`、AVC 拒绝为 0。临时 VM 已删除。
+- **同源码回归：** B2 `result=PASS`（网络、DEX、JNI `x86_64`、WebView、重启数据 `1 -> 2`）；C1 `26/26 PASS`、协议 1.2、ADB `0/0`；C2 为 `30.500 fps`、0% 丢帧、P95 `70.779 ms`、ADB `0/0`、输入/关闭/SELinux/AVC 均通过。
+- **证据：** C3 的 `C:\ProgramData\WsaHyperV\C3\c3-summary.txt`、`c3-host.log`、`c3-adb-observation.log`、`c3-window1.png`、`c3-window2.png`；同源码回归的 `C:\ProgramData\WsaHyperV\FinalRegression\c1-summary.txt`、`c2-summary.txt`、`b2-summary.txt` 及对应 host/observer 日志。WSL 构建日志为 `~/aosp/logs/c3-atomic-swap-module.log` 与 `c3-atomic-swap-build.log`。
+- **未验证：** 验收机只有一块宿主显示器，因此跨屏 DPI 切换保持“未验证”；没有为主机显示器旋转建立额外硬件结论。
+- **下一步：** D1，切换 `user` 镜像并收敛预装能力、开发调试入口和系统镜像替换后的数据保留。
 
 后续按任务追加简短记录：`任务 ID — 日期 — 通过/失败/未验证`，并附实际命令、证据位置、阻塞和下一步。不要把计划中的操作写成已执行。

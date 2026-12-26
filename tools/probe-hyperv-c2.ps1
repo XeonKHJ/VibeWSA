@@ -5,6 +5,7 @@ param(
     [int]$BootTimeoutSeconds = 900,
     [int]$BridgeTimeoutSeconds = 240,
     [int]$DurationSeconds = 10,
+    [int]$ProcessorCount = 4,
     [int]$Width = 720,
     [int]$Height = 1280,
     [int]$DensityDpi = 320,
@@ -159,7 +160,7 @@ try {
         -SystemVhdPath $systemVhdPath `
         -DataVhdPath $dataVhdPath `
         -PipePath $pipePath `
-        -ProcessorCount 4
+        -ProcessorCount $ProcessorCount
     $vmCreated = $true
     $vmId = (Get-VM -Name $VmName).Id
 

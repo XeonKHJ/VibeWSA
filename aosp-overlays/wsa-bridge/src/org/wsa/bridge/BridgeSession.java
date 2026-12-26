@@ -1,6 +1,7 @@
 package org.wsa.bridge;
 
 import android.os.Build;
+import android.os.SystemClock;
 import android.util.Log;
 
 import org.json.JSONException;
@@ -478,8 +479,23 @@ final class BridgeSession implements Runnable {
                 }
             }
         }
-        operations.injectInput(request, record.displayId, record.targetUid,
-                record.width, record.height, record.inputState);
+        for (int attempt = 0; ; attempt++) {
+            try {
+                operations.injectInput(
+                        request,
+                        record.displayId,
+                        record.targetUid,
+                        record.width,
+                        record.height,
+                        record.inputState);
+                break;
+            } catch (BridgeError e) {
+                if (!"INPUT_REJECTED".equals(e.code) || attempt >= 2) {
+                    throw e;
+                }
+                SystemClock.sleep(100L * (attempt + 1));
+            }
+        }
         try {
             respond(frame, new JSONObject()
                     .put("windowId", windowId)
@@ -563,6 +579,10 @@ final class BridgeSession implements Runnable {
             int height = request.getInt("height");
             int densityDpi = request.getInt("densityDpi");
             int fps = hasFps ? request.getInt("fps") : Protocol.DEFAULT_FRAME_RATE;
+            if (request.has("lowLatency")
+                    && !(request.opt("lowLatency") instanceof Boolean)) {
+                throw BridgeError.badRequest("lowLatency must be a boolean");
+            }
             if (width < Protocol.MIN_DISPLAY_DIMENSION || width > Protocol.MAX_DISPLAY_DIMENSION
                     || height < Protocol.MIN_DISPLAY_DIMENSION
                     || height > Protocol.MAX_DISPLAY_DIMENSION
@@ -576,7 +596,12 @@ final class BridgeSession implements Runnable {
             if (fps < Protocol.MIN_FRAME_RATE || fps > Protocol.MAX_FRAME_RATE) {
                 throw BridgeError.badRequest("fps is out of range");
             }
-            return new WindowOutput.DisplaySpec(width, height, densityDpi, fps);
+            return new WindowOutput.DisplaySpec(
+                    width,
+                    height,
+                    densityDpi,
+                    fps,
+                    request.optBoolean("lowLatency", false));
         } catch (JSONException e) {
             throw BridgeError.badRequest("display geometry must use integer fields");
         }

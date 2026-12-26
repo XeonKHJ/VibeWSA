@@ -1401,3 +1401,74 @@ elif text.count(required_inputs) == 1:
 else:
     raise SystemExit("could not uniquely locate CTS coverage report inputs")
 PY
+
+hyperv_init_devices_file="$aosp_root/system/core/init/devices.cpp"
+python3 - "$hyperv_init_devices_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+helper_marker = """static bool IsHyperVBlockDevicePath(const std::string& path) {
+    return StartsWith(path, "/devices/LNXSYSTM:00/LNXSYBUS:00/");
+}
+"""
+helper_anchor = "BlockDeviceInfo DeviceHandler::GetBlockDeviceInfo(const std::string& uevent_path) const {"
+
+original_classification = """    } else if (FindPlatformDevice(uevent_path, &info.str)) {
+        info.type = "platform";
+"""
+patched_classification = """    } else if (IsHyperVBlockDevicePath(uevent_path) &&
+               FindScsiDevice(uevent_path, &info.str)) {
+        info.type = "scsi";
+    } else if (FindPlatformDevice(uevent_path, &info.str)) {
+        info.type = "platform";
+"""
+
+original_global_link = """        if (info.is_boot_device) {
+            links.emplace_back("/dev/block/by-name/" + partition_name_sanitized);
+        }
+"""
+patched_global_link = """        if (info.is_boot_device || IsHyperVBlockDevicePath(uevent.path)) {
+            links.emplace_back("/dev/block/by-name/" + partition_name_sanitized);
+        }
+"""
+
+original_fallback_link = """    } else if (info.is_boot_device) {
+        // If we don't have a partition name but we are a partition on a boot device, create a
+"""
+patched_fallback_link = """    } else if (info.is_boot_device || IsHyperVBlockDevicePath(uevent.path)) {
+        // If we don't have a partition name but we are a partition on a boot device, create a
+"""
+
+updated = text
+if helper_marker not in updated:
+    if updated.count(helper_anchor) != 1:
+        raise SystemExit("could not uniquely locate Hyper-V init device helper anchor")
+    updated = updated.replace(
+        helper_anchor,
+        helper_marker + "\n" + helper_anchor,
+        1,
+    )
+
+if patched_classification not in updated:
+    if updated.count(original_classification) != 1:
+        raise SystemExit("could not uniquely locate Hyper-V SCSI classification")
+    updated = updated.replace(original_classification, patched_classification, 1)
+
+if patched_global_link not in updated:
+    if updated.count(original_global_link) != 1:
+        raise SystemExit("could not uniquely locate Hyper-V global by-name link")
+    updated = updated.replace(original_global_link, patched_global_link, 1)
+
+if patched_fallback_link not in updated:
+    if updated.count(original_fallback_link) != 1:
+        raise SystemExit("could not uniquely locate Hyper-V fallback by-name link")
+    updated = updated.replace(original_fallback_link, patched_fallback_link, 1)
+
+if updated != text:
+    path.write_text(updated)
+    print("applied Hyper-V SCSI by-name device patch")
+else:
+    print("Hyper-V SCSI by-name device patch is already applied")
+PY

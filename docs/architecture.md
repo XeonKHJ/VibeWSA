@@ -11,7 +11,7 @@
 | 启动探针 | B1 使用宿主附带的 WSL 6.18 内核验证 UEFI/VMBus/StorVSC/双 VHDX 设备层，仅作为开发基线；产品仍须构建或确认具备同等能力的 AOSP 内核，不把 WSL 内核视为发行依赖。 |
 | 开发签名 | B1 未签名 GRUB/探针内核只在 `WsaHyperVB1` 单机关闭 Secure Boot。宿主安全策略不变；发行前必须建立独立 EFI 签名链或选择可信加载器。 |
 | B2 产品内核 | AOSP `6.18.32` Hyper-V 内核内置 VMBus、StorVSC、NetVSC、vsock、输入、VKMS、BTF 和 system DMA-BUF heap。不能仅验证内核配置；Codec2 必须在 `/dev/dma_heap/system` 实际存在。 |
-| B2 存储 | system VHDX 使用物理分区：`sda10=metadata`、`sda11=misc`、`sda12=frp`；独立 userdata VHDX 只挂载 `sdb1`。FRP 不能复用 `/misc`。 |
+| B2 存储 | system VHDX 使用稳定 GPT `PARTLABEL`：`system/product/system_ext/vendor/vendor_dlkm/odm/odm_dlkm/system_dlkm/metadata/misc/frp`；独立 userdata VHDX 的分区名为 `userdata`。fstab、FRP 和 SELinux 只引用 `/dev/block/by-name/*`。Hyper-V init 的小范围运行时补丁会识别 VMBus SCSI LUN，并为两块盘都建立全局 by-name 链接，不依赖 `sda/sdb` 探测顺序。 |
 | B2 图形 | Hyper-V VKMS 只有 primary `card0`，没有 Cuttlefish 的 render node；仅 Hyper-V 产品将该节点标为 `gpu_device`，并保留 minigbm/HWC 文件、属性与 service contexts。Cuttlefish 参考产品标签不变。 |
 | B2 网络探针 | Default Switch 的 HNS 隔离 guest→host/gateway；不要把宿主 HTTP listener 当作验收前提。B2 默认从 Windows 物理默认路由取下一跳，普通 APK 经 Guest NetVSC 发出真实 HTTP 请求，可由参数覆盖端点。 |
 | C1 控制通道 | 来宾代理 `org.wsa.bridge` 是平台签名、非 privileged 的 `system_ext` 常驻应用，运行在独立 SELinux 域 `wsa_bridge_app`，在 `AF_VSOCK` 端口 `0x5753` 监听；宿主用 `AF_HYPERV` 连接 VM GUID 与映射出的服务 GUID。协议见 [宿主桥协议](protocol.md)。主机到来宾的连接不需要注册服务 GUID，因此不改动宿主注册表。 |
@@ -37,6 +37,7 @@
 | 宿主动作 | 契约 |
 |---|---|
 | 打开 / 关闭窗口 | 创建输出 Surface 和虚拟显示器，再在目标显示器启动 task；关闭时回收该窗口的 task、显示器和流，不影响其他窗口。来宾拒绝在目标显示器启动时显式返回错误，不回落到默认屏。 |
+| 启动可见性 | C2/C3 的虚拟显示器任务一旦出现在正确 `displayId` 即完成 `OpenApp`；`RunningTaskInfo.isVisible` 可能要等待宿主接入视频流，不把它当作控制阶段握手前提。C1 默认显示器仍等待可见；StreamHello、首帧和输入验收负责确认 C2/C3 真正可交互。 |
 | 调整大小 / DPI | 用客户区像素尺寸和有效 DPI 请求调整显示器与输出 Surface；拖动时合并请求，结束后必发最终尺寸。来宾应答实际生效的几何和版本，帧与输入使用同一版本。 |
 | 最大化 / 全屏 | Windows 分别管理最大化和无边框全屏，保留退出后的原窗口位置与尺寸；来宾收到新客户区几何。Android 沉浸模式独立，不强制隐藏系统栏。 |
 | 旋转 | 区分宿主显示器方向变化与单个应用窗口的横竖布局切换。尊重应用方向限制；遇到不可调整或锁方向的应用，按比例留边，不拉伸。 |
