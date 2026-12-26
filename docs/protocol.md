@@ -1,12 +1,12 @@
-# 宿主桥协议 v1
+# 宿主桥协议 v1.1
 
 Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBridge](../aosp-overlays/wsa-bridge/README.md)，宿主 [Wsa.Host.Bridge](../host/README.md)。本文是两端的共同规范；改协议时两端与本文同一提交更新。
 
 ## 传输
 
-- 来宾在 `AF_VSOCK` 端口 **`0x5753`（22355）** 上监听，地址 `VMADDR_CID_ANY`。
+- 来宾控制面在 `AF_VSOCK` 端口 **`0x5753`（22355）** 上监听，C2 画面流在端口 **`0x5754`（22356）** 上监听，地址都为 `VMADDR_CID_ANY`。
 - 宿主用 `AF_HYPERV`（`HV_PROTOCOL_RAW`）连接 `(VmId, ServiceId)`。`VmId` 是 Hyper-V VM 的 GUID（`(Get-VM).Id`）；`ServiceId` 由 vsock 端口按 Linux `hv_sock` 规则映射：GUID 的 Data1 为端口号，其余固定为 `facb-11e6-bd58-64006a7986d3`。端口 `0x5753` 对应 **`00005753-facb-11e6-bd58-64006a7986d3`**。
-- 只用这一条流连接做控制。画面通道（C2）使用另一条连接，不与控制复用。
+- 控制连接只携带控制与输入消息。画面通道（C2）使用 `0x5754` 的另一条连接，不与控制复用。
 - 不经过网络栈，不依赖 ADB。
 
 实测行为（2026-12-25，Windows 11 宿主 + 本项目 Hyper-V 内核，`tools/vsock-echo.c` 与 Python `socket.AF_HYPERV` 探针）：
@@ -31,7 +31,7 @@ Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBrid
 | 8 | u32 | `requestId` | 宿主为每个请求分配，非 0；响应与错误回填同一值 |
 | 12 | u32 | `length` | 负载字节数 |
 
-- JSON 负载（UTF-8 对象）上限 **64 KiB**；`InstallData` 二进制负载上限 **1 MiB**。来宾在读取负载**之前**按类型检查 `length`，超限即回 `MESSAGE_TOO_LARGE` 并断开，不读取或缓存超限数据。
+- JSON 负载（UTF-8 对象）上限 **64 KiB**；`InstallData` 和 `VideoFrame` 二进制负载上限 **1 MiB**。来宾在读取负载**之前**按类型检查 `length`，超限即回 `MESSAGE_TOO_LARGE` 并断开，不读取或缓存超限数据。
 - 来宾收到帧头后，负载必须在 30 秒内收齐，否则断开。连接建立后 10 秒内必须收到 `Hello`。
 - 宿主对每个请求设置超时：一般请求 30 秒，`InstallCommit` 180 秒。来宾单次写超时 30 秒；同时最多保留 4 条连接（含尚未握手的），超出的连接被立即关闭。
 
@@ -44,23 +44,46 @@ Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBrid
 | `0x0010` | `InstallBegin` | 宿主→来宾 | `{"packageName":"...","size":N,"sha256":"<64 hex>"}` | `{}` |
 | `0x0011` | `InstallData` | 宿主→来宾 | APK 字节片段 | 无（出错时回 `Error`） |
 | `0x0012` | `InstallCommit` | 宿主→来宾 | `{}` | `{"packageName":"...","versionCode":N}` |
-| `0x0020` | `OpenApp` | 宿主→来宾 | `{"windowId":W,"packageName":"...","activity":"可选"}` | `{"windowId":W,"taskId":T,"displayId":D,"component":"..."}` |
-| `0x0021` | `CloseWindow` | 宿主→来宾 | `{"windowId":W}` | `{"windowId":W,"taskRemoved":true}` |
+| `0x0020` | `OpenApp` | 宿主→来宾 | C1：`{"windowId":W,"packageName":"...","activity":"可选"}`；C2：再加 `width`、`height`、`densityDpi` 和可选 `fps` | C1：原响应；C2：再含 `streamPort`、`width`、`height`、`densityDpi`、`fps`、`codec` |
+| `0x0021` | `CloseWindow` | 宿主→来宾 | `{"windowId":W}` | `{"windowId":W,"taskRemoved":true}`；C2 另外返回 `streamClosed` 与 `displayReleased` |
 | `0x0022` | `UpdateGeometry` | 宿主→来宾 | `{"windowId":W,...}` | v1.0 未实现 |
-| `0x0023` | `SetFocus` | 宿主→来宾 | `{"windowId":W}` | v1.0 未实现 |
-| `0x0024` | `Input` | 宿主→来宾 | `{"windowId":W,...}` | v1.0 未实现 |
+| `0x0023` | `SetFocus` | 宿主→来宾 | `{"windowId":W,"focused":true}` | `{"windowId":W,"focused":true}` |
+| `0x0024` | `Input` | 宿主→来宾 | `{"windowId":W,"kind":"pointer","action":"down|move|up|cancel","x":X,"y":Y}` 或 `{"windowId":W,"kind":"key","action":"down|up","keyCode":K,"characters":"可选"}` | `{"windowId":W,"accepted":true,"kind":"..."}` |
+| `0x0030` | `StreamHello` | 宿主→来宾（`0x5754`） | `{"sessionId":"<16 hex>","windowId":W}` | `{"codec":"video/avc","width":...,"height":...,"densityDpi":...,"fps":...,"displayId":D,"annexB":true,"geometryVersion":1,"guestMonotonicUs":...}` |
+| `0x0031` | `VideoFrame` | 来宾→宿主（`0x5754`） | 负载见下方 | 无 |
 | `0x8000 \| type` | 响应 | 来宾→宿主 | 见上 | |
 | `0xFFFF` | `Error` | 来宾→宿主 | `{"code":"...","message":"...","fatal":bool}` | |
 
 `InstallBegin`、全部 `InstallData` 与 `InstallCommit` 使用同一个 `requestId`；同一会话同时只能有一个安装，`size` 取值 `1..1 GiB`。`InstallData` 不逐片应答；中途出现的错误（如超出声明大小）留到 `InstallCommit` 统一返回，所以每次安装只有一个结果。来宾在提交前校验总字节数与 SHA-256，并用 `packageName` 约束安装结果（包名不符则安装失败）。断开时未提交的安装被放弃。
 
+### v1.1 C2 显示扩展
+
+只有 C2 宿主发送 `width`、`height`、`densityDpi` 时，`OpenApp` 才创建独立私有虚拟显示器。宽高取 `64..4096`，总像素不超过 4,194,304；DPI 取 `72..640`；`fps` 取 `1..60`，缺省 30。响应中的 `displayId` 必须不为 0；来宾不能退回默认显示器。未指定几何的 `OpenApp` 保留 C1 行为并在默认显示器启动，供 C1 回归使用。
+
+`OpenApp` 成功后，宿主用同一个 VM 再连接 `0x5754`，发送 `StreamHello`。来宾确认 `sessionId` 与 `windowId` 属于当前活动会话后，先回 `0x8030`，再发送 `VideoFrame`。一个窗口最多保留一条视频流；重复连接会替换旧流并关闭旧连接。
+
+`VideoFrame` 是来宾主动消息，连接头的 `requestId` 为单调递增序号。负载全部为小端序：
+
+| 偏移 | 类型 | 字段 |
+|---|---|---|
+| 0 | u64 | `presentationTimeUs` |
+| 8 | u32 | `codecFlags`，沿用 `MediaCodec.BufferInfo.flags` |
+| 12 | u32 | `geometryVersion` |
+| 16 | bytes | Annex-B H.264 NAL 数据 |
+
+编码器配置帧带 `BUFFER_FLAG_CODEC_CONFIG`；同步帧带 `BUFFER_FLAG_KEY_FRAME`。宿主断线后可重连同一窗口；来宾请求新的同步帧并在其前面发送编码器配置。
+
+`guestMonotonicUs` 与 Surface 编码器的 `presentationTimeUs` 使用来宾单调时钟。宿主用 `StreamHello` 往返时长的一半估计时钟偏移后，记录端到端到达/呈现延迟；这份数据是 C2 性能基线，而不是跨重启的持久时间。
+
 ## 会话与窗口
 
-- 第一帧必须是 `Hello`。`major` 不等于 1 时回 `UNSUPPORTED_VERSION`（附 `supported`）并断开；`minor` 取双方较小值。
+- 第一帧必须是 `Hello`。`major` 不等于 1 时回 `UNSUPPORTED_VERSION`（附 `supported`）并断开；`minor` 取双方较小值。C2 宿主必须要求协商到 `minor >= 1`；v1.0 对端不能创建独立窗口。
 - 每次 `Hello` 成功产生新的 `sessionId`。来宾同时只保留一个会话；新会话握手成功后，旧连接收到 `SESSION_REPLACED` 并被关闭。
 - `windowId` 由宿主分配，取值 `1..2147483647`，只在所属会话内有效。断开后来宾丢弃该会话的窗口映射（task 不被结束）；新会话引用旧会话的 `windowId` 会被拒绝。
 - 带 `windowId` 的请求先校验窗口：`windowId` 缺失、不是整数、为 0 或越界，`OpenApp` 使用本会话已占用的标识，或其他请求使用本会话中不存在的标识，均回 `INVALID_WINDOW`。
-- v1.0（C1）中 `OpenApp` 在默认显示器启动应用的启动器 Activity（或指定的已导出 Activity），并把 `windowId` 映射到实际 task。每窗口独立虚拟显示器在 C2 实现；届时来宾拒绝在目标显示器启动时返回错误，不回落到默认屏。
+- v1.0（C1）中 `OpenApp` 在默认显示器启动应用的启动器 Activity（或指定的已导出 Activity）。v1.1（C2）指定几何时创建私有、可信、独立焦点的虚拟显示器，使用 `MediaCodec` H.264 输入 Surface，并按响应中的 `displayId` 启动；目标显示器启动失败时返回错误，不回落到默认屏。
+- `SetFocus` 是桥内输入门控，不改变 Android 全局焦点策略。`Input` 只接受当前 `focused=true` 的 C2 窗口；输入事件同时携带该窗口 `displayId` 和目标应用 UID，使它们不能进入其他窗口。
+- C2 虚拟窗口在 `CloseWindow`、会话被替换或控制连接结束时移除对应 task、关闭画面流并释放显示器。没有指定 C2 几何的 C1 旧窗口仍沿用“断线后保留 task，只丢映射”的行为。
 
 ## 错误码
 
@@ -77,6 +100,7 @@ Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBrid
 | `INVALID_WINDOW` | 否 | 见上 |
 | `INSTALL_FAILED` | 否 | 安装校验或 PackageInstaller 失败 |
 | `LAUNCH_FAILED` | 否 | 包或 Activity 不存在、未导出，或 task 未出现 |
+| `INPUT_REJECTED` | 否 | 窗口未获焦点、InputManager 拒绝或目标事件无法注入 |
 | `NOT_IMPLEMENTED` | 否 | 已定义但当前版本未实现 |
 | `INTERNAL` | 否 | 来宾内部错误 |
 

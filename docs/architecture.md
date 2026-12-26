@@ -15,8 +15,9 @@
 | B2 图形 | Hyper-V VKMS 只有 primary `card0`，没有 Cuttlefish 的 render node；仅 Hyper-V 产品将该节点标为 `gpu_device`，并保留 minigbm/HWC 文件、属性与 service contexts。Cuttlefish 参考产品标签不变。 |
 | B2 网络探针 | Default Switch 的 HNS 隔离 guest→host/gateway；不要把宿主 HTTP listener 当作验收前提。B2 默认从 Windows 物理默认路由取下一跳，普通 APK 经 Guest NetVSC 发出真实 HTTP 请求，可由参数覆盖端点。 |
 | C1 控制通道 | 来宾代理 `org.wsa.bridge` 是平台签名、非 privileged 的 `system_ext` 常驻应用，运行在独立 SELinux 域 `wsa_bridge_app`，在 `AF_VSOCK` 端口 `0x5753` 监听；宿主用 `AF_HYPERV` 连接 VM GUID 与映射出的服务 GUID。协议见 [宿主桥协议](protocol.md)。主机到来宾的连接不需要注册服务 GUID，因此不改动宿主注册表。 |
-| C2 宿主窗口 | Windows 端先采用 **WinUI 3 Window + C++/WinRT + `SwapChainPanel` + D3D11 + DXGI + 硬件视频解码**。画面从硬件解码器输出到 D3D11 纹理，再经 DXGI swap chain 呈现；禁止用 `Image`/`SoftwareBitmap` 走逐帧 UI 线程刷新。首版先用 D3D11，不为潜在收益提前引入 D3D12。 |
-| C2 性能后路 | 上述栈是可替换的首选，不是永久锁定。C2 后要记录端到端延迟、帧率、丢帧、CPU/GPU/解码器占用和纹理拷贝路径；若真实数据证明 `WinUI 3`/`SwapChainPanel` 呈现是首要瓶颈，可更换为 D3D12 后端或纯 Win32 + DirectX 窗口，但必须保留协议、独立 `displayId`/输入路由和替换前后同场景数据。不得仅凭实现复杂度判断“性能不好”。 |
+| C2 宿主窗口 | Windows 端使用 **WinUI 3 Window + C++/WinRT + `SwapChainPanel` + D3D11 + DXGI + Media Foundation 硬件 H.264 解码**。画面从硬件 MFT 输出到 D3D11 NV12 纹理，再经 video processor 和 DXGI composition swap chain 呈现；禁止用 `Image`/`SoftwareBitmap` 逐帧走 UI 线程。C2 冷启动已在 720x1280 验证该路径。 |
+| C2 画面与输入 | 来宾 `DisplayManager` 创建私有、可信、独立焦点的虚拟显示器，`MediaCodec` H.264 输出到 Surface；控制/输入走 `0x5753`，画面走独立 `0x5754`。首版编码按每像素/30 换算为约 1 Mbps，并用 5 秒 GOP；新流显式请求 sync frame。输入同时限定 `displayId` 与目标 UID。C2 关闭时不保留 task、显示器和流。 |
+| C2 性能后路 | 当前基线 4-vCPU、`720x1280 @ 320 dpi / 30 fps`：30.9 fps、0% 丢帧、P95 27.194 ms，已满足阈值，因此继续保留 D3D11 路径。若未来同场景数据显示 `WinUI 3`/`SwapChainPanel` 呈现为首要瓶颈，可换 D3D12 后端或纯 Win32 + DirectX；必须保留协议、独立 `displayId`/输入路由及替换前后数据。 |
 | 宿主权限 | Windows 只允许管理员级令牌连接 VM 的 Hyper-V Socket（非管理员令牌得到 `WSAEACCES`）。这是宿主侧的访问控制，不绕过：宿主代理以管理员身份或作为服务运行。影响：C2 的 WinUI 3 窗口客户端若以普通用户运行，须经由提升权限的宿主代理转发，而不是自行连接来宾。 |
 | 来宾锁屏 | Hyper-V 产品设置 `ro.lockscreen.disable.default=true`：全新 userdata 上不显示 Android 锁屏。原因：锁屏会让默认显示器进入 sleeping，宿主启动的 Activity 立即被暂停、task 不可见；Windows 已负责会话锁定。影响：来宾自身不再有锁屏屏障，访问控制依赖 Windows 登录与 Hyper-V Socket 的管理员限制。已有 userdata 不受该属性影响。 |
 | 首版 APK | 纯 DEX 或带 x86_64 原生库，且不强依赖 GMS、Play Integrity 或受保护媒体。未声明的硬件功能不承诺兼容。 |
@@ -26,7 +27,7 @@
 - **Hyper-V 设备层**：串口诊断；内核具备 Android 用户空间所需能力，并支持 VMBus、Hyper-V 存储/网卡和 vsock。启动存储与挂载所需驱动应在早期可用。使用来宾虚拟以太网，由 Windows 管理 Wi-Fi；不模拟扫描、SSID 或 Wi-Fi Direct。
 - **AOSP 集成层**：用受限的系统服务创建显示器、管理 task、转发输入；来宾代理承载宿主协议。系统权限只授予需要它的组件，并按目标显示器检查调用。业务逻辑放在集成层，只有现有平台接口不足时才改 Framework。
 - **Windows 宿主层**：VM 管理器负责创建、启停和镜像更新；WinUI 3 客户端管理窗口及用户操作，底层仍对应受管 HWND；宿主代理提供受控 RPC。Hyper-V Socket 走宿主 `AF_HYPERV` 到来宾 `AF_VSOCK`，不依赖开放 ADB。控制和画面使用独立连接。
-- **画面层**：C2 先做单个低分辨率显示流，使用 D3D11/DXGI + 硬件视频解码，通过 `SwapChainPanel` 呈现；采集/编码、跨 VM 传输和宿主呈现要分别计时。每路画面带窗口和几何版本信息，帧队列有上限并可丢弃过时帧。未授权显示内容或受保护表面不应被桥接；不依赖 GPU-P。
+- **画面层**：C2 单窗口使用 Annex-B H.264、D3D11/DXGI 硬件解码和 `SwapChainPanel`；来宾目前是软件 `MediaCodec` H.264 编码。采集/编码、跨 VM 传输和宿主呈现分别计时；每路画面带窗口/几何版本，16 帧实时队列可丢旧帧。未授权或受保护表面不桥接，不依赖 GPU-P。
 
 ## 窗口契约
 
@@ -40,6 +41,6 @@
 | 旋转 | 区分宿主显示器方向变化与单个应用窗口的横竖布局切换。尊重应用方向限制；遇到不可调整或锁方向的应用，按比例留边，不拉伸。 |
 | 焦点 / 最小化 | 按已绑定的 `displayId` 路由键鼠；失焦时清理按下状态。最小化可暂停画面，但不结束 task。客户区留边不转成应用点击。 |
 
-第一个协议版本至少定义 `Hello`、`OpenApp`、`UpdateGeometry`、`SetFocus`、`Input`、`CloseWindow` 和错误响应。消息有长度上限，控制请求有超时；未知主版本拒绝连接。来宾以 VM 会话和有效窗口映射约束操作，不提供任意 shell 或宿主文件访问。v1.0 的帧格式、错误码与会话规则见 [宿主桥协议](protocol.md)；C1 中 `OpenApp` 仍在默认显示器启动，每窗口独立显示器由 C2 接入同一消息。
+第一个协议版本至少定义 `Hello`、`OpenApp`、`UpdateGeometry`、`SetFocus`、`Input`、`CloseWindow` 和错误响应。消息有长度上限，控制请求有超时；未知主版本拒绝连接。来宾以 VM 会话和有效窗口映射约束操作，不提供任意 shell 或宿主文件访问。C1 使用 v1.0 默认显示器；C2 把同一消息升级为 v1.1，并用独立 `0x5754` 传画面。完整格式见 [宿主桥协议](protocol.md)。
 
 蓝牙、摄像头、音频、剪贴板和文件共享都不是首版窗口里程碑的前置条件。其中蓝牙若要兼容未修改 APK，需单独设计 Android 蓝牙栈接口；Windows 的高层 BLE API 不能直接充当 Android HCI 控制器。

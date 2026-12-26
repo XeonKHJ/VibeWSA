@@ -73,6 +73,10 @@ final class Connection {
         write(Protocol.RESPONSE | requestType, requestId, payload);
     }
 
+    void writeFrame(int type, int requestId, byte[] payload) throws IOException {
+        write(type, requestId, payload);
+    }
+
     void writeError(BridgeError error) throws IOException {
         write(Protocol.ERROR, error.requestId,
                 error.toJson().toString().getBytes(StandardCharsets.UTF_8));

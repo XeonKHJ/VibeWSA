@@ -99,12 +99,37 @@ public sealed class BridgeClient : IDisposable
         return Exchange(BridgeProtocol.InstallCommit, requestId, Json(new JsonObject()), BridgeProtocol.InstallCommitTimeout);
     }
 
-    public JsonObject OpenApp(long windowId, string packageName, string? activity = null)
+    public JsonObject OpenApp(
+        long windowId,
+        string packageName,
+        string? activity = null,
+        int? width = null,
+        int? height = null,
+        int? densityDpi = null,
+        int? fps = null)
     {
         var payload = new JsonObject { ["windowId"] = windowId, ["packageName"] = packageName };
         if (activity is not null)
         {
             payload["activity"] = activity;
+        }
+        if (width.HasValue != height.HasValue || width.HasValue != densityDpi.HasValue)
+        {
+            throw new ArgumentException("width, height and densityDpi must be supplied together");
+        }
+        if (width.HasValue)
+        {
+            payload["width"] = width.Value;
+            payload["height"] = height!.Value;
+            payload["densityDpi"] = densityDpi!.Value;
+            if (fps.HasValue)
+            {
+                payload["fps"] = fps.Value;
+            }
+        }
+        else if (fps.HasValue)
+        {
+            throw new ArgumentException("fps requires width, height and densityDpi");
         }
 
         return Request(BridgeProtocol.OpenApp, payload, BridgeProtocol.RequestTimeout);
@@ -112,6 +137,19 @@ public sealed class BridgeClient : IDisposable
 
     public JsonObject CloseWindow(long windowId) =>
         Request(BridgeProtocol.CloseWindow, new JsonObject { ["windowId"] = windowId }, BridgeProtocol.RequestTimeout);
+
+    public JsonObject SetFocus(long windowId, bool focused) =>
+        Request(
+            BridgeProtocol.SetFocus,
+            new JsonObject { ["windowId"] = windowId, ["focused"] = focused },
+            BridgeProtocol.RequestTimeout);
+
+    public JsonObject Input(long windowId, JsonObject input)
+    {
+        var payload = (JsonObject)input.DeepClone();
+        payload["windowId"] = windowId;
+        return Request(BridgeProtocol.Input, payload, BridgeProtocol.RequestTimeout);
+    }
 
     /// <summary>Sends a JSON request and returns the matching response payload.</summary>
     public JsonObject Request(ushort type, JsonObject? payload, TimeSpan timeout) =>

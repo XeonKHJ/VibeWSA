@@ -5,11 +5,13 @@ Android 侧的宿主桥服务，实现 [宿主桥协议](../../docs/protocol.md)
 | 项目 | 选择 | 原因 |
 |---|---|---|
 | 形式 | `android:persistent="true"` 的系统应用，`BridgeApplication.onCreate` 启动监听线程 | 系统在用户解锁后自动拉起，崩溃后由 ActivityManager 重启；不需要 Activity 或前台服务 |
-| 签名与权限 | 平台签名，`privileged: false` | 所需权限 `INSTALL_PACKAGES`、`REAL_GET_TASKS`、`REMOVE_TASKS`、`START_ACTIVITIES_FROM_BACKGROUND` 都带 `signature` 保护级别，平台签名即可获得；不需要 privileged 白名单 |
+| 签名与权限 | 平台签名，`privileged: false` | 安装、任务、后台启动、输入注入及可信虚拟显示器权限都带 `signature`/角色保护；平台签名即可获得，不需要 privileged 白名单 |
 | 包可见性 | 只声明 `MAIN/LAUNCHER` 的 `<queries>` | 能解析可启动应用，不申请 `QUERY_ALL_PACKAGES` |
-| SELinux | 独立域 `wsa_bridge_app`（`sepolicy/`，经 `SYSTEM_EXT_PRIVATE_SEPOLICY_DIRS` 编入） | 除 `app_domain` 基线外只增加自身 `vsock_socket` 的监听/接受权限和 `app_api_service` 查找；不连出 vsock，不加入 `platform_app_all` |
+| SELinux | 独立域 `wsa_bridge_app`（`sepolicy/`，经 `SYSTEM_EXT_PRIVATE_SEPOLICY_DIRS` 编入） | 除 `app_domain` 基线外只增加自身 `vsock_socket` 的监听/接受权限、`app_api_service`、`mediaserver_service` 与 `mediametrics_service` 查找；不连出 vsock，不加入 `platform_app_all` |
 | 安装 | PackageInstaller 会话，`setAppPackageName` 约束包名；APK 字节只来自宿主连接 | PackageInstaller 默认（`fw.revocable_fd=false`）经 system_server 的 FileBridge 写入暂存文件，应用域无需写 `apk_tmp_file`（该权限被 neverallow 禁止） |
-| 启动 | `getLaunchIntentForPackage` 或已导出的指定 Activity，`FLAG_ACTIVITY_NEW_TASK`，C1 固定在默认显示器 | 不借助系统权限启动未导出组件 |
+| 启动 | `getLaunchIntentForPackage` 或已导出的指定 Activity，`FLAG_ACTIVITY_NEW_TASK`；C1 默认显示器、C2 由 `ActivityOptions` 指定独立显示器 | 不借助系统权限启动未导出组件，目标显示器失败不回退 |
+| C2 显示 | `DisplayManager` 私有可信虚拟显示器 + `MediaCodec` H.264 输入 Surface | 应用由 `ActivityOptions` 启动到独立 `displayId`；编码后的 Annex-B NAL 经 `0x5754` 画面连接发送 |
+| C2 输入 | `SetFocus` 门控 + `InputManager.injectInputEvent(..., targetUid)` | 事件同时限定 `displayId` 和目标 UID；不向其他窗口或默认显示器串输入 |
 
 日志标签 `WsaBridge`：监听端口、会话建立/替换/结束、安装与窗口映射、被拒绝的请求。
 

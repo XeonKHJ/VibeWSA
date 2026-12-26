@@ -10,6 +10,7 @@ dotnet build host\src\wsa-hostctl\wsa-hostctl.csproj -c Release
 |---|---|
 | `src/Wsa.Host.Bridge` | [宿主桥协议](../docs/protocol.md) 的宿主端：`AF_HYPERV` 端点（`HyperVSocketEndPoint`）、帧编解码、请求超时、安装与窗口请求 |
 | `src/wsa-hostctl` | 命令行工具；`c1-acceptance` 执行 C1 验收序列 |
+| `src/wsa-c2-window` | C2 WinUI 3/C++/WinRT 窗口；`SwapChainPanel` + D3D11/DXGI + Media Foundation 硬件 H.264 解码，控制/画面走独立 Hyper-V Socket。构建、CLI 与验收见 [README](src/wsa-c2-window/README.md) |
 
 `wsa-hostctl` 必须在**管理员**权限下运行：Windows 拒绝非管理员令牌连接 VM 的 Hyper-V Socket（`WSAEACCES`）。VM GUID 用 `(Get-VM <名称>).Id` 获取：
 
@@ -22,3 +23,5 @@ $hostctl = 'host\src\wsa-hostctl\bin\Release\net10.0-windows\wsa-hostctl.exe'
 ```
 
 每次调用都是一个独立会话；连接关闭后，来宾丢弃该会话的窗口映射（应用 task 保留）。完整验收用 [probe-hyperv-c1.ps1](../tools/probe-hyperv-c1.ps1)，见 [复现手册](../docs/reproduce.md)。
+
+C2 窗口必须在管理员 PowerShell 中运行，直到后续宿主特权代理（D 阶段）完成。其 Hyper-V Socket 控制流复用 `org.wsa.bridge/0.2` 的 v1.1 协议，画面端口为 `0x5754`。

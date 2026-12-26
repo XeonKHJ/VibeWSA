@@ -17,10 +17,20 @@ if [[ ! -f "$aosp_root/build/envsetup.sh" ]]; then
 fi
 
 mkdir -p "$target_root"
-rsync -a --delete \
+# --no-times makes changed files newer than any output produced from the previous
+# staged content, including edits made while another build is still running.
+rsync -a --checksum --no-times --delete \
   --exclude='wsa-runtime/' \
   --exclude='wsa_hyperv_x86_64/kernel/' \
   "$source_root/" "$target_root/"
+
+# Recover from an in-flight build that produced stale output after the source
+# had been copied with an older preserved timestamp.
+if [[ "${WSA_OVERLAY_FORCE_MTIME:-0}" == "1" ]]; then
+  find "$target_root" -type f \
+    ! -path "$target_root/wsa_hyperv_x86_64/kernel/*" \
+    -exec touch {} +
+fi
 
 microdroid_overlay="$source_root/wsa-runtime/microdroid-exit"
 microdroid_source="$aosp_root/packages/modules/Virtualization/tests/testapk/src/native/exitbinary.cpp"
@@ -30,7 +40,8 @@ if [[ ! -f "$microdroid_source" ]]; then
   echo "missing AOSP Microdroid exit source: $microdroid_source" >&2
   exit 1
 fi
-rsync -a --delete "$microdroid_overlay/" "$microdroid_target_root/"
+rsync -a --checksum --no-times --delete \
+    "$microdroid_overlay/" "$microdroid_target_root/"
 mkdir -p "$(dirname "$microdroid_target")"
 cp "$microdroid_source" "$microdroid_target"
 

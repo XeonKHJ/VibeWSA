@@ -5,9 +5,15 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.util.Log;
+import android.view.MotionEvent;
 import android.view.ViewGroup;
+import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -21,6 +27,20 @@ public class MainActivity extends Activity {
     private static final String TAG = "WsaDexProbe";
     private TextView status;
     private EditText input;
+    private Button pointerTarget;
+    private final Handler animationHandler = new Handler(Looper.getMainLooper());
+    private int animationTick;
+    private final Runnable animate =
+            new Runnable() {
+                @Override
+                public void run() {
+                    if (pointerTarget == null) {
+                        return;
+                    }
+                    pointerTarget.setText("C2 pointer target " + (animationTick++ % 30));
+                    animationHandler.postDelayed(this, 33);
+                }
+            };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -31,19 +51,58 @@ public class MainActivity extends Activity {
         int padding = (int) (16 * getResources().getDisplayMetrics().density);
         root.setPadding(padding, padding, padding, padding);
 
-        status = new TextView(this);
-        status.setTextIsSelectable(true);
+        pointerTarget = new Button(this);
+        pointerTarget.setText("C2 pointer target");
+        int targetHeight = (int) (64 * getResources().getDisplayMetrics().density);
+        pointerTarget.setOnTouchListener(
+                (view, event) -> {
+                    if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                        Log.i(TAG, "C2_POINTER_OK displayId=" + getDisplay().getDisplayId());
+                        input.requestFocus();
+                    }
+                    return false;
+                });
+
         input = new EditText(this);
         input.setHint("focus/input isolation probe");
         input.setInputType(InputType.TYPE_CLASS_TEXT);
+        input.setOnTouchListener(
+                (view, event) -> {
+                    if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                        Log.i(TAG, "C2_POINTER_OK displayId=" + getDisplay().getDisplayId());
+                    }
+                    return false;
+                });
+        input.addTextChangedListener(
+                new TextWatcher() {
+                    @Override
+                    public void beforeTextChanged(
+                            CharSequence sequence, int start, int count, int after) {}
+
+                    @Override
+                    public void onTextChanged(
+                            CharSequence sequence, int start, int before, int count) {
+                        Log.i(TAG, "C2_TEXT=" + sequence);
+                    }
+
+                    @Override
+                    public void afterTextChanged(Editable editable) {}
+                });
+
+        status = new TextView(this);
+        status.setTextIsSelectable(true);
 
         root.addView(
-                status,
+                pointerTarget,
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, targetHeight));
+        root.addView(
+                input,
                 new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(
-                input,
+                status,
                 new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -65,6 +124,19 @@ public class MainActivity extends Activity {
         super.onConfigurationChanged(configuration);
         SharedPreferences preferences = getSharedPreferences("probe", Context.MODE_PRIVATE);
         updateStatus(configuration, preferences.getInt("run", 0));
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        animationHandler.removeCallbacks(animate);
+        animationHandler.post(animate);
+    }
+
+    @Override
+    protected void onPause() {
+        animationHandler.removeCallbacks(animate);
+        super.onPause();
     }
 
     private void updateStatus(Configuration configuration, int run) {

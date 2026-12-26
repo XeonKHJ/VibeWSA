@@ -1,8 +1,8 @@
 # 交接记录
 
-**状态：A1、A2、B1、B2、C1 已通过。**
+**状态：A1、A2、B1、B2、C1、C2 已通过。**
 
-**下一项：C2 — 单应用窗口。** C1 已在 Windows Hyper-V Gen 2 上冷启动验收：宿主只通过 Hyper-V Socket 完成握手、安装、启动、关闭、断线重连和非法请求拒绝；B2 在含来宾代理的新镜像上回归通过。
+**下一项：C3 — 双窗口与窗口生命周期。** C2 已在 WinUI 3 `HWND` 内显示独立 Android `displayId` 的 H.264 画面，并验证按显示器/UID 路由的鼠标与键盘、关闭回收和硬件 D3D11 解码；C1 与 B2 在同一最终镜像上回归通过。
 
 | 项目 | 当前记录 |
 |---|---|
@@ -13,10 +13,10 @@
 | Linux/KVM 对照环境 | 普通用户已加入 `kvm`；`/dev/kvm` 可读写 |
 | Windows 代理 | WSL 镜像网络；`http://localhost:1080` 能访问 AOSP 源码 |
 | Windows Hyper-V 宿主 | 已提升权限；`vmms` 运行；`WsaHyperVB1` 为 Gen 2，停止后保留在 `C:\ProgramData\WsaHyperV\B1` |
-| C2 宿主呈现方案 | 已决策先用 WinUI 3 Window + C++/WinRT + `SwapChainPanel` + D3D11 + DXGI + 硬件视频解码；C2 后以实测基线决定是否换 D3D12 或纯 Win32 + DirectX，尚未实现 |
-| 验收结果 | A1、A2、B1、B2、C1 通过；C2-D1 未验证 |
-| 复现 | 按 [复现手册](reproduce.md) 执行；源码树由 `tools/verify-aosp-tree.sh` 校验，B2 已按当前仓库状态在独立 VM 重新通过（[记录](#复现性维护--2026-12-25--通过)），C1 步骤见复现手册第 7 节 |
-| 已知阻塞 | 无；日常 `WsaHyperVB2` 仍是 C1 之前的镜像，不含来宾代理 |
+| C2 宿主呈现 | WinUI 3 Window + C++/WinRT + `SwapChainPanel` + D3D11/DXGI + Media Foundation 硬件 H.264 解码；最终冷启动实测 30.9 fps、0% 丢帧、P95 27.194 ms |
+| 验收结果 | A1、A2、B1、B2、C1、C2 通过；C3-D1 未验证 |
+| 复现 | 按 [复现手册](reproduce.md) 执行；源码树由 `tools/verify-aosp-tree.sh` 校验，C1 步骤见第 7 节、C2 步骤见第 8 节 |
+| 已知阻塞 | 无；日常 `WsaHyperVB2` 仍是 C2 之前的镜像。更新它会覆盖数据盘 |
 
 ### A1 — 2026-12-23 — 通过
 
@@ -100,7 +100,7 @@
   - **[WSL]** `OUTPUT_DIRECTORY=/mnt/c/ProgramData/WsaHyperV/B2-repro WSA_PACKAGE_OVERWRITE=1 bash tools/package-hyperv-aosp.sh`。**[Windows 管理员]** `wsl --shutdown` 后运行 `tools\probe-hyperv-b2.ps1 -VmName WsaHyperVB2Repro -WorkRoot C:\ProgramData\WsaHyperV\B2-repro -Cleanup`。两次运行均为 `result=PASS`：Gen 2、Secure Boot Off、`boot_completed=1`、SELinux `Enforcing`、fingerprint `CP4A.261205.010`、网络经 `http://192.168.50.1/` 得到 HTTP 200、JNI `abi=x86_64`、WebView PASS，DEX 计数在重启前后从 `1` 变为 `2`。
   - 第二次运行使用修复后的脚本，并通过 `*>&1 | Tee-Object` 运行。外层命令 317 秒后自行返回 `probe_exit=0`，此时没有 `adb.exe` 进程、5037 端口未监听，`WsaHyperVB2Repro` 已删除，`WsaHyperVB1` 和 `WsaHyperVB2` 保持 Off。
 - **证据：** 内核与打包测试日志、manifest、配置、`SHA256SUMS` 和工具 deb 清单位于 `~/aosp/logs/repro-2026-12-25/`，包括 `b2-repro-package.log` 和 `b2-repro-package-2.log`。Windows 侧证据位于 `C:\ProgramData\WsaHyperV\B2-repro\`：`b2-summary.txt`、`probe-run.log`、`probe-run-2.log`、`serial.log`、`adb-validation.log`、`network-validation.log` 和截图。启动过的 repro VHDX 已删除；`C:\ProgramData\WsaHyperV\B2` 与日常 VM 未改动。
-- **未验证：** 在一台全新机器上从头到尾执行全部步骤；在空 `out/` 上直接构建 Hyper-V 产品。用户级工具版本没有锁定，已验证的版本记录在复现手册第 10 节。
+- **未验证：** 在一台全新机器上从头到尾执行全部步骤；在空 `out/` 上直接构建 Hyper-V 产品。用户级工具版本没有锁定，已验证的版本记录在复现手册第 11 节。
 - **下一步：** C1。
 
 ### C1 — 2026-12-25 — 通过
@@ -142,5 +142,45 @@
   - userdebug 镜像仍开放 TCP 5555 的 adbd，C1 只用它做 Socket 阶段之后的只读观察。
 - **未验证：** 只属于 Hyper-V Administrators 组（非完整管理员）的令牌能否连接；宿主连接保持期间来宾重启的行为。
 - **下一步：** C2。宿主创建 HWND，来宾为每个窗口建立虚拟显示器和 Surface，再接入画面通道与按显示器路由的输入。
+
+### C2 — 2026-12-26 — 通过
+
+目标：在一个 WinUI 3 `HWND` 中显示非默认 Android `displayId` 的应用画面，并验证宿主鼠标/键盘只作用于该窗口；关闭时回收 task、虚拟显示器、编码器和两端流。实现和取舍见 [架构](architecture.md)、[宿主桥协议](protocol.md) 及 [C2 宿主工具](../host/src/wsa-c2-window/README.md)。
+
+- **最终实现：**
+  - 协议从 v1.0 增至 v1.1。`OpenApp` 增加 `width`、`height`、`densityDpi`、可选 `fps`；`SetFocus` 与 `Input` 生效；C1 不带几何的 `OpenApp` 保持默认显示器行为。
+  - `WsaBridge` 使用 `DisplayManager.createVirtualDisplay` 创建私有、可信、独立焦点显示器。显示器的 Surface 是 `MediaCodec` H.264 编码器输入；Activity 通过 `ActivityOptions.setLaunchDisplayId(displayId)` 启动，不能退回 display 0。
+  - 视频与控制分开：控制继续走 `0x5753`，C2 Annex-B H.264 走 `0x5754`，`StreamHello` 校验活动 `sessionId/windowId`。帧头携带来宾单调时钟、Codec flags 和几何版本；断线重连会重发 codec config/keyframe。
+  - 鼠标事件带 `displayId` 和目标应用 UID；键盘也带相同路由约束，只有 `focused=true` 的窗口接受输入。
+  - Windows 宿主是解包、自包含的 x64 **WinUI 3 Window + C++/WinRT + `SwapChainPanel` + D3D11/DXGI**。Media Foundation 选择能启用 `AVDecVideoAcceleration_H264` 的 H.264 MFT，解码输出为 D3D11 NV12 纹理，再经 D3D 视频处理器呈现；没有 `Image`、`SoftwareBitmap` 或软件解码 fallback。
+- **最终冷启动验收（真实 Hyper-V Gen 2，2026-12-26）：**
+  - **[WSL]** `m WsaBridge selinux_policy`、`m WsaDexProbe`、完整 `m -j4` 通过；**[Windows]** MSVC v145 / Windows SDK 10.0.28000 / Windows App SDK 1.8.260209005 的 WinUI 3 Release x64 构建通过，0 warning。
+  - **[Windows 管理员]** `wsl --shutdown` 后运行 `tools\probe-hyperv-c2.ps1 -HostWindowPath host\src\wsa-c2-window\bin\Release\x64\wsa-c2-window.exe -BootTimeoutSeconds 1800 -ObserveWithAdb -Cleanup`。
+  - 新 VM 使用 4 vCPU、4 GiB、Gen 2、Secure Boot Off。Socket 阶段开始前与结束后的 ADB 进程均为 0（`0/0`）；控制、画面和输入没有使用 ADB。
+  - `OpenApp` 返回 task 9、`displayId=2`、窗口 `720x1280 @ 320 dpi`。`WsaDexProbe` 日志确认 display 2；最终热稳态 10 秒呈现 30.9 fps、丢帧 0、host-clock 校正后的 P95 27.194 ms，`hardware_decode=true`。
+  - Windows 通过协议发送 pointer down/up 到探针 EditText，探针记录 `C2_POINTER_OK`；随后发送带 Shift 的 `C2_OK`，记录 `C2_TEXT=C2_OK`。只读 ADB 观察确认两条日志。
+  - `CloseWindow` 后 `taskRemoved=true`；ADB 观察确认 `wsa-window-1` 虚拟显示器数 0、探针 task 数 0、Bridge AVC 拒绝数 0。截图 `C:\ProgramData\WsaHyperV\C2\c2-frame.png` 显示独立应用画面，大小 83,010 字节。
+  - Socket 阶段之后只读观察：APK 安装者为 `org.wsa.bridge`，进程域为 `u:r:wsa_bridge_app`，`getenforce=Enforcing`。
+- **回归：**
+  - C1 的 `wsa-hostctl c1-acceptance` 以 `26/26 PASS` 运行在最终镜像上；`server=org.wsa.bridge/0.2.0`，默认 `displayId=0`，ADB 仍为 `0/0`，AVC 0。
+  - B2 脚本在最终镜像上 `result=PASS`：Gen 2、Secure Boot Off、网络、DEX、JNI `x86_64`、WebView 和重启前后 DEX 计数 `1 -> 2` 均通过。
+- **试错与经验：**
+  1. **宿主栈溢出。** 安装线程在栈上分配 1 MiB APK chunk，触发 `0xc00000fd`；改为堆 `vector`。
+  2. **旧 APK 字节。** Soong glob 变化时，一次构建修改源于进行中的分析之后，保留旧 mtime 的 staged 文件让 Ninja 使用旧 `WsaBridge.dex`。`stage-aosp-overlays.sh` 改用 checksum + `--no-times`，并增加只用于复苏旧缓存的 `WSA_OVERLAY_FORCE_MTIME=1`；最终确认 APK 中已没有 `prepend-sps-pps-to-idr-frames`。
+  3. **MediaCodec SELinux。** 先允许标准 platform app 的 `mediaserver_service` 查找，随后根据 AVC 精确增加 `mediametrics_service`；最终 AVC 0，没有把 bridge 加入 `platform_app_all`。
+  4. **MFT 生命周期。** 尝试过 `VT_BOOL`、直接 `IMFAttributes` QueryInterface、BeginStreaming 前于 SetInputType、同步 `ProcessOutput` 和自行分配输出纹理；分别被 SDK 类型要求、`E_NOINTERFACE`、`msmpeg2vdec` 崩溃或阻塞反证。最终只接受返回 `UINT32=1` 的 `AVDecVideoAcceleration_H264`，经 `GetAttributes` 读取只读 D3D-aware，类型配置后开始流，格式变化时重新取得并设置输出类型，且当 MFT 声明 `PROVIDES_SAMPLES` 时不传自有 sample。
+  5. **Hyper-V Socket 无帧超时。** Windows `SO_RCVTIMEO` 在 AF_HYPERV 无帧时返回 `WSAECONNABORTED (10053)`，不可当作 TCP 的空闲超时。视频线程改为阻塞 `recv`；关闭时先显式关闭 socket，再 join。
+  6. **进程退出死锁。** `ExitProcess` 发生时若 MFT/DXGI 对象仍存活，会留下终止中线程并耗尽 CPU。关闭现在先 flush MFT、清队列、关闭视频 socket、join，再在 UI apartment reset `VideoPipeline`，最后退出。
+  7. **输入与测量。** `RunningTaskInfo.isVisible` 不等于窗口已可命中，先等首帧并再等 3 秒；探针应用的 ActionBar 使按钮/文本区域坐标为 `(360, 208)`。冷启动软件编码器启动约 10 秒；性能测量必须在首帧后重置延迟与队列，10 秒前后的输入结束后再开始热稳态采样。
+  8. **队列与编码。** 4/8 帧队列分别暴露 I-frame burst 的丢帧，16 帧只加清除 warm-up 后的采样可达 0 丢帧；最终把 guest 编码调为约 1 Mbps、5 秒 GOP，在 4-vCPU VM 上同时达到 30.9 fps、0 丢帧和 P95 27.194 ms。Reconnect/窗口创建仍显式请求 sync frame。
+- **证据：**
+  - Windows `C:\ProgramData\WsaHyperV\C2\`：`c2-summary.txt`、`c2-host.log`、`c2-adb-observation.log`、`c2-frame.png`、`probe-run-final-pass.log`；C1 与 B2 回归为 `c1-summary.txt`/`c1-regression.log` 和 `b2-summary.txt`/`b2-regression.log`。
+  - WSL `~/aosp/logs/c2-bridge-module-*.log`、`c2-build-*.log`、`c2-package-*.log`、`c2-probe-module-*.log`。
+  - 启动过的 C2 VHDX 和验证机已删除；`WsaHyperVB1`、`WsaHyperVB2` 和 `C:\ProgramData\WsaHyperV\B2` 未改动。
+- **已知限制：**
+  - C2 只验证一个窗口和固定几何；resize、DPI 变更、最大化、全屏、旋转和多窗口是 C3。
+  - 来宾仍用软件 H.264 编码；Windows 端是硬件解码。C2 性能目标在 4-vCPU 验收 VM 上通过，不代表任意 2-vCPU 配置。
+  - 未验证：仅 Hyper-V Administrators 非完整管理员令牌、画面/控制连接中来宾重启、DRM/受保护 Surface。C2 未实现音频、剪贴板和文件共享。
+- **下一步：** C3。第二个窗口/虚拟显示器、真实 resize/DPI/focus 生命周期，以及双窗口输入隔离。
 
 后续按任务追加简短记录：`任务 ID — 日期 — 通过/失败/未验证`，并附实际命令、证据位置、阻塞和下一步。不要把计划中的操作写成已执行。

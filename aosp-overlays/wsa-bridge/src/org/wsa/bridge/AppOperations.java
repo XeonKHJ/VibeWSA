@@ -36,12 +36,14 @@ final class AppOperations {
 
     private final Context context;
     private final Handler handler;
+    private final InputInjector inputInjector;
 
     AppOperations(Context context) {
         this.context = context;
         HandlerThread thread = new HandlerThread("wsa-bridge-results");
         thread.start();
         handler = new Handler(thread.getLooper());
+        inputInjector = new InputInjector(context);
     }
 
     /** Result of a successful launch. */
@@ -49,11 +51,16 @@ final class AppOperations {
         final int taskId;
         final int displayId;
         final String component;
+        final int targetUid;
+        final WindowOutput output;
 
-        LaunchResult(int taskId, int displayId, String component) {
+        LaunchResult(int taskId, int displayId, String component, int targetUid,
+                WindowOutput output) {
             this.taskId = taskId;
             this.displayId = displayId;
             this.component = component;
+            this.targetUid = targetUid;
+            this.output = output;
         }
     }
 
@@ -206,7 +213,18 @@ final class AppOperations {
     }
 
     LaunchResult launch(String packageName, String activity) throws BridgeError {
+        return launch(0, packageName, activity, null);
+    }
+
+    LaunchResult launch(int windowId, String packageName, String activity,
+            WindowOutput.DisplaySpec displaySpec) throws BridgeError {
         PackageManager packageManager = context.getPackageManager();
+        int targetUid;
+        try {
+            targetUid = packageManager.getApplicationInfo(packageName, 0).uid;
+        } catch (PackageManager.NameNotFoundException e) {
+            throw new BridgeError("LAUNCH_FAILED", "package not installed: " + packageName, false);
+        }
         Intent intent;
         if (activity == null) {
             intent = packageManager.getLaunchIntentForPackage(packageName);
@@ -231,11 +249,19 @@ final class AppOperations {
             intent = new Intent(Intent.ACTION_MAIN).setComponent(component);
         }
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        WindowOutput output = null;
+        if (displaySpec != null) {
+            output = new WindowOutput(context, windowId, displaySpec);
+        }
+        int displayId = output == null ? Display.DEFAULT_DISPLAY : output.displayId();
         ActivityOptions options = ActivityOptions.makeBasic()
-                .setLaunchDisplayId(Display.DEFAULT_DISPLAY);
+                .setLaunchDisplayId(displayId);
         try {
             context.startActivity(intent, options.toBundle());
         } catch (ActivityNotFoundException | SecurityException e) {
+            if (output != null) {
+                output.close();
+            }
             throw new BridgeError("LAUNCH_FAILED", "start failed: " + e.getMessage(), false);
         }
         String component = intent.getComponent().flattenToShortString();
@@ -246,9 +272,11 @@ final class AppOperations {
             List<ActivityManager.RunningTaskInfo> tasks = activityManager.getRunningTasks(64);
             for (ActivityManager.RunningTaskInfo task : tasks) {
                 ComponentName top = task.topActivity;
-                if (top != null && packageName.equals(top.getPackageName())) {
+                if (top != null && packageName.equals(top.getPackageName())
+                        && task.displayId == displayId) {
                     if (task.isVisible) {
-                        return new LaunchResult(task.taskId, task.displayId, component);
+                        return new LaunchResult(
+                                task.taskId, task.displayId, component, targetUid, output);
                     }
                     if (hidden == null) {
                         hidden = task;
@@ -258,11 +286,22 @@ final class AppOperations {
             SystemClock.sleep(100);
         }
         if (hidden != null) {
+            if (output != null) {
+                output.close();
+            }
             throw new BridgeError("LAUNCH_FAILED", "task " + hidden.taskId + " on display "
                     + hidden.displayId + " started but is not visible (sleeping="
                     + hidden.isSleeping + "; keyguard or display off)", false);
         }
+        if (output != null) {
+            output.close();
+        }
         throw new BridgeError("LAUNCH_FAILED", "no task appeared for " + component, false);
+    }
+
+    void injectInput(org.json.JSONObject request, int displayId, int targetUid, int width,
+            int height, InputInjector.State state) throws BridgeError {
+        inputInjector.inject(request, displayId, targetUid, width, height, state);
     }
 
     boolean removeTask(int taskId) throws BridgeError {

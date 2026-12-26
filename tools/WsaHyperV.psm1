@@ -65,14 +65,16 @@ function Assert-WsaFreeMemory {
 }
 
 # Creates the Gen 2 development VM used by B2 and later tasks: 4 GiB static memory,
-# 2 vCPUs, system + data VHDX on SCSI, Default Switch, COM1 on a named pipe and
+# caller-selected vCPUs (B2/C1 use 2, C2 uses 4), system + data VHDX on SCSI,
+# Default Switch, COM1 on a named pipe and
 # Secure Boot off for this VM only (unsigned GRUB/kernel).
 function New-WsaHyperVVm {
     param(
         [Parameter(Mandatory)][string]$VmName,
         [Parameter(Mandatory)][string]$SystemVhdPath,
         [Parameter(Mandatory)][string]$DataVhdPath,
-        [Parameter(Mandatory)][string]$PipePath
+        [Parameter(Mandatory)][string]$PipePath,
+        [ValidateRange(1, 64)][int]$ProcessorCount = 2
     )
 
     if (-not (Get-VMSwitch -Name 'Default Switch' -ErrorAction SilentlyContinue)) {
@@ -88,7 +90,7 @@ function New-WsaHyperVVm {
             -VMName $VmName `
             -DynamicMemoryEnabled $false `
             -StartupBytes 4GB
-        Set-VMProcessor -VMName $VmName -Count 2
+        Set-VMProcessor -VMName $VmName -Count $ProcessorCount
         Set-VM `
             -Name $VmName `
             -AutomaticStartAction Nothing `

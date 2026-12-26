@@ -15,3 +15,7 @@ allow wsa_bridge_app self:vsock_socket {
 
 # Framework services used for install, launch and task removal.
 allow wsa_bridge_app app_api_service:service_manager find;
+# MediaCodec encoder discovery uses media.player / media.resource_manager.
+allow wsa_bridge_app mediaserver_service:service_manager find;
+# MediaCodec error telemetry looks up the standard platform media.metrics service.
+allow wsa_bridge_app mediametrics_service:service_manager find;

@@ -26,10 +26,20 @@ final class BridgeSession implements Runnable {
     private static final class WindowRecord {
         final int taskId;
         final int displayId;
+        final int targetUid;
+        final int width;
+        final int height;
+        final WindowOutput output;
+        final InputInjector.State inputState = new InputInjector.State();
+        boolean focused;
 
-        WindowRecord(int taskId, int displayId) {
-            this.taskId = taskId;
-            this.displayId = displayId;
+        WindowRecord(AppOperations.LaunchResult result, WindowOutput.DisplaySpec displaySpec) {
+            taskId = result.taskId;
+            displayId = result.displayId;
+            targetUid = result.targetUid;
+            output = result.output;
+            width = displaySpec == null ? 0 : displaySpec.width;
+            height = displaySpec == null ? 0 : displaySpec.height;
         }
     }
 
@@ -64,9 +74,10 @@ final class BridgeSession implements Runnable {
                 install.abandon();
                 install = null;
             }
+            releaseWindows();
             server.sessionEnded(this);
             connection.close();
-            Log.i(TAG, label() + " closed; dropped " + windows.size() + " window mapping(s)");
+            Log.i(TAG, label() + " closed");
         }
     }
 
@@ -145,12 +156,16 @@ final class BridgeSession implements Runnable {
                 closeWindow(frame);
                 return;
             case Protocol.UPDATE_GEOMETRY:
-            case Protocol.SET_FOCUS:
-            case Protocol.INPUT:
                 boundWindow(json(frame));
                 throw new BridgeError("NOT_IMPLEMENTED",
                         "message type 0x" + Integer.toHexString(frame.type)
                                 + " is not implemented in protocol 1.0", false);
+            case Protocol.SET_FOCUS:
+                setFocus(frame);
+                return;
+            case Protocol.INPUT:
+                input(frame);
+                return;
             default:
                 throw new BridgeError("UNKNOWN_TYPE",
                         "unknown message type 0x" + Integer.toHexString(frame.type), false);
@@ -278,22 +293,38 @@ final class BridgeSession implements Runnable {
                 throw BridgeError.badRequest("invalid activity name");
             }
         }
-        AppOperations.LaunchResult result = operations.launch(packageName, activity);
-        for (Map.Entry<Integer, WindowRecord> entry : windows.entrySet()) {
-            if (entry.getValue().taskId == result.taskId) {
-                throw new BridgeError("LAUNCH_FAILED", "task " + result.taskId
-                        + " is already bound to window " + entry.getKey(), false);
+        WindowOutput.DisplaySpec displaySpec = displaySpec(request);
+        AppOperations.LaunchResult result =
+                operations.launch(windowId, packageName, activity, displaySpec);
+        synchronized (windows) {
+            for (Map.Entry<Integer, WindowRecord> entry : windows.entrySet()) {
+                if (entry.getValue().taskId == result.taskId) {
+                    if (result.output != null) {
+                        result.output.close();
+                    }
+                    throw new BridgeError("LAUNCH_FAILED", "task " + result.taskId
+                            + " is already bound to window " + entry.getKey(), false);
+                }
             }
+            windows.put(windowId, new WindowRecord(result, displaySpec));
         }
-        windows.put(windowId, new WindowRecord(result.taskId, result.displayId));
         Log.i(TAG, label() + " window " + windowId + " -> task " + result.taskId + " display "
                 + result.displayId + " (" + result.component + ")");
         try {
-            respond(frame, new JSONObject()
+            JSONObject response = new JSONObject()
                     .put("windowId", windowId)
                     .put("taskId", result.taskId)
                     .put("displayId", result.displayId)
-                    .put("component", result.component));
+                    .put("component", result.component);
+            if (result.output != null) {
+                response.put("streamPort", Protocol.VIDEO_VSOCK_PORT)
+                        .put("width", displaySpec.width)
+                        .put("height", displaySpec.height)
+                        .put("densityDpi", displaySpec.densityDpi)
+                        .put("fps", displaySpec.frameRate)
+                        .put("codec", "video/avc");
+            }
+            respond(frame, response);
         } catch (JSONException e) {
             throw new IllegalStateException(e);
         }
@@ -302,12 +333,19 @@ final class BridgeSession implements Runnable {
     private void closeWindow(Connection.Frame frame) throws BridgeError, IOException {
         JSONObject request = json(frame);
         int windowId = boundWindow(request);
-        WindowRecord record = windows.remove(windowId);
-        boolean removed = operations.removeTask(record.taskId);
+        WindowRecord record;
+        synchronized (windows) {
+            record = windows.remove(windowId);
+        }
+        boolean removed = closeWindowRecord(record);
         Log.i(TAG, label() + " window " + windowId + " closed; task " + record.taskId
                 + " removed=" + removed);
         try {
-            respond(frame, new JSONObject().put("windowId", windowId).put("taskRemoved", removed));
+            respond(frame, new JSONObject()
+                    .put("windowId", windowId)
+                    .put("taskRemoved", removed)
+                    .put("streamClosed", record.output != null)
+                    .put("displayReleased", record.output != null));
         } catch (JSONException e) {
             throw new IllegalStateException(e);
         }
@@ -315,10 +353,154 @@ final class BridgeSession implements Runnable {
 
     private int boundWindow(JSONObject request) throws BridgeError {
         int windowId = windowId(request);
-        if (!windows.containsKey(windowId)) {
-            throw BridgeError.invalidWindow("windowId " + windowId + " is not open in this session");
+        synchronized (windows) {
+            if (!windows.containsKey(windowId)) {
+                throw BridgeError.invalidWindow(
+                        "windowId " + windowId + " is not open in this session");
+            }
         }
         return windowId;
+    }
+
+    private void setFocus(Connection.Frame frame) throws BridgeError, IOException {
+        JSONObject request = json(frame);
+        int windowId = boundWindow(request);
+        boolean focused;
+        try {
+            focused = request.getBoolean("focused");
+        } catch (JSONException e) {
+            throw BridgeError.badRequest("focused must be a boolean");
+        }
+        synchronized (windows) {
+            WindowRecord record = windows.get(windowId);
+            record.focused = focused;
+            if (!focused) {
+                record.inputState.reset();
+            }
+        }
+        try {
+            respond(frame, new JSONObject().put("windowId", windowId).put("focused", focused));
+        } catch (JSONException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private void input(Connection.Frame frame) throws BridgeError, IOException {
+        JSONObject request = json(frame);
+        int windowId = boundWindow(request);
+        WindowRecord record;
+        synchronized (windows) {
+            record = windows.get(windowId);
+            if (record.output == null) {
+                throw BridgeError.badRequest("input requires a C2 virtual display window");
+            }
+            if (!record.focused) {
+                throw new BridgeError("INPUT_REJECTED", "window " + windowId + " is not focused",
+                        false);
+            }
+        }
+        operations.injectInput(request, record.displayId, record.targetUid,
+                record.width, record.height, record.inputState);
+        try {
+            respond(frame, new JSONObject()
+                    .put("windowId", windowId)
+                    .put("accepted", true)
+                    .put("kind", request.optString("kind")));
+        } catch (JSONException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    WindowOutput videoOutput(String requestedSessionId, int windowId)
+            throws BridgeError {
+        if (!requestedSessionId.equals(sessionId)) {
+            throw BridgeError.invalidWindow("sessionId is not active");
+        }
+        WindowOutput output;
+        synchronized (windows) {
+            WindowRecord record = windows.get(windowId);
+            if (record == null) {
+                throw BridgeError.invalidWindow(
+                        "windowId " + windowId + " is not open in this session");
+            }
+            if (record.output == null) {
+                throw BridgeError.invalidWindow(
+                        "windowId " + windowId + " has no video stream");
+            }
+            output = record.output;
+        }
+        return output;
+    }
+
+    private boolean closeWindowRecord(WindowRecord record) {
+        if (record.output != null) {
+            record.inputState.reset();
+        }
+        boolean removed = false;
+        try {
+            removed = operations.removeTask(record.taskId);
+        } catch (BridgeError e) {
+            Log.w(TAG, label() + " cannot remove task " + record.taskId + ": " + e.getMessage());
+        } finally {
+            if (record.output != null) {
+                record.output.close();
+            }
+        }
+        return removed;
+    }
+
+    private void releaseWindows() {
+        java.util.List<WindowRecord> records;
+        synchronized (windows) {
+            records = new java.util.ArrayList<>(windows.values());
+            windows.clear();
+        }
+        int released = 0;
+        for (WindowRecord record : records) {
+            if (record.output != null) {
+                closeWindowRecord(record);
+                released++;
+            }
+        }
+        if (!records.isEmpty()) {
+            Log.i(TAG, label() + " released " + released + " virtual window(s); dropped "
+                    + records.size() + " window mapping(s)");
+        }
+    }
+
+    private static WindowOutput.DisplaySpec displaySpec(JSONObject request) throws BridgeError {
+        boolean hasWidth = request.has("width");
+        boolean hasHeight = request.has("height");
+        boolean hasDensity = request.has("densityDpi");
+        boolean hasFps = request.has("fps");
+        if (!hasWidth && !hasHeight && !hasDensity && !hasFps) {
+            return null;
+        }
+        if (!hasWidth || !hasHeight || !hasDensity) {
+            throw BridgeError.badRequest("C2 window requires width, height and densityDpi");
+        }
+        try {
+            int width = request.getInt("width");
+            int height = request.getInt("height");
+            int densityDpi = request.getInt("densityDpi");
+            int fps = hasFps ? request.getInt("fps") : Protocol.DEFAULT_FRAME_RATE;
+            if (width < Protocol.MIN_DISPLAY_DIMENSION || width > Protocol.MAX_DISPLAY_DIMENSION
+                    || height < Protocol.MIN_DISPLAY_DIMENSION
+                    || height > Protocol.MAX_DISPLAY_DIMENSION
+                    || (long) width * height > Protocol.MAX_DISPLAY_PIXELS) {
+                throw BridgeError.badRequest("display dimensions are invalid or too large");
+            }
+            if (densityDpi < Protocol.MIN_DISPLAY_DENSITY
+                    || densityDpi > Protocol.MAX_DISPLAY_DENSITY) {
+                throw BridgeError.badRequest("densityDpi is out of range");
+            }
+            if (fps < Protocol.MIN_FRAME_RATE || fps > Protocol.MAX_FRAME_RATE) {
+                throw BridgeError.badRequest("fps is out of range");
+            }
+            return new WindowOutput.DisplaySpec(width, height, densityDpi, fps);
+        } catch (JSONException e) {
+            throw BridgeError.badRequest("display geometry must use integer fields");
+        }
     }
 
     private static int windowId(JSONObject request) throws BridgeError {

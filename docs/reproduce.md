@@ -1,6 +1,6 @@
 # 复现手册
 
-从空机器复现到当前进度（A1–C1）的操作顺序。结果与证据见 [交接记录](status.md)，验收标准见 [验收手册](verification.md)；这里只写怎么做、按什么顺序做、怎样确认做对了。
+从空机器复现到当前进度（A1–C2）的操作顺序。结果与证据见 [交接记录](status.md)，验收标准见 [验收手册](verification.md)；这里只写怎么做、按什么顺序做、怎样确认做对了。
 
 **维护规则：** 新增或改变构建、打包、部署、验收步骤时，在同一提交中更新本文件；对 AOSP 树的任何改动必须落在 `aosp-overlays/` 或 `tools/apply-aosp-runtime-patches.sh`，并让 `tools/verify-aosp-tree.sh` 通过。不能复现的手工改动不算完成。
 
@@ -12,6 +12,7 @@
 | Hyper-V 内核源码与构建 | 在空目录重新下载、按 Git tree 校验并完整构建 | 通过：配置与 `System.map` 与 B2 相同；`bzImage` 只在版本号与构建时间上不同。见 [交接记录](status.md#复现性维护--2026-12-25--通过) |
 | 打包工具与打包 | 空工具目录运行打包脚本，与 B2 验收包比较 | GRUB、initramfs、内核、ADB、DEX APK 逐字节相同；Android 分区与 userdata 相同 |
 | B2 完整验收（当前仓库状态） | 按 LF overlay 重建测试 APK，打包到独立目录，用独立 VM `WsaHyperVB2Repro` 冷启动验收 | 两次 `result=PASS`（2026-12-25）；第二次经 `Tee-Object` 管道运行，脚本自行退出且无残留 `adb` |
+| C2 完整验收（当前仓库状态） | 第 3、6、8 节构建含桥的镜像，独立 4-vCPU VM `WsaHyperVC2` 冷启动，运行 `probe-hyperv-c2.ps1 -ObserveWithAdb -Cleanup` | `result=PASS`（2026-12-26）：非默认 displayId、硬件 D3D11 解码、鼠标/键盘、关闭回收；30.9 fps、0% 丢帧、P95 27.194 ms |
 | Cuttlefish host 包 | 重新下载并校验 | SHA-256 一致，解包内容与 A2 所用相同 |
 | C1 完整验收（当前仓库状态） | 含来宾代理的构建打包到 `C1`，独立 VM `WsaHyperVC1` 冷启动，`probe-hyperv-c1.ps1 -ObserveWithAdb -Cleanup` | 连续两次全新打包冷启动 26/26 PASS（2026-12-25），Socket 阶段无 ADB；同一构建的 B2 回归 PASS。见 [交接记录](status.md#c1--2026-12-25--通过) |
 | **未验证** | 在一台全新机器上从头到尾执行全部步骤；在空 `out/` 上直接构建 Hyper-V 产品（B2 是在 A2 的 `out/` 上增量构建的） | 未验证 |
@@ -25,7 +26,7 @@
   export WSA_REPO=/mnt/c/Users/<you>/source/repos/wsa
   ```
 
-- 目录：AOSP 源码 `~/aosp/src`（必须在 WSL ext4，不能在 `/mnt/c`），日志 `~/aosp/logs`，内核源码与输出 `~/aosp/kernel`，用户级工具缓存 `~/.local/share/wsa`，Windows 侧产物 `C:\ProgramData\WsaHyperV\{B1,B2,C1}`。
+- 目录：AOSP 源码 `~/aosp/src`（必须在 WSL ext4，不能在 `/mnt/c`），日志 `~/aosp/logs`，内核源码与输出 `~/aosp/kernel`，用户级工具缓存 `~/.local/share/wsa`，Windows 侧产物 `C:\ProgramData\WsaHyperV\{B1,B2,C1,C2}`。
 - 本机的 WSL `/tmp` 是 15 GiB tmpfs；大体积构建或打包测试放在 `~/aosp/work`，不要放 `/tmp`。
 
 ## 0. 宿主前提
@@ -34,6 +35,7 @@
 |---|---|
 | Windows | Windows 11 x64，启用完整 Hyper-V，管理员权限；31.5 GiB 物理内存 |
 | .NET SDK | 10.x（已验证 `10.0.401`），C1 起构建宿主工具 `wsa-hostctl` 需要；`winget install Microsoft.DotNet.SDK.10` |
+| C2 Windows 编译器 | Visual Studio 2026 Community 18.10.3、MSVC v145 `14.51.36231`、Windows SDK `10.0.28000.0`；NuGet `Microsoft.WindowsAppSDK 1.8.260209005`、`Microsoft.Windows.CppWinRT 2.0.250303.1` |
 | WSL | Ubuntu 26.04 LTS x86_64，`/dev/kvm` 可用；WSL 可用空间 ≥ 500 GiB |
 | `%USERPROFILE%\.wslconfig` | `networkingMode=Mirrored`、`firewall=False`、`memory=30GB`、`swap=20GB`。这是机器配置，不写进构建脚本；15 GiB 时 Soong 分析会 OOM |
 | 网络 | 受限网络下使用 Windows 侧 HTTP 代理 `localhost:1080`；镜像网络模式下 WSL 也用 `localhost:1080` |
@@ -302,7 +304,84 @@ gcc -static -O2 -Wall -o vsock-echo "$WSA_REPO/tools/vsock-echo.c"
 python -c "import socket; s=socket.socket(socket.AF_HYPERV, socket.SOCK_STREAM, socket.HV_PROTOCOL_RAW); s.connect(('<VmId>', '0000c350-facb-11e6-bd58-64006a7986d3')); s.sendall(b'ping'); print(s.recv(4))"
 ```
 
-## 8. 日常启动与连接
+## 8. C2：单应用 WinUI 3 窗口
+
+C2 建在 C1 之上：`0x5753` 控制连接只负责握手、安装、窗口、焦点和输入；画面使用独立的 `0x5754` H.264 流。协议 v1.1 见 [宿主桥协议](protocol.md)。
+
+**[WSL]** 准备覆盖层与来宾产物：
+
+```bash
+cd "$WSA_REPO"
+AOSP_SOURCE_ROOT="$HOME/aosp/src" bash tools/stage-aosp-overlays.sh
+cd "$HOME/aosp/src"
+source build/envsetup.sh
+lunch aosp_hyperv_x86_64-cp4a-userdebug
+export GOMEMLIMIT=8GiB GOGC=50 GOMAXPROCS=2
+m WsaBridge WsaDexProbe selinux_policy -j4
+m -j4
+OUTPUT_DIRECTORY=/mnt/c/ProgramData/WsaHyperV/C2 WSA_PACKAGE_OVERWRITE=1 \
+  bash "$WSA_REPO/tools/package-hyperv-aosp.sh"
+```
+
+正常源改动不需要以下恢复选项。如果一次正在运行的 Soong 构建写出旧产物后，暂存目录中的源码内容已是新版本但 mtime 却更旧，可只在下一次 staging 时设置：
+
+```bash
+WSA_OVERLAY_FORCE_MTIME=1 AOSP_SOURCE_ROOT="$HOME/aosp/src" \
+  bash "$WSA_REPO/tools/stage-aosp-overlays.sh"
+```
+
+**[Windows 管理员]** 构建并冷启动验收：
+
+```powershell
+wsl --shutdown
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File tools\probe-hyperv-c2.ps1 `
+  -ObserveWithAdb `
+  -Cleanup
+```
+
+脚本创建 4-vCPU、4 GiB 的 `WsaHyperVC2` Gen 2 VM，先等 `WSA_HYPERV_ANDROID_BOOT_COMPLETED`（首次 cold boot 可达 1800 秒），再构建：
+
+```text
+WinUI 3 Window
++ C++/WinRT
++ SwapChainPanel
++ D3D11 / DXGI composition swap chain
++ Media Foundation 硬件 H.264 MFT
+```
+
+C2 验收按顺序执行：
+
+- Socket 阶段不启动 ADB；
+- 协议 1.1 握手，安装 `WsaDexProbe.apk`；
+- `OpenApp` 建立 `720x1280 @ 320 dpi` 的私有可信虚拟显示器，并确认 `displayId != 0`；
+- 在 `0x5754` 收到 codec/config/keyframe，Microsoft H.264 MFT 使用 DXVA/D3D11 输出 NV12 纹理；
+- 等首帧并稳定 3 秒后，把指针送到 probe 的 EditText，探针记录 `C2_POINTER_OK`；
+- 以 `KeyEvent` 发送 `C2_OK`，探针记录 `C2_TEXT=C2_OK`；
+- 连续采样 10 秒，记录 fps、丢帧、端到端延迟/P95、硬件解码证明和 PNG；
+- `CloseWindow` 后确认 task、虚拟显示器和流均为 0；
+- 之后才用 ADB 只读确认 installer、SELinux 域、输入日志和 AVC 数量。
+
+预期 `C:\ProgramData\WsaHyperV\C2\c2-summary.txt` 至少包含：
+
+```text
+adb_processes_during_socket_phase=0/0
+display_id=2
+hardware_decode=true
+presented_fps=30.900
+drop_rate=0.000
+end_to_end_p95_ms=27.194
+observer_pointer=True
+observer_text=True
+observer_virtual_displays_after_close=0
+observer_probe_tasks_after_close=0
+observer_bridge_avc_denials=0
+result=PASS
+```
+
+这些数是 2026-12-26 当前机器的实测值，刷新硬件或改变编码器后必须重新测，不能把固定数字复制为结果。宿主窗口详细参数和构建方式见 [C2 README](../host/src/wsa-c2-window/README.md)。
+
+## 9. 日常启动与连接
 
 **[Windows 管理员]** 在 Hyper-V 管理器中启动 `WsaHyperVB2`，或执行：
 
@@ -332,20 +411,20 @@ $ip = (Get-NetNeighbor -InterfaceAlias 'vEthernet (Default Switch)' -AddressFami
 & $adb -s "${ip}:5555" pull /data/local/tmp/screen.png .
 ```
 
-## 9. 迭代：改了什么，就重跑什么
+## 10. 迭代：改了什么，就重跑什么
 
 | 改动 | 重新执行 |
 |---|---|
-| `aosp-overlays/`（产品 mk、BoardConfig、init、fstab、sepolicy、测试 APK、`wsa-bridge`） | 第 3 节 → `m -j4`（必要时加探针 APK）→ 打包 → B2 与 C1 验收 |
-| 来宾代理或 [宿主桥协议](protocol.md) | 两端与协议文档同一提交修改 → 第 3 节 → `m -j4` → 打包 → C1 验收 |
+| `aosp-overlays/`（产品 mk、BoardConfig、init、fstab、sepolicy、测试 APK、`wsa-bridge`） | 第 3 节 → `m -j4`（必要时加探针 APK）→ 打包 → B2、C1、C2 验收 |
+| 来宾代理或 [宿主桥协议](protocol.md) | 两端与协议文档同一提交修改 → 第 3 节 → `m -j4` → 打包 → C1 与 C2 验收 |
 | 只改宿主 `host/` | C1 验收（脚本会重新构建 `wsa-hostctl`） |
 | C2 的 WinUI 3、`SwapChainPanel`、D3D/DXGI、解码或输入代码 | C2 功能验收，并按 [验收手册](verification.md#c2画面与宿主呈现基线) 记录同场景性能基线；后端替换不能绕过 C1 |
-| `tools/apply-aosp-runtime-patches.sh` | 第 3 节 → `m -j4` → 打包 → B2 与 C1 验收 |
+| `tools/apply-aosp-runtime-patches.sh` | 第 3 节 → `m -j4` → 打包 → B2、C1、C2 验收 |
 | 从产品中移除包或文件 | 构建前先执行 `m installclean`；构建后检查 `installed-files.txt` 与最终镜像，避免陈旧文件被重新打包 |
 | 内核配置（`build-hyperv-aosp-kernel.sh`） | 内核 → `m -j4` → 打包 → B2 与 C1 验收 |
 | 分区、GRUB 或内核命令行（`package-hyperv-aosp.sh`） | 打包 → B2 与 C1 验收 |
-| Windows 验收脚本或 `tools/WsaHyperV.psm1` | B2 与 C1 验收 |
-| `repo sync` 或更换源码标签 | 第 2 节重新生成并提交锁定 manifest → 第 3 节 → A2、B2、C1 全量重建及全部验收 |
+| Windows 验收脚本或 `tools/WsaHyperV.psm1` | B2、C1 与 C2 验收 |
+| `repo sync` 或更换源码标签 | 第 2 节重新生成并提交锁定 manifest → 第 3 节 → A2、B2、C1、C2 全量重建及全部验收 |
 
 改动会影响 Soong 产品变量时（例如 `BoardConfig.mk` 中的 sepolicy 目录、`PRODUCT_PACKAGES`），会触发完整的 Soong 重新分析：本机约 30 分钟，`soong_build` 峰值约 19 GiB。只改 `PRODUCT_*_PROPERTIES` 一类 Kati 变量时，只重新生成 Kati，全量 `m -j4` 约 3.5 分钟（C1 加入锁屏默认值时实测 03:24）。只改 Java 源码、`.te` 文件或 prebuilt 文件内容时也不会重新分析，增量构建约 5 分钟。
 
@@ -359,7 +438,7 @@ Remove-VM -Name WsaHyperVB2 -Force
 - VHDX 被启动过一次后就会写入 FRP、metadata 和 userdata，不再与 `SHA256SUMS` 一致；冷启动验收前必须重新打包。重新打包到 `B2` 会覆盖日常使用的数据盘；需要保留时用第 6 节的独立目录与独立 VM 验收。
 - 提交前运行 `tools/verify-aosp-tree.sh`，并在 [交接记录](status.md) 追加实际命令、结果和证据位置。
 
-## 10. 产物的可重复性边界
+## 11. 产物的可重复性边界
 
 | 产物 | 相同输入重复生成时 |
 |---|---|
@@ -373,7 +452,7 @@ Remove-VM -Name WsaHyperVB2 -Force
 
 判断是否一致时，比较 `SHA256SUMS` 中的非 VHDX 项以及 `manifest.txt` 的 `system_sha256` / `vendor_sha256`，不要直接比较 VHDX 哈希。
 
-## 11. 故障与经验
+## 12. 故障与经验
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
@@ -401,3 +480,16 @@ Remove-VM -Name WsaHyperVB2 -Force
 | 在开发 VM 上执行 `adb root` 后 `device offline` / `error: closed` | adbd 以 root 重启，TCP 连接断开 | `adb disconnect` 后重新 `adb connect` |
 | 用 `grep -c` 统计 logcat 中的 AVC 时始终得到 1 | 匹配到了 adbd 记录的这条 grep 命令本身 | 用带方括号的模式，例如 `grep '[a]vc: *denied'` |
 | 由 `powershell.exe` 运行的脚本向 `adb shell` 传带双引号的命令时，来宾报 `grep: *denied: No such file or directory`，计数为 0 | Windows PowerShell 5.1 不转义原生命令参数中的双引号，参数在 Windows 侧就被拆开，`adb` 再用空格拼接 | 远端命令里只用单引号；不要把这种 0 当作“没有拒绝” |
+| C2 宿主在安装 APK 时出现 `0xc00000fd` stack overflow | 工作线程栈约 1 MiB，却在栈上分配了 1 MiB APK chunk | 发送 chunk 使用堆 `vector`；系统线程不要承载 MB 级临时缓冲 |
+| Overlay 源码已更新，但 WsaBridge APK 中仍有旧字符串或旧行为 | 正在运行的 Soong 分析在源码修改后写出旧产物，恢复 mtime 的 staged 源码比旧产物更早 | 当前 staging 使用 checksum/不保留 mtime；只在复苏旧缓存时用 `WSA_OVERLAY_FORCE_MTIME=1` 强制下一次重建 |
+| `MediaCodec` 找不到 `video/avc`，或 AVC 中出现 `media.player` / `media.resource_manager` 拒绝 | `WsaBridge` 不是 `platform_app_all`，缺少标准 platform app 的 media service `find` | 只添加 `mediaserver_service` 的查找；不要扩大到整个 platform-app 域 |
+| MediaCodec 配置返回空消息或 `0xffffffea BAD_VALUE` | 日志可能隐藏旧 `prepend-sps-pps-to-idr-frames` 或其它不被 C2 软件 H.264 编码器支持的配置 | 精确检查已编入 APK 的字节串并查看 `CodecException.errorCode/diagnosticInfo`；软件编码器只配置支持的 Surface 参数 |
+| Windows C2 报 `E_INVALIDARG` 配置 H.264 DXVA | `CODECAPI_AVDecVideoAcceleration_H264` 和 `AVLowLatencyMode` 是 UINT32/DWORD，不是 `VT_BOOL` | 设置 `VARIANT` 为 `VT_UI4`，值 1；再读取确认 |
+| Microsoft H.264 MFT 报 `E_NOINTERFACE` 或在 `NotifyBeginStreaming` 崩溃 | 直接 QueryInterface `IMFAttributes`，或在设置 input/output type 前通知开始流 | 用 `IMFTransform::GetAttributes`；读取只读 `MF_SA_D3D11_AWARE`；先设置 D3D manager、input/output type，再发 streaming 消息 |
+| C2 能收到 H.264，但 `ProcessOutput` 卡住或解码帧数为 0 | 异步 MFT / 输出 sample 生命周期处理成同步，或在格式变化 `0x100` 时误判为 `NO_SAMPLE=0x300`；`NO_SAMPLE` 与 `FORMAT_CHANGE` 不能只做位掩码 | 读取 `MF_TRANSFORM_ASYNC` 并启用 `ASYNC_UNLOCK`；按 `NeedInput`/`HaveOutput` 事件处理；格式变化先 accept new output type，只有精确 `dwStatus==NO_SAMPLE` 才返回 |
+| C2 画面流连接约 5 秒后报 `WSAECONNABORTED 10053` | AF_HYPERV 的 `SO_RCVTIMEO` 与 TCP 不同，空闲超时会中止连接 | 视频流使用阻塞 recv，`Stop()` 显式关闭 socket 唤醒线程 |
+| 宿主关闭窗口或验收进程后留下高 CPU `wsa-c2-window` | MFT/WinUI 对象和派生线程还活着，进程通过 `ExitProcess` 时陷在终止路径 | 先 flush MFT、清队列、关闭视频 socket、join；在 UI apartment reset `VideoPipeline` 后再退出。旧的不可终止诊断进程可在 CDB 中按具体 PID 执行 `.kill`，不要按进程名杀 |
+| 首帧存在，但 pointer 不触发 button，键盘没有落到 EditText | task visible 不等于窗口可命中；目标坐标还忽略了 56dp ActionBar | 等首帧并稳定 3 秒；探针 button/EditText 的坐标为 208 px（320 dpi）。pointer down->50 ms->up，之后等 250 ms 再发键 |
+| C2 性能出现低帧率或 P95 恶化 | 4/8/16 帧队列和软件 H.264 I-frame burst 没按真实窗口调优；同一时刻还留有旧调试进程 | 当前验证用 4 vCPU + 16 帧实时队列，并在输入完成后清空 warm-up/backlog；先确认 `0/0` ADB 和没有旧 `wsa-c2-window`，再记录同一 10 秒场景 |
+| C2 冷启动超过 420 秒 | 首次 APEX/data/FBE 初始化在当前 Hyper-V/I/O 下可达约 12 分钟 | C2 probe 默认 1800 秒；不能用 Cuttlefish 时长代替 |
+| `package-hyperv-aosp.sh` 已完成 qemu-img，却卡在 WSL `sha256sum -c SHA256SUMS` 的 D+ 状态 | 对 `/mnt/c` 上的多 GiB VHDX 做第二次 drvfs 哈希时可能长期阻塞在 Plan 9 RPC | 保留脚本已生成的 `SHA256SUMS`；在 Windows 管理员 PowerShell 中用 `Get-FileHash` 独立核对所有项。任何一项不符都不得启动验收，也不得标成打包通过 |

@@ -1,0 +1,153 @@
+#pragma once
+
+#include "CliOptions.h"
+#include "Protocol.h"
+
+struct StreamMetadata
+{
+    std::string codec;
+    uint32_t width{};
+    uint32_t height{};
+    uint32_t densityDpi{};
+    uint32_t fps{};
+    uint64_t guestMonotonicUs{};
+    int64_t hostMonotonicUsOffset{};
+};
+
+struct VideoFrame
+{
+    uint64_t presentationTimeUs{};
+    uint32_t codecFlags{};
+    uint32_t geometryVersion{};
+    uint64_t receivedAt{};
+    std::vector<uint8_t> bytes;
+};
+
+struct PerformanceCounters
+{
+    std::atomic<uint64_t> framesReceived{};
+    std::atomic<uint64_t> framesDecoded{};
+    std::atomic<uint64_t> framesPresented{};
+    std::atomic<uint64_t> framesDropped{};
+    std::atomic<bool> hardwareDecode{};
+    std::mutex latencyMutex;
+    std::vector<double> endToEndLatencyMs;
+    std::vector<double> decodePresentLatencyMs;
+    std::vector<uint64_t> receiveTimestampUs;
+    std::vector<uint64_t> decodeStartTimestampUs;
+    std::vector<uint64_t> presentTimestampUs;
+    std::vector<uint64_t> presentationTimeUs;
+};
+
+class D3DRenderer
+{
+public:
+    D3DRenderer(
+        winrt::Microsoft::UI::Xaml::Controls::SwapChainPanel const& panel,
+        uint32_t width,
+        uint32_t height);
+    ~D3DRenderer();
+
+    ID3D11Device* Device() const noexcept { return m_device.get(); }
+    ID3D11DeviceContext* Context() const noexcept { return m_context.get(); }
+    ID3D11VideoDevice* VideoDevice() const noexcept { return m_videoDevice.get(); }
+    ID3D11VideoContext* VideoContext() const noexcept { return m_videoContext.get(); }
+    bool Present(
+        ID3D11Texture2D* texture,
+        uint32_t subresource,
+        const std::filesystem::path& screenshotPath);
+    void Resize(uint32_t width, uint32_t height);
+
+private:
+    winrt::Microsoft::UI::Xaml::Controls::SwapChainPanel m_panel;
+    uint32_t m_width{};
+    uint32_t m_height{};
+    winrt::com_ptr<ID3D11Device> m_device;
+    winrt::com_ptr<ID3D11DeviceContext> m_context;
+    winrt::com_ptr<ID3D11VideoDevice> m_videoDevice;
+    winrt::com_ptr<ID3D11VideoContext> m_videoContext;
+    winrt::com_ptr<ID3D11VideoProcessor> m_videoProcessor;
+    winrt::com_ptr<ID3D11VideoProcessorEnumerator> m_videoEnumerator;
+    winrt::com_ptr<IDXGIFactory2> m_factory;
+    winrt::com_ptr<IDXGISwapChain1> m_swapChain;
+
+    void CreateDevice();
+    void CreateSwapChain();
+    void CreateVideoProcessor();
+};
+
+class HardwareDecoder
+{
+public:
+    HardwareDecoder(
+        D3DRenderer& renderer,
+        const StreamMetadata& metadata,
+        std::filesystem::path screenshotPath,
+        std::atomic<bool>& stopping);
+    ~HardwareDecoder();
+    void Cancel();
+    void DecodeAndPresent(const VideoFrame& frame, PerformanceCounters& counters, int64_t hostGuestOffsetUs);
+
+private:
+    D3DRenderer& m_renderer;
+    StreamMetadata m_metadata;
+    winrt::com_ptr<IMFDXGIDeviceManager> m_dxgiManager;
+    winrt::com_ptr<IMFTransform> m_transform;
+    winrt::com_ptr<IMFMediaEventGenerator> m_events;
+    winrt::com_ptr<ID3D11Texture2D> m_outputTexture;
+    winrt::com_ptr<IMFMediaBuffer> m_outputBuffer;
+    winrt::com_ptr<IMFSample> m_outputSample;
+    std::filesystem::path m_screenshotPath;
+    std::atomic<bool>& m_stopping;
+    UINT m_dxgiToken = 0;
+    bool m_async = false;
+    bool m_providesSamples = false;
+    int m_debugInputCount = 0;
+    int m_debugOutputCount = 0;
+
+    void CreateDecoder();
+    void CreateOutputSample();
+    int ProcessPendingOutputs(
+        const VideoFrame& frame,
+        PerformanceCounters& counters,
+        int64_t hostGuestOffsetUs,
+        uint64_t decodeStartedQpc);
+};
+
+class VideoPipeline
+{
+public:
+    VideoPipeline(
+        const CliOptions& options,
+        std::string sessionId,
+        winrt::Microsoft::UI::Xaml::Controls::SwapChainPanel const& panel,
+        PerformanceCounters& counters);
+    ~VideoPipeline();
+
+    StreamMetadata Start();
+    bool WaitForFirstFrame(std::chrono::seconds timeout);
+    void BeginBenchmark();
+    bool WaitForFrames(std::chrono::seconds duration);
+    bool ScreenshotSaved() const noexcept;
+    void Stop();
+
+private:
+    static constexpr size_t kFrameQueueLimit = 16;
+    CliOptions m_options;
+    std::string m_sessionId;
+    winrt::Microsoft::UI::Xaml::Controls::SwapChainPanel m_panel;
+    PerformanceCounters& m_counters;
+    std::atomic<bool> m_stopping{};
+    std::atomic<bool> m_stopped{};
+    std::atomic<bool> m_ready{};
+    std::mutex m_queueMutex;
+    std::condition_variable m_queueCondition;
+    std::deque<VideoFrame> m_queue;
+    StreamMetadata m_metadata;
+    std::unique_ptr<D3DRenderer> m_renderer;
+    std::unique_ptr<HardwareDecoder> m_decoder;
+    std::mutex m_networkStreamMutex;
+    std::unique_ptr<HyperVStream> m_networkStream;
+    std::thread m_networkThread;
+    std::thread m_decodeThread;
+};
