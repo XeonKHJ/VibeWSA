@@ -19,12 +19,12 @@ using Windows::Graphics::SizeInt32;
 
 namespace
 {
-[[noreturn]] void ExitC3Application(int code)
+std::atomic<int> g_c3ExitCode{};
+
+void ExitC3Application(int code)
 {
+    g_c3ExitCode.store(code, std::memory_order_release);
     std::cout << "exit_code=" << code << '\n';
-    std::cout.flush();
-    std::cerr.flush();
-    ::ExitProcess(static_cast<UINT>(code));
 }
 
 uint32_t AndroidKeyCode(Windows::System::VirtualKey key)
@@ -96,6 +96,7 @@ struct WindowRuntime
     std::atomic<uint32_t> height{};
     std::atomic<uint32_t> densityDpi{};
     std::atomic<uint32_t> geometryVersion{};
+    std::atomic<uint64_t> queuedGeometryKey{};
     std::atomic<bool> remoteOpen{};
     std::atomic<bool> videoReady{};
     std::atomic<bool> geometryTransition{};
@@ -686,6 +687,7 @@ void C3Application::StartStatisticsTimer()
             std::this_thread::sleep_for(std::chrono::seconds(1));
             for (const auto& runtime : m_windows)
             {
+                QueueGeometry(*runtime);
                 std::vector<double> endToEnd;
                 {
                     std::lock_guard lock(runtime->counters.latencyMutex);
@@ -718,7 +720,7 @@ void C3Application::StartStatisticsTimer()
                        << (runtime->counters.hardwareDecode.load() ? "true" : "false");
                 std::cout << "c3_performance " << stream.str() << '\n';
                 runtime->dispatcher.TryEnqueue(
-                    [runtime, text = to_hstring(stream.str())] {
+                    [this, runtime, text = to_hstring(stream.str())] {
                         if (runtime->statistics && !runtime->closed.load())
                         {
                             runtime->statistics.Text(text);
@@ -732,12 +734,15 @@ void C3Application::StartStatisticsTimer()
 void C3Application::StartVideoOnUi(WindowRuntime& runtime)
 {
     RunOnUi([this, &runtime] {
+        const auto output = GetHostOutputSize(runtime.hwnd);
         runtime.video = std::make_unique<VideoPipeline>(
             runtime.options,
             m_sessionId,
             runtime.windowId,
             runtime.geometryVersion.load(std::memory_order_acquire),
             runtime.panel,
+            output.width,
+            output.height,
             runtime.counters);
         const auto metadata = runtime.video->Start();
         runtime.displayId.store(metadata.displayId);
@@ -754,6 +759,7 @@ void C3Application::RestartVideo(WindowRuntime& runtime)
     RunOnUi([this, &runtime] {
         try
         {
+            const auto output = GetHostOutputSize(runtime.hwnd);
             StopVideoOnUi(runtime);
             runtime.video = std::make_unique<VideoPipeline>(
                 runtime.options,
@@ -761,6 +767,8 @@ void C3Application::RestartVideo(WindowRuntime& runtime)
                 runtime.windowId,
                 runtime.geometryVersion.load(std::memory_order_acquire),
                 runtime.panel,
+                output.width,
+                output.height,
                 runtime.counters);
             const auto metadata = runtime.video->Start();
             if (metadata.geometryVersion
@@ -771,7 +779,7 @@ void C3Application::RestartVideo(WindowRuntime& runtime)
             runtime.width.store(metadata.width);
             runtime.height.store(metadata.height);
             runtime.densityDpi.store(metadata.densityDpi);
-            if (!runtime.video->WaitForFirstFrame(std::chrono::seconds(30)))
+            if (!runtime.video->WaitForFirstFrame(std::chrono::seconds(90)))
             {
                 throw std::runtime_error(
                     "restarted stream did not present a frame for window "
@@ -820,22 +828,25 @@ void C3Application::QueueControl(std::function<void()> action)
 
 void C3Application::QueueGeometry(WindowRuntime& runtime)
 {
-    if (!runtime.appWindow || runtime.closed.load(std::memory_order_acquire))
+    if (!runtime.hwnd
+        || runtime.closed.load(std::memory_order_acquire)
+        || runtime.geometryTransition.load(std::memory_order_acquire))
     {
         return;
     }
-    const auto client = runtime.appWindow.ClientSize();
-    if (client.Width < 64 || client.Height < 64)
+    HostOutputSize client{};
+    try
     {
-        return;
+        client = GetHostOutputSize(runtime.hwnd, false);
     }
-    if (static_cast<uint64_t>(client.Width) * client.Height > 4ULL * 1024 * 1024)
+    catch (const std::exception& error)
     {
         ReportError(
-            runtime,
-            "client area exceeds the 4M-pixel bridge limit: "
-                + std::to_string(client.Width) + "x" + std::to_string(client.Height));
-        m_geometryFailures.fetch_add(1, std::memory_order_relaxed);
+            runtime, std::string("cannot read client geometry: ") + error.what());
+        return;
+    }
+    if (client.width < 64 || client.height < 64)
+    {
         return;
     }
     const uint32_t hostDpi = std::max<UINT>(96, ::GetDpiForWindow(runtime.hwnd));
@@ -847,13 +858,31 @@ void C3Application::QueueGeometry(WindowRuntime& runtime)
                 / runtime.baseWindowsDpi)),
         72,
         640);
-    const auto width =
-        static_cast<uint32_t>(client.Width / 16 * 16);
-    const auto height =
-        static_cast<uint32_t>(client.Height / 16 * 16);
+    const auto fitted = FitDisplaySize(
+        static_cast<int32_t>(client.width),
+        static_cast<int32_t>(client.height));
+    const auto width = fitted.width;
+    const auto height = fitted.height;
     if (width == runtime.width.load(std::memory_order_acquire)
         && height == runtime.height.load(std::memory_order_acquire)
         && density == runtime.densityDpi.load(std::memory_order_acquire))
+    {
+        return;
+    }
+    const uint64_t geometryKey =
+        ((static_cast<uint64_t>(width) << 16)
+            | height) << 16
+        | density;
+    auto queuedKey =
+        runtime.queuedGeometryKey.load(std::memory_order_acquire);
+    while (queuedKey != geometryKey
+        && !runtime.queuedGeometryKey.compare_exchange_weak(
+            queuedKey, geometryKey,
+            std::memory_order_acq_rel,
+            std::memory_order_acquire))
+    {
+    }
+    if (queuedKey == geometryKey)
     {
         return;
     }
@@ -1650,7 +1679,10 @@ void C3Application::Finalize(int exitCode)
             std::cerr << "finalize error: " << error.what() << '\n';
             exitCode = 1;
         }
-        ExitC3Application(exitCode);
+        RunOnUi([exitCode] {
+            ExitC3Application(exitCode);
+            Application::Current().Exit();
+        });
     }).detach();
 }
 
@@ -1662,10 +1694,11 @@ bool C3Application::AllWindowsClosed() const
 }
 }
 
-void RunC3Application(const CliOptions& options)
+int RunC3Application(const CliOptions& options)
 {
     const auto copied = options;
     Application::Start([copied](auto&&) {
         make<C3Application>(copied);
     });
+    return g_c3ExitCode.load(std::memory_order_acquire);
 }

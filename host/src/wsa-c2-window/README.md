@@ -72,12 +72,24 @@ virtual-display geometry update; the encoder, video stream and MFT are replaced
 at the new geometry version instead of stretching the old pixels. The initial
 client starts from `--width`/`--height`, but the first stable XAML layout is
 authoritative when Windows clamps the window to the available working area.
-Later sizes are rounded down to a 16-pixel encoder boundary. On scaled Windows
-displays, Win32 physical window pixels differ from WinUI effective pixels;
-Android still uses the reported effective-pixel geometry.
-The replacement D3D/MFT objects are still created on the UI thread, but first-frame
-and two-second stream-health waits run off-thread so the HWND remains responsive
-during codec generation replacement.
+Later guest sizes are aspect-preserving, rounded down to a 16-pixel encoder
+boundary, limited to 2560 pixels per side and 4,194,304 total pixels. The 2560
+limit matches the current AOSP software AVC encoder: 2720- and 2800-wide
+geometry was rejected by the guest. On scaled Windows displays, Win32 reports
+the physical HWND client and the swapchain uses that size; Android may use the
+smaller fitted source geometry. A raw HWND poll once per second backs up
+AppWindow/XAML events, including missed maximize transitions, and duplicate
+requests are coalesced until the physical target changes.
+The replacement D3D/MFT objects are created and destroyed on the UI thread, but
+C2 stops/joins the old pipeline and waits for the first frame (up to 90 seconds)
+and two-second stream health on the control thread, so the HWND remains
+responsive during codec generation replacement.
+The process opts into Per-Monitor V2 DPI awareness. SwapChain backbuffers use the
+physical Win32 client size, while the decoder consumes the 16-aligned guest stream;
+the D3D video processor sets complete source, destination and output rectangles
+so DPI scaling and resize rounding do not leave black right/bottom bands. Diagnostic
+screenshots are copied from the backbuffer before `Present`, after 16 frames of the
+current pipeline generation, to avoid flip-chain and stale-generation false blacks.
 
 Pointer drag moves use a coalescing input queue: consecutive `move` events retain
 only the latest position, while `down`, `up`, `cancel`, keyboard and focus events

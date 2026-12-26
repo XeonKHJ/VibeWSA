@@ -41,13 +41,23 @@ struct PerformanceCounters
     std::vector<uint64_t> presentationTimeUs;
 };
 
+struct HostOutputSize
+{
+    uint32_t width{};
+    uint32_t height{};
+};
+
+HostOutputSize GetHostOutputSize(HWND hwnd, bool log = true);
+
 class D3DRenderer
 {
 public:
     D3DRenderer(
         winrt::Microsoft::UI::Xaml::Controls::SwapChainPanel const& panel,
-        uint32_t width,
-        uint32_t height);
+        uint32_t sourceWidth,
+        uint32_t sourceHeight,
+        uint32_t outputWidth,
+        uint32_t outputHeight);
     ~D3DRenderer();
 
     ID3D11Device* Device() const noexcept { return m_device.get(); }
@@ -58,12 +68,18 @@ public:
         ID3D11Texture2D* texture,
         uint32_t subresource,
         const std::filesystem::path& screenshotPath);
-    void Resize(uint32_t width, uint32_t height);
+    void Resize(
+        uint32_t sourceWidth,
+        uint32_t sourceHeight,
+        uint32_t outputWidth,
+        uint32_t outputHeight);
 
 private:
     winrt::Microsoft::UI::Xaml::Controls::SwapChainPanel m_panel;
-    uint32_t m_width{};
-    uint32_t m_height{};
+    uint32_t m_sourceWidth{};
+    uint32_t m_sourceHeight{};
+    uint32_t m_outputWidth{};
+    uint32_t m_outputHeight{};
     winrt::com_ptr<ID3D11Device> m_device;
     winrt::com_ptr<ID3D11DeviceContext> m_context;
     winrt::com_ptr<ID3D11VideoDevice> m_videoDevice;
@@ -101,6 +117,7 @@ private:
     winrt::com_ptr<IMFSample> m_outputSample;
     std::filesystem::path m_screenshotPath;
     std::atomic<bool>& m_stopping;
+    uint32_t m_presentedFrames{};
     UINT m_dxgiToken = 0;
     bool m_async = false;
     bool m_providesSamples = false;
@@ -125,6 +142,8 @@ public:
         uint32_t windowId,
         uint32_t expectedGeometryVersion,
         winrt::Microsoft::UI::Xaml::Controls::SwapChainPanel const& panel,
+        uint32_t outputWidth,
+        uint32_t outputHeight,
         PerformanceCounters& counters);
     ~VideoPipeline();
 
@@ -141,6 +160,8 @@ private:
     std::string m_sessionId;
     uint32_t m_windowId{};
     uint32_t m_expectedGeometryVersion{};
+    uint32_t m_outputWidth{};
+    uint32_t m_outputHeight{};
     uint64_t m_presentedAtStart{};
     winrt::Microsoft::UI::Xaml::Controls::SwapChainPanel m_panel;
     PerformanceCounters& m_counters;

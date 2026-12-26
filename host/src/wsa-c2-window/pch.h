@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -39,6 +40,10 @@
 #include <windows.h>
 #include <wincodec.h>
 #include <shellapi.h>
+#include <shellscalingapi.h>
+#ifdef GetCurrentTime
+#undef GetCurrentTime
+#endif
 #include <bcrypt.h>
 #include <d3d11_4.h>
 #include <d3d11.h>

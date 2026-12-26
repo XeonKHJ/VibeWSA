@@ -29,7 +29,6 @@ void ExitApplication(int code)
 {
     g_exitCode.store(code, std::memory_order_release);
     std::cout << "exit_code=" << code << '\n';
-    ::ExitProcess(static_cast<UINT>(code));
 }
 
 uint32_t AndroidKeyCode(Windows::System::VirtualKey key)
@@ -120,6 +119,7 @@ struct C2Application : ApplicationT<C2Application>
     std::atomic<uint32_t> m_height{};
     std::atomic<uint32_t> m_densityDpi{};
     std::atomic<bool> m_geometryTransition{};
+    std::atomic<uint64_t> m_queuedGeometryKey{};
     std::atomic<uint64_t> m_geometryRequestToken{};
     bool m_geometryEventsArmed{};
     bool m_sessionStarted{};
@@ -224,7 +224,7 @@ struct C2Application : ApplicationT<C2Application>
                         }
                         if (g_options.acceptance)
                         {
-                            ExitApplication(1);
+                            Finalize(true, 1);
                         }
                     }
                     catch (const std::exception& error)
@@ -362,20 +362,24 @@ struct C2Application : ApplicationT<C2Application>
 
     void QueueGeometry()
     {
-        if (!m_appWindow || m_closing.load(std::memory_order_acquire))
+        if (!m_hwnd
+            || m_closing.load(std::memory_order_acquire))
         {
             return;
         }
-        const auto client = m_appWindow.ClientSize();
-        if (client.Width < 64 || client.Height < 64)
+        HostOutputSize client{};
+        try
         {
+            client = GetHostOutputSize(
+                reinterpret_cast<HWND>(m_hwnd), false);
+        }
+        catch (const std::exception& error)
+        {
+            ReportError(std::string("cannot read client geometry: ") + error.what());
             return;
         }
-        if (static_cast<uint64_t>(client.Width) * client.Height > 4ULL * 1024 * 1024)
+        if (client.width < 64 || client.height < 64)
         {
-            ReportError(
-                "client area exceeds the 4M-pixel bridge limit: "
-                    + std::to_string(client.Width) + "x" + std::to_string(client.Height));
             return;
         }
         const uint32_t hostDpi =
@@ -388,11 +392,34 @@ struct C2Application : ApplicationT<C2Application>
                     / m_baseWindowsDpi)),
             72,
             640);
-        const auto width = static_cast<uint32_t>(client.Width / 16 * 16);
-        const auto height = static_cast<uint32_t>(client.Height / 16 * 16);
+        const auto fitted = FitDisplaySize(
+            static_cast<int32_t>(client.width),
+            static_cast<int32_t>(client.height));
+        const auto width = fitted.width;
+        const auto height = fitted.height;
+        if (m_geometryTransition.load(std::memory_order_acquire))
+        {
+            return;
+        }
         if (width == m_width.load(std::memory_order_acquire)
             && height == m_height.load(std::memory_order_acquire)
             && density == m_densityDpi.load(std::memory_order_acquire))
+        {
+            return;
+        }
+        const uint64_t geometryKey =
+            ((static_cast<uint64_t>(width) << 16)
+                | height) << 16
+            | density;
+        auto queuedKey = m_queuedGeometryKey.load(std::memory_order_acquire);
+        while (queuedKey != geometryKey
+            && !m_queuedGeometryKey.compare_exchange_weak(
+                queuedKey, geometryKey,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire))
+        {
+        }
+        if (queuedKey == geometryKey)
         {
             return;
         }
@@ -492,18 +519,31 @@ struct C2Application : ApplicationT<C2Application>
 
     void RestartVideo()
     {
+        std::shared_ptr<VideoPipeline> previous;
         std::shared_ptr<VideoPipeline> pipeline;
         StreamMetadata metadata;
         try
         {
-            RunOnUi([this, &pipeline, &metadata] {
-                StopVideoForGeometry();
+            RunOnUi([this, &previous] {
+                m_videoReady.store(false, std::memory_order_release);
+                previous = m_video;
+            });
+            if (previous)
+            {
+                previous->Stop();
+            }
+            RunOnUi([this, &previous, &pipeline, &metadata] {
+                const auto output = GetHostOutputSize(reinterpret_cast<HWND>(m_hwnd));
+                m_video.reset();
+                previous.reset();
                 pipeline = std::make_shared<VideoPipeline>(
                     g_options,
                     m_sessionId,
                     kWindowId,
                     g_geometryVersion.load(std::memory_order_acquire),
                     m_panel,
+                    output.width,
+                    output.height,
                     m_counters);
                 m_video = pipeline;
                 metadata = pipeline->Start();
@@ -514,7 +554,7 @@ struct C2Application : ApplicationT<C2Application>
                         "restarted stream returned a stale geometry version");
                 }
             });
-            if (!pipeline->WaitForFirstFrame(std::chrono::seconds(30)))
+            if (!pipeline->WaitForFirstFrame(std::chrono::seconds(90)))
             {
                 throw std::runtime_error(
                     "restarted stream did not present a frame");
@@ -531,21 +571,23 @@ struct C2Application : ApplicationT<C2Application>
         }
         catch (...)
         {
-            RunOnUi([this, &pipeline] {
-                StopVideoForGeometry();
+            if (pipeline)
+            {
+                pipeline->Stop();
+            }
+            RunOnUi([this, &previous, &pipeline] {
+                if (previous && m_video == previous)
+                {
+                    m_video.reset();
+                }
+                if (pipeline && m_video == pipeline)
+                {
+                    m_video.reset();
+                }
+                previous.reset();
                 pipeline.reset();
             });
             throw;
-        }
-    }
-
-    void StopVideoForGeometry()
-    {
-        m_videoReady.store(false, std::memory_order_release);
-        if (m_video)
-        {
-            m_video->Stop();
-            m_video.reset();
         }
     }
 
@@ -626,12 +668,16 @@ struct C2Application : ApplicationT<C2Application>
                 m_dispatcher.TryEnqueue([this, promise = std::move(initialized)]() mutable {
                     try
                     {
+                        const auto output =
+                            GetHostOutputSize(reinterpret_cast<HWND>(m_hwnd));
                         m_video = std::make_shared<VideoPipeline>(
                             g_options,
                             m_sessionId,
                             kWindowId,
                             g_geometryVersion.load(std::memory_order_acquire),
                             m_panel,
+                            output.width,
+                            output.height,
                             m_counters);
                         m_video->Start();
                         m_videoReady.store(true, std::memory_order_release);
@@ -692,14 +738,7 @@ struct C2Application : ApplicationT<C2Application>
                 }
                 if (g_options.acceptance)
                 {
-                    try
-                    {
-                        Finalize(true, 1);
-                    }
-                    catch (...)
-                    {
-                        ExitApplication(1);
-                    }
+                    Finalize(true, 1);
                 }
             }
             catch (...)
@@ -707,7 +746,7 @@ struct C2Application : ApplicationT<C2Application>
                 std::cerr << "session error: unknown exception\n";
                 if (g_options.acceptance)
                 {
-                    ExitApplication(1);
+                    Finalize(true, 1);
                 }
             }
         });
@@ -720,6 +759,7 @@ struct C2Application : ApplicationT<C2Application>
             while (!m_closing.load(std::memory_order_acquire))
             {
                 std::this_thread::sleep_for(std::chrono::seconds(1));
+                QueueGeometry();
                 std::vector<double> endToEnd;
                 std::vector<double> decodePresent;
                 {
@@ -895,10 +935,10 @@ struct C2Application : ApplicationT<C2Application>
             check("drop_rate", dropRate <= 0.05);
             check("end_to_end_p95", !latency.empty() && endToEndP95 <= 150.0);
             check("screenshot", m_video->ScreenshotSaved());
+            StopVideo();
             const auto close = m_control->CloseWindow(kWindowId);
             m_windowCloseAttempted.store(true, std::memory_order_release);
             check("close", close.GetNamedBoolean(L"taskRemoved"));
-            StopVideo();
             m_acceptancePassed.store(passed, std::memory_order_release);
             std::error_code screenshotError;
             const auto screenshotSize =
@@ -1147,21 +1187,21 @@ struct C2Application : ApplicationT<C2Application>
             {
                 if (!acceptance)
                 {
+                    StopVideo();
                     if (m_controlReady.load(std::memory_order_acquire) &&
                         !m_windowCloseAttempted.exchange(true, std::memory_order_acq_rel))
                     {
                         m_control->CloseWindow(kWindowId);
                     }
-                    StopVideo();
                 }
                 else if (!m_acceptancePassed.load(std::memory_order_acquire))
                 {
+                    StopVideo();
                     if (m_controlReady.load(std::memory_order_acquire) &&
                         !m_windowCloseAttempted.exchange(true, std::memory_order_acq_rel))
                     {
                         m_control->CloseWindow(kWindowId);
                     }
-                    StopVideo();
                 }
             }
             catch (const std::exception& error)
@@ -1169,7 +1209,10 @@ struct C2Application : ApplicationT<C2Application>
                 std::cerr << "close error: " << error.what() << '\n';
                 exitCode = 1;
             }
-            ExitApplication(exitCode);
+            RunOnUi([exitCode] {
+                ExitApplication(exitCode);
+                Application::Current().Exit();
+            });
         }).detach();
     }
 };
@@ -1179,6 +1222,12 @@ int wmain(int argc, wchar_t** argv)
 {
     std::cout << std::unitbuf;
     std::cerr << std::unitbuf;
+    if (!::SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+    {
+        std::cerr << "SetProcessDpiAwarenessContext failed: "
+                  << ::GetLastError() << '\n';
+        return 1;
+    }
     std::set_terminate([] {
         try
         {
@@ -1224,8 +1273,7 @@ int wmain(int argc, wchar_t** argv)
     {
         if (g_options.IsC3())
         {
-            RunC3Application(g_options);
-            return g_exitCode.load(std::memory_order_acquire);
+            return RunC3Application(g_options);
         }
         Application::Start([](auto&&) {
             make<C2Application>();

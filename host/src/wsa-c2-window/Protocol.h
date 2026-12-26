@@ -19,6 +19,14 @@ constexpr uint32_t kVideoPort = 0x5754;
 constexpr uint32_t kMaxJson = 64 * 1024;
 constexpr uint32_t kMaxData = 1024 * 1024;
 
+struct DisplaySize
+{
+    uint32_t width{};
+    uint32_t height{};
+};
+
+DisplaySize FitDisplaySize(int32_t width, int32_t height);
+
 struct WireFrame
 {
     uint16_t type{};

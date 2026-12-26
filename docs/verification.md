@@ -23,6 +23,8 @@
 
 **2026-12-27 原生 resize 跟进通过：** 同一单 HWND 验证 `720x1280 -> 896x704 -> 2560x1360 -> 896x704`；小工作区额外验证 `720x880 -> 656x512 -> 1440x816 -> 656x512 -> 896x704`。Android `displayId` 保持 2，geometry version 随代递增，每代获得新 StreamHello/首帧。codec replacement 等待移出 UI thread 后，在 transition 中第二次 HWND move 约 `4.1 ms` 返回且进程始终 `Responding=True`。跟进 C2 run 的 click/text/close、frame-rate 与 drop-rate 通过；软件编码器 warm-up 仍让 P95 波动，最新一次为 `175.417 ms`，超过固定性能门槛，因此不覆盖原有 30.9 fps / P95 27.194 ms 的完整 C2 基线。
 
+**高 DPI 无黑边检查：** 144-DPI 显示器上进程必须为 Per-Monitor V2。guest `1344x1056` resize 时 physical swapchain 是 `1346x1059`；最大化可把 guest/source 按比例限制为 `2560x1360`，而 physical swapchain 必须继续填满 `3840x2054`，restore 再返回 v2 尺寸。source、destination、output rect 都以当前真实 D3D 纹理/物理背缓冲为边界。以现有 `--screenshot` 在 `Present` 前、每代至少 16 帧后保存四张稳定 PNG，逐边采样必须有 Android 背景覆盖，连续暗边不超过 16 px（最终实测为 0 px，左右/上下 32 px 暗像素均为 0%）。只改 swapchain 大小而不改变 guest geometry、依赖已失效 flip buffer 的截图、或只给黑边换背景色，均视为失败。
+
 ## C3：双窗口验收
 
 1. 打开一个响应式 APK 和一个锁竖屏 APK。记录 HWND 与两个不同 `displayId` 的映射。输入不同字符串，验证只有当前获得焦点的应用收到对应输入。

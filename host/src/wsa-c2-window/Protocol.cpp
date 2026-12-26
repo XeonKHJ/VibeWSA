@@ -5,6 +5,40 @@
 using winrt::Windows::Data::Json::JsonObject;
 using winrt::Windows::Data::Json::JsonValue;
 
+DisplaySize FitDisplaySize(int32_t width, int32_t height)
+{
+    constexpr uint32_t minimum = 64;
+    constexpr uint32_t maximum = 2560;
+    constexpr uint64_t maximumPixels = 4ULL * 1024 * 1024;
+    width = std::max<int32_t>(width, static_cast<int32_t>(minimum));
+    height = std::max<int32_t>(height, static_cast<int32_t>(minimum));
+    const double scale = std::min({
+        1.0,
+        static_cast<double>(maximum) / width,
+        static_cast<double>(maximum) / height,
+        std::sqrt(
+            static_cast<double>(maximumPixels)
+            / static_cast<double>(static_cast<uint64_t>(width) * height)) });
+    auto alignedWidth = static_cast<uint32_t>(
+        std::floor(static_cast<double>(width) * scale / 16.0) * 16.0);
+    auto alignedHeight = static_cast<uint32_t>(
+        std::floor(static_cast<double>(height) * scale / 16.0) * 16.0);
+    alignedWidth = std::clamp(alignedWidth, minimum, maximum);
+    alignedHeight = std::clamp(alignedHeight, minimum, maximum);
+    while (static_cast<uint64_t>(alignedWidth) * alignedHeight > maximumPixels)
+    {
+        if (alignedWidth >= alignedHeight && alignedWidth > minimum)
+        {
+            alignedWidth -= 16;
+        }
+        else
+        {
+            alignedHeight -= 16;
+        }
+    }
+    return DisplaySize{alignedWidth, alignedHeight};
+}
+
 namespace
 {
 std::wstring ErrorText(int error)

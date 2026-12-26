@@ -84,8 +84,67 @@ void AddCounterLatency(
 }
 }
 
-D3DRenderer::D3DRenderer(SwapChainPanel const& panel, uint32_t width, uint32_t height) :
-    m_panel(panel), m_width(width), m_height(height)
+HostOutputSize GetHostOutputSize(HWND hwnd, bool log)
+{
+    RECT client{};
+    if (!::GetClientRect(hwnd, &client))
+    {
+        check_hresult(HRESULT_FROM_WIN32(::GetLastError()));
+    }
+    const auto monitor = ::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    UINT monitorDpiX = USER_DEFAULT_SCREEN_DPI;
+    UINT monitorDpiY = USER_DEFAULT_SCREEN_DPI;
+    if (monitor)
+    {
+        check_hresult(::GetDpiForMonitor(
+            monitor, MDT_EFFECTIVE_DPI, &monitorDpiX, &monitorDpiY));
+    }
+    const auto awareness =
+        ::GetAwarenessFromDpiAwarenessContext(::GetThreadDpiAwarenessContext());
+    const double scaleX =
+        awareness == DPI_AWARENESS_PER_MONITOR_AWARE
+            ? 1.0
+            : static_cast<double>(monitorDpiX) / USER_DEFAULT_SCREEN_DPI;
+    const double scaleY =
+        awareness == DPI_AWARENESS_PER_MONITOR_AWARE
+            ? 1.0
+            : static_cast<double>(monitorDpiY) / USER_DEFAULT_SCREEN_DPI;
+    const auto logicalWidth =
+        static_cast<uint32_t>(std::max<LONG>(client.right - client.left, 1));
+    const auto logicalHeight =
+        static_cast<uint32_t>(std::max<LONG>(client.bottom - client.top, 1));
+    const HostOutputSize output{
+        .width = std::max(
+            1u,
+            static_cast<uint32_t>(std::lround(logicalWidth * scaleX))),
+        .height = std::max(
+            1u,
+            static_cast<uint32_t>(std::lround(logicalHeight * scaleY))) };
+    if (log)
+    {
+        std::cout << "host_output client_logical="
+                  << logicalWidth << "x" << logicalHeight
+                  << " monitor_dpi=" << monitorDpiX << "x" << monitorDpiY
+                  << " awareness=" << static_cast<int>(awareness)
+                  << " physical=" << output.width << "x" << output.height
+                  << '\n';
+    }
+    return HostOutputSize{
+        .width = output.width,
+        .height = output.height };
+}
+
+D3DRenderer::D3DRenderer(
+    SwapChainPanel const& panel,
+    uint32_t sourceWidth,
+    uint32_t sourceHeight,
+    uint32_t outputWidth,
+    uint32_t outputHeight) :
+    m_panel(panel),
+    m_sourceWidth(sourceWidth),
+    m_sourceHeight(sourceHeight),
+    m_outputWidth(std::max(outputWidth, 1u)),
+    m_outputHeight(std::max(outputHeight, 1u))
 {
     CreateDevice();
     CreateSwapChain();
@@ -136,8 +195,8 @@ void D3DRenderer::CreateSwapChain()
     check_hresult(adapter->GetParent(IID_PPV_ARGS(m_factory.put())));
 
     DXGI_SWAP_CHAIN_DESC1 desc{};
-    desc.Width = m_width;
-    desc.Height = m_height;
+    desc.Width = m_outputWidth;
+    desc.Height = m_outputHeight;
     desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     desc.SampleDesc.Count = 1;
     desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
@@ -154,28 +213,38 @@ void D3DRenderer::CreateVideoProcessor()
     desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
     desc.InputFrameRate.Numerator = 60;
     desc.InputFrameRate.Denominator = 1;
-    desc.InputWidth = m_width;
-    desc.InputHeight = m_height;
+    desc.InputWidth = m_sourceWidth;
+    desc.InputHeight = m_sourceHeight;
     desc.OutputFrameRate.Numerator = 60;
     desc.OutputFrameRate.Denominator = 1;
-    desc.OutputWidth = m_width;
-    desc.OutputHeight = m_height;
+    desc.OutputWidth = m_outputWidth;
+    desc.OutputHeight = m_outputHeight;
     desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
     check_hresult(m_videoDevice->CreateVideoProcessorEnumerator(&desc, m_videoEnumerator.put()));
     check_hresult(m_videoDevice->CreateVideoProcessor(m_videoEnumerator.get(), 0, m_videoProcessor.put()));
 }
 
-void D3DRenderer::Resize(uint32_t width, uint32_t height)
+void D3DRenderer::Resize(
+    uint32_t sourceWidth,
+    uint32_t sourceHeight,
+    uint32_t outputWidth,
+    uint32_t outputHeight)
 {
-    width = std::max(width, 1u);
-    height = std::max(height, 1u);
-    if (m_width == width && m_height == height)
+    sourceWidth = std::max(sourceWidth, 1u);
+    sourceHeight = std::max(sourceHeight, 1u);
+    outputWidth = std::max(outputWidth, 1u);
+    outputHeight = std::max(outputHeight, 1u);
+    if (m_sourceWidth == sourceWidth && m_sourceHeight == sourceHeight
+        && m_outputWidth == outputWidth && m_outputHeight == outputHeight)
     {
         return;
     }
-    m_width = width;
-    m_height = height;
-    check_hresult(m_swapChain->ResizeBuffers(2, width, height, DXGI_FORMAT_B8G8R8A8_UNORM, 0));
+    m_sourceWidth = sourceWidth;
+    m_sourceHeight = sourceHeight;
+    m_outputWidth = outputWidth;
+    m_outputHeight = outputHeight;
+    check_hresult(m_swapChain->ResizeBuffers(
+        2, outputWidth, outputHeight, DXGI_FORMAT_B8G8R8A8_UNORM, 0));
     m_videoProcessor = nullptr;
     m_videoEnumerator = nullptr;
     CreateVideoProcessor();
@@ -251,8 +320,35 @@ bool D3DRenderer::Present(
     D3D11_VIDEO_PROCESSOR_STREAM stream{};
     stream.Enable = TRUE;
     stream.pInputSurface = inputView.get();
+    D3D11_TEXTURE2D_DESC textureDesc{};
+    texture->GetDesc(&textureDesc);
+    const RECT sourceRect{
+        0,
+        0,
+        static_cast<LONG>(textureDesc.Width),
+        static_cast<LONG>(textureDesc.Height) };
+    const RECT outputRect{
+        0,
+        0,
+        static_cast<LONG>(m_outputWidth),
+        static_cast<LONG>(m_outputHeight) };
+    m_videoContext->VideoProcessorSetStreamSourceRect(
+        m_videoProcessor.get(), 0, TRUE, &sourceRect);
+    m_videoContext->VideoProcessorSetStreamDestRect(
+        m_videoProcessor.get(), 0, TRUE, &outputRect);
+    m_videoContext->VideoProcessorSetOutputTargetRect(
+        m_videoProcessor.get(), TRUE, &outputRect);
     check_hresult(m_videoContext->VideoProcessorBlt(
         m_videoProcessor.get(), outputView.get(), 0, 1, &stream));
+    if (!screenshotPath.empty())
+    {
+        if (!screenshotPath.parent_path().empty())
+        {
+            std::filesystem::create_directories(screenshotPath.parent_path());
+        }
+        m_context->Flush();
+        SavePng(backBuffer.get(), *this, screenshotPath);
+    }
     const HRESULT presented = m_swapChain->Present(0, 0);
     if (FAILED(presented) && presented != DXGI_ERROR_WAS_STILL_DRAWING)
     {
@@ -261,16 +357,6 @@ bool D3DRenderer::Present(
     if (presented == DXGI_ERROR_WAS_STILL_DRAWING)
     {
         return false;
-    }
-    if (!screenshotPath.empty() && presented != DXGI_ERROR_WAS_STILL_DRAWING)
-    {
-        if (!screenshotPath.parent_path().empty())
-        {
-            std::filesystem::create_directories(screenshotPath.parent_path());
-        }
-        m_context->Flush();
-        SavePng(backBuffer.get(), *this, screenshotPath);
-        return true;
     }
     return true;
 }
@@ -706,7 +792,7 @@ int HardwareDecoder::ProcessPendingOutputs(
         check_hresult(dxgiBuffer->GetSubresourceIndex(&subresource));
         counters.framesDecoded.fetch_add(1, std::memory_order_relaxed);
         const std::filesystem::path screenshotPath =
-            counters.framesPresented.load(std::memory_order_acquire) >= 8
+            m_presentedFrames >= 16
                 ? m_screenshotPath
                 : std::filesystem::path{};
         const bool presented = m_renderer.Present(texture.get(), subresource, screenshotPath);
@@ -719,6 +805,7 @@ int HardwareDecoder::ProcessPendingOutputs(
             counters.framesDropped.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
+        ++m_presentedFrames;
         const auto presentedQpc = QueryPerformanceNow();
         const auto receivedUs = PerformanceTimestampUs(frame.receivedAt);
         const auto presentedUs = PerformanceTimestampUs(presentedQpc);
@@ -747,11 +834,15 @@ VideoPipeline::VideoPipeline(
     uint32_t windowId,
     uint32_t expectedGeometryVersion,
     SwapChainPanel const& panel,
+    uint32_t outputWidth,
+    uint32_t outputHeight,
     PerformanceCounters& counters) :
     m_options(options),
     m_sessionId(std::move(sessionId)),
     m_windowId(windowId),
     m_expectedGeometryVersion(expectedGeometryVersion),
+    m_outputWidth(outputWidth),
+    m_outputHeight(outputHeight),
     m_presentedAtStart(counters.framesPresented.load(std::memory_order_relaxed)),
     m_panel(panel),
     m_counters(counters)
@@ -926,7 +1017,12 @@ StreamMetadata VideoPipeline::Start()
     try
     {
         auto metadata = metadataFuture.get();
-        m_renderer = std::make_unique<D3DRenderer>(m_panel, metadata.width, metadata.height);
+        m_renderer = std::make_unique<D3DRenderer>(
+            m_panel,
+            metadata.width,
+            metadata.height,
+            m_outputWidth,
+            m_outputHeight);
         m_decoder = std::make_unique<HardwareDecoder>(
             *m_renderer, metadata, m_options.screenshotPath, m_stopping);
         m_counters.hardwareDecode.store(true, std::memory_order_release);
