@@ -7,6 +7,7 @@
 using namespace winrt;
 using namespace Microsoft::UI::Dispatching;
 using namespace Microsoft::UI::Input;
+using namespace Microsoft::UI::Windowing;
 using namespace Microsoft::UI::Xaml;
 using namespace Microsoft::UI::Xaml::Controls;
 using namespace Microsoft::UI::Xaml::Input;
@@ -14,6 +15,7 @@ using namespace Microsoft::UI::Xaml::Media;
 using Windows::Data::Json::JsonObject;
 using Windows::Data::Json::JsonValue;
 using Windows::Foundation::IInspectable;
+using Windows::Graphics::SizeInt32;
 
 namespace
 {
@@ -120,6 +122,7 @@ struct C2Application : ApplicationT<C2Application>
         check_hresult(m_window.as<IWindowNative>()->get_WindowHandle(&hwnd));
         m_hwnd = reinterpret_cast<uintptr_t>(hwnd);
         m_dispatcher = m_window.DispatcherQueue();
+        const auto appWindow = m_window.AppWindow();
         m_window.Title(L"WSA Android window - C2");
         m_window.ExtendsContentIntoTitleBar(false);
         m_root = Grid();
@@ -138,6 +141,19 @@ struct C2Application : ApplicationT<C2Application>
         m_root.Children().Append(m_panel);
         m_root.Children().Append(m_statistics);
         m_window.Content(m_root);
+        const auto outer = appWindow.Size();
+        const auto client = appWindow.ClientSize();
+        appWindow.Resize(SizeInt32{
+            static_cast<int32_t>(g_options.width) + std::max<int32_t>(
+                0, outer.Width - client.Width),
+            static_cast<int32_t>(g_options.height) + std::max<int32_t>(
+                0, outer.Height - client.Height) });
+        const auto presenter = appWindow.Presenter().try_as<OverlappedPresenter>();
+        if (presenter)
+        {
+            presenter.IsResizable(false);
+            presenter.IsMaximizable(false);
+        }
         ConfigureEvents();
         StartInputWorker();
         m_window.Activate();

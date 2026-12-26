@@ -66,6 +66,13 @@ no software decode, `Image`, or `SoftwareBitmap` fallback. Input is scoped by th
 single `windowId` and normal mouse, pointer, arrow, editing, modifier, digit,
 letter, and F-key events are mapped to Android key/motion events.
 
+C2 keeps the guest geometry fixed for its lifetime. The WinUI client is
+initialized to the requested `--width`/`--height` and the presenter disables
+resize/maximize so the guest stream cannot be stretched or cropped into a
+different aspect ratio. On scaled Windows displays, Win32 physical window pixels
+are larger than the WinUI effective-pixel client; the Android view dimensions
+remain the requested values. Use C3 mode for protocol-backed resize.
+
 ## C3 two-window mode
 
 Open a second activity in the same installed APK:

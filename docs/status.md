@@ -152,7 +152,7 @@
   - `WsaBridge` 使用 `DisplayManager.createVirtualDisplay` 创建私有、可信、独立焦点显示器。显示器的 Surface 是 `MediaCodec` H.264 编码器输入；Activity 通过 `ActivityOptions.setLaunchDisplayId(displayId)` 启动，不能退回 display 0。
   - 视频与控制分开：控制继续走 `0x5753`，C2 Annex-B H.264 走 `0x5754`，`StreamHello` 校验活动 `sessionId/windowId`。帧头携带来宾单调时钟、Codec flags 和几何版本；断线重连会重发 codec config/keyframe。
   - 鼠标事件带 `displayId` 和目标应用 UID；键盘也带相同路由约束，只有 `focused=true` 的窗口接受输入。
-  - Windows 宿主是解包、自包含的 x64 **WinUI 3 Window + C++/WinRT + `SwapChainPanel` + D3D11/DXGI**。Media Foundation 选择能启用 `AVDecVideoAcceleration_H264` 的 H.264 MFT，解码输出为 D3D11 NV12 纹理，再经 D3D 视频处理器呈现；没有 `Image`、`SoftwareBitmap` 或软件解码 fallback。
+  - Windows 宿主是解包、自包含的 x64 **WinUI 3 Window + C++/WinRT + `SwapChainPanel` + D3D11/DXGI**。Media Foundation 选择能启用 `AVDecVideoAcceleration_H264` 的 H.264 MFT，解码输出为 D3D11 NV12 纹理，再经 D3D 视频处理器呈现；没有 `Image`、`SoftwareBitmap` 或软件解码 fallback。C2 固定几何的 `AppWindow` 按请求的 WinUI effective-pixel client 初始化，并禁用无协议 resize/maximize，避免 720x1280 视频流被错误拉入默认横向窗口。
 - **最终冷启动验收（真实 Hyper-V Gen 2，2026-12-26）：**
   - **[WSL]** `m WsaBridge selinux_policy`、`m WsaDexProbe`、完整 `m -j4` 通过；**[Windows]** MSVC v145 / Windows SDK 10.0.28000 / Windows App SDK 1.8.260209005 的 WinUI 3 Release x64 构建通过，0 warning。
   - **[Windows 管理员]** `wsl --shutdown` 后运行 `tools\probe-hyperv-c2.ps1 -HostWindowPath host\src\wsa-c2-window\bin\Release\x64\wsa-c2-window.exe -BootTimeoutSeconds 1800 -ObserveWithAdb -Cleanup`。
