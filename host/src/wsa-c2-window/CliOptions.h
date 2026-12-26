@@ -6,15 +6,28 @@ struct CliOptions
     std::filesystem::path apkPath;
     std::filesystem::path screenshotPath;
     std::filesystem::path h264DumpPath;
+    std::filesystem::path secondScreenshotPath;
+    std::filesystem::path secondH264DumpPath;
     std::string packageName;
     std::string activity;
+    std::string secondActivity;
     uint32_t width = 720;
     uint32_t height = 1280;
     uint32_t densityDpi = 320;
     uint32_t fps = 30;
+    uint32_t secondWidth = 600;
+    uint32_t secondHeight = 900;
+    uint32_t secondDensityDpi = 320;
+    uint32_t secondFps = 30;
     bool acceptance = false;
+    bool c3Acceptance = false;
     uint32_t durationSeconds = 10;
     uint32_t connectWaitSeconds = 15;
+
+    bool IsC3() const noexcept
+    {
+        return c3Acceptance || !secondActivity.empty();
+    }
 };
 
 CliOptions ParseCliOptions(int argc, wchar_t** argv);

@@ -88,6 +88,14 @@ CliOptions ParseCliOptions(int argc, wchar_t** argv)
         {
             result.h264DumpPath = ConsumeValue(index, argc, argv, option);
         }
+        else if (option == L"--second-screenshot")
+        {
+            result.secondScreenshotPath = ConsumeValue(index, argc, argv, option);
+        }
+        else if (option == L"--second-h264-dump")
+        {
+            result.secondH264DumpPath = ConsumeValue(index, argc, argv, option);
+        }
         else if (option == L"--package")
         {
             result.packageName = Narrow(ConsumeValue(index, argc, argv, option));
@@ -96,6 +104,10 @@ CliOptions ParseCliOptions(int argc, wchar_t** argv)
         else if (option == L"--activity")
         {
             result.activity = Narrow(ConsumeValue(index, argc, argv, option));
+        }
+        else if (option == L"--second-activity")
+        {
+            result.secondActivity = Narrow(ConsumeValue(index, argc, argv, option));
         }
         else if (option == L"--width")
         {
@@ -113,9 +125,30 @@ CliOptions ParseCliOptions(int argc, wchar_t** argv)
         {
             result.fps = ParseUInt(option, ConsumeValue(index, argc, argv, option), 1);
         }
+        else if (option == L"--second-width")
+        {
+            result.secondWidth = ParseUInt(option, ConsumeValue(index, argc, argv, option), 1);
+        }
+        else if (option == L"--second-height")
+        {
+            result.secondHeight = ParseUInt(option, ConsumeValue(index, argc, argv, option), 1);
+        }
+        else if (option == L"--second-density")
+        {
+            result.secondDensityDpi =
+                ParseUInt(option, ConsumeValue(index, argc, argv, option), 72);
+        }
+        else if (option == L"--second-fps")
+        {
+            result.secondFps = ParseUInt(option, ConsumeValue(index, argc, argv, option), 1);
+        }
         else if (option == L"--acceptance")
         {
             result.acceptance = true;
+        }
+        else if (option == L"--c3-acceptance")
+        {
+            result.c3Acceptance = true;
         }
         else if (option == L"--duration-seconds")
         {
@@ -151,6 +184,22 @@ CliOptions ParseCliOptions(int argc, wchar_t** argv)
     {
         throw std::invalid_argument("--screenshot is required in acceptance mode");
     }
+    if (result.acceptance && result.c3Acceptance)
+    {
+        throw std::invalid_argument("--acceptance and --c3-acceptance are mutually exclusive");
+    }
+    if (result.c3Acceptance && result.secondActivity.empty())
+    {
+        result.secondActivity = ".LockedActivity";
+    }
+    if (result.c3Acceptance && result.screenshotPath.empty())
+    {
+        throw std::invalid_argument("--screenshot is required in C3 acceptance mode");
+    }
+    if (result.c3Acceptance && result.secondScreenshotPath.empty())
+    {
+        throw std::invalid_argument("--second-screenshot is required in C3 acceptance mode");
+    }
     return result;
 }
 
@@ -159,13 +208,21 @@ void PrintUsage()
     std::cout <<
         "usage: wsa-c2-window --vm-id GUID --apk PATH --package NAME [options]\n"
         "  --activity NAME          optional Android activity\n"
+        "  --second-activity NAME   open a second independent Android window (C3)\n"
         "  --width N                guest pixels (default 720)\n"
         "  --height N               guest pixels (default 1280)\n"
         "  --density N              density DPI (default 320)\n"
         "  --fps N                  guest H.264 frame rate (default 30)\n"
+        "  --second-width N         second guest width (default 600)\n"
+        "  --second-height N        second guest height (default 900)\n"
+        "  --second-density N       second guest density DPI (default 320)\n"
+        "  --second-fps N           second guest frame rate (default 30)\n"
         "  --acceptance             run focus/click/text/frame/close acceptance\n"
+        "  --c3-acceptance          run two-window geometry/lifecycle acceptance\n"
         "  --screenshot PATH        save one decoded/presented D3D11 frame as PNG\n"
+        "  --second-screenshot PATH save one frame from the second C3 window\n"
         "  --h264-dump PATH         append received Annex-B H.264 frames for diagnosis\n"
+        "  --second-h264-dump PATH  append the second C3 Annex-B stream\n"
         "  --duration-seconds N     acceptance observation duration (default 10)\n"
         "  --connect-wait-seconds N total initial connection wait (default 15)\n";
 }

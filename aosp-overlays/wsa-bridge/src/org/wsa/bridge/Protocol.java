@@ -7,7 +7,7 @@ final class Protocol {
     static final int MAGIC = 0x42415357;
     static final int HEADER_SIZE = 16;
     static final int MAJOR = 1;
-    static final int MINOR = 1;
+    static final int MINOR = 2;
 
     static final int MAX_JSON = 64 * 1024;
     static final int MAX_DATA = 1024 * 1024;

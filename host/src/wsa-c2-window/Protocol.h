@@ -7,6 +7,7 @@ constexpr uint16_t kInstallData = 0x0011;
 constexpr uint16_t kInstallCommit = 0x0012;
 constexpr uint16_t kOpenApp = 0x0020;
 constexpr uint16_t kCloseWindow = 0x0021;
+constexpr uint16_t kUpdateGeometry = 0x0022;
 constexpr uint16_t kSetFocus = 0x0023;
 constexpr uint16_t kInput = 0x0024;
 constexpr uint16_t kStreamHello = 0x0030;
@@ -60,7 +61,7 @@ class ControlClient
 {
 public:
     explicit ControlClient(HyperVStream stream);
-    std::string Hello();
+    std::string Hello(uint32_t requiredMinor = 1);
     void Install(const std::filesystem::path& apkPath, std::string_view packageName);
     winrt::Windows::Data::Json::JsonObject OpenApp(
         uint32_t windowId,
@@ -71,6 +72,12 @@ public:
         uint32_t densityDpi,
         uint32_t fps);
     winrt::Windows::Data::Json::JsonObject CloseWindow(uint32_t windowId);
+    winrt::Windows::Data::Json::JsonObject UpdateGeometry(
+        uint32_t windowId,
+        uint32_t width,
+        uint32_t height,
+        uint32_t densityDpi,
+        uint32_t expectedGeometryVersion);
     winrt::Windows::Data::Json::JsonObject SetFocus(uint32_t windowId, bool focused);
     winrt::Windows::Data::Json::JsonObject Input(const winrt::Windows::Data::Json::JsonObject& payload);
 

@@ -180,21 +180,24 @@ final class BridgeServer {
             }
             String requestedSessionId;
             int windowId;
+            Integer expectedGeometryVersion = null;
             try {
                 JSONObject request = new JSONObject(
                         new String(frame.payload, StandardCharsets.UTF_8));
                 requestedSessionId = request.getString("sessionId");
                 windowId = request.getInt("windowId");
+                if (request.has("expectedGeometryVersion")) {
+                    expectedGeometryVersion = request.getInt("expectedGeometryVersion");
+                    if (expectedGeometryVersion < 1) {
+                        throw new JSONException("expectedGeometryVersion must be positive");
+                    }
+                }
             } catch (JSONException e) {
                 throw new BridgeError("BAD_REQUEST", "invalid StreamHello: " + e.getMessage(), true)
                         .withRequestId(frame.requestId);
             }
             WindowOutput output = videoOutput(requestedSessionId, windowId);
-            stream.connection.writeResponse(
-                    Protocol.STREAM_HELLO,
-                    frame.requestId,
-                    output.streamMetadata().toString().getBytes(StandardCharsets.UTF_8));
-            output.attachStream(stream);
+            output.attachStream(stream, frame.requestId, expectedGeometryVersion);
             Log.i(TAG, "video stream ready for window " + windowId + " display "
                     + output.displayId());
         } catch (BridgeError e) {

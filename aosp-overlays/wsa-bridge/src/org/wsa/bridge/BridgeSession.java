@@ -27,10 +27,12 @@ final class BridgeSession implements Runnable {
         final int taskId;
         final int displayId;
         final int targetUid;
-        final int width;
-        final int height;
         final WindowOutput output;
         final InputInjector.State inputState = new InputInjector.State();
+        int width;
+        int height;
+        int densityDpi;
+        int geometryVersion = 1;
         boolean focused;
 
         WindowRecord(AppOperations.LaunchResult result, WindowOutput.DisplaySpec displaySpec) {
@@ -40,6 +42,7 @@ final class BridgeSession implements Runnable {
             output = result.output;
             width = displaySpec == null ? 0 : displaySpec.width;
             height = displaySpec == null ? 0 : displaySpec.height;
+            densityDpi = displaySpec == null ? 0 : displaySpec.densityDpi;
         }
     }
 
@@ -50,6 +53,7 @@ final class BridgeSession implements Runnable {
     private final long acceptedAt = System.currentTimeMillis();
     private final Map<Integer, WindowRecord> windows = new HashMap<>();
     private String sessionId;
+    private int protocolMinor;
     private AppOperations.PendingInstall install;
     private volatile boolean replaced;
 
@@ -156,10 +160,8 @@ final class BridgeSession implements Runnable {
                 closeWindow(frame);
                 return;
             case Protocol.UPDATE_GEOMETRY:
-                boundWindow(json(frame));
-                throw new BridgeError("NOT_IMPLEMENTED",
-                        "message type 0x" + Integer.toHexString(frame.type)
-                                + " is not implemented in protocol 1.0", false);
+                updateGeometry(frame);
+                return;
             case Protocol.SET_FOCUS:
                 setFocus(frame);
                 return;
@@ -205,13 +207,14 @@ final class BridgeSession implements Runnable {
             hex.append(String.format("%02x", b & 0xff));
         }
         sessionId = hex.toString();
+        protocolMinor = Math.min(minor, Protocol.MINOR);
         server.activate(this);
         Log.i(TAG, label() + " established; client=" + request.optString("client", "?")
-                + " version=" + major + "." + minor);
+                + " version=" + major + "." + protocolMinor);
         try {
             respond(frame, new JSONObject()
                     .put("major", Protocol.MAJOR)
-                    .put("minor", Math.min(minor, Protocol.MINOR))
+                    .put("minor", protocolMinor)
                     .put("server", serverName)
                     .put("sessionId", sessionId)
                     .put("maxJson", Protocol.MAX_JSON)
@@ -322,6 +325,7 @@ final class BridgeSession implements Runnable {
                         .put("height", displaySpec.height)
                         .put("densityDpi", displaySpec.densityDpi)
                         .put("fps", displaySpec.frameRate)
+                        .put("geometryVersion", 1)
                         .put("codec", "video/avc");
             }
             respond(frame, response);
@@ -346,6 +350,62 @@ final class BridgeSession implements Runnable {
                     .put("taskRemoved", removed)
                     .put("streamClosed", record.output != null)
                     .put("displayReleased", record.output != null));
+        } catch (JSONException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private void updateGeometry(Connection.Frame frame) throws BridgeError, IOException {
+        if (protocolMinor < 2) {
+            throw new BridgeError(
+                    "NOT_IMPLEMENTED",
+                    "UpdateGeometry requires negotiated protocol minor 2",
+                    false);
+        }
+        JSONObject request = json(frame);
+        int windowId = boundWindow(request);
+        WindowRecord record;
+        synchronized (windows) {
+            record = windows.get(windowId);
+        }
+        if (record.output == null) {
+            throw BridgeError.badRequest("geometry requires a C2 virtual display window");
+        }
+        int expected = intField(request, "expectedGeometryVersion");
+        if (expected < 1) {
+            throw BridgeError.badRequest("expectedGeometryVersion must be positive");
+        }
+        synchronized (windows) {
+            if (expected != record.geometryVersion) {
+                throw BridgeError.badRequest(
+                        "expectedGeometryVersion "
+                                + expected
+                                + " does not match current "
+                                + record.geometryVersion);
+            }
+        }
+
+        WindowOutput.DisplaySpec requested = displaySpec(request);
+        if (requested == null) {
+            throw BridgeError.badRequest("width, height and densityDpi are required");
+        }
+        WindowOutput.GeometryState state = record.output.updateGeometry(requested);
+        synchronized (windows) {
+            record.width = state.spec.width;
+            record.height = state.spec.height;
+            record.densityDpi = state.spec.densityDpi;
+            record.geometryVersion = state.geometryVersion;
+            record.inputState.reset();
+        }
+        try {
+            respond(frame, new JSONObject()
+                    .put("windowId", windowId)
+                    .put("width", state.spec.width)
+                    .put("height", state.spec.height)
+                    .put("densityDpi", state.spec.densityDpi)
+                    .put("displayId", record.displayId)
+                    .put("geometryVersion", state.geometryVersion)
+                    .put("streamReset", state.streamReset));
         } catch (JSONException e) {
             throw new IllegalStateException(e);
         }
@@ -376,6 +436,13 @@ final class BridgeSession implements Runnable {
             record.focused = focused;
             if (!focused) {
                 record.inputState.reset();
+            } else {
+                for (Map.Entry<Integer, WindowRecord> entry : windows.entrySet()) {
+                    if (entry.getKey() != windowId && entry.getValue().focused) {
+                        entry.getValue().focused = false;
+                        entry.getValue().inputState.reset();
+                    }
+                }
             }
         }
         try {
@@ -397,6 +464,18 @@ final class BridgeSession implements Runnable {
             if (!record.focused) {
                 throw new BridgeError("INPUT_REJECTED", "window " + windowId + " is not focused",
                         false);
+            }
+            if (protocolMinor >= 2) {
+                int geometryVersion = intField(request, "geometryVersion");
+                if (geometryVersion != record.geometryVersion) {
+                    throw new BridgeError(
+                            "INPUT_REJECTED",
+                            "geometryVersion "
+                                    + geometryVersion
+                                    + " does not match window "
+                                    + record.geometryVersion,
+                            false);
+                }
             }
         }
         operations.injectInput(request, record.displayId, record.targetUid,

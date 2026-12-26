@@ -381,7 +381,47 @@ result=PASS
 
 这些数是 2026-12-26 当前机器的实测值，刷新硬件或改变编码器后必须重新测，不能把固定数字复制为结果。宿主窗口详细参数和构建方式见 [C2 README](../host/src/wsa-c2-window/README.md)。
 
-## 9. 日常启动与连接
+## 9. C3：双窗口与窗口生命周期
+
+C3 使用协议 v1.2。`0x5753` 仍只有一条控制连接；每个 `WindowRuntime` 拥有独立 `windowId`、Android virtual display、`0x5754` 视频连接、HWND、D3D11/MFT 解码器和输入状态。resize 只替换发生变化窗口的 encoder Surface/视频流，不重建 task 或 display。
+
+**[WSL]** 在完成第 8 节的覆盖层暂存和产品构建后，生成独立 C3 包：
+
+```bash
+cd "$WSA_REPO"
+AOSP_SOURCE_ROOT="$HOME/aosp/src" bash tools/stage-aosp-overlays.sh
+cd "$HOME/aosp/src"
+source build/envsetup.sh
+lunch aosp_hyperv_x86_64-cp4a-userdebug
+export GOMEMLIMIT=8GiB GOGC=50 GOMAXPROCS=2
+m WsaBridge WsaDexProbe -j4
+m -j4
+OUTPUT_DIRECTORY=/mnt/c/ProgramData/WsaHyperV/C3 WSA_PACKAGE_OVERWRITE=1 \
+  bash "$WSA_REPO/tools/package-hyperv-aosp.sh"
+```
+
+**[Windows 管理员]** 从干净 VHDX 冷启动：
+
+```powershell
+wsl --shutdown
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File tools\probe-hyperv-c3.ps1 `
+  -ObserveWithAdb `
+  -Cleanup
+```
+
+脚本创建 4-vCPU 的 `WsaHyperVC3`，构建宿主，先后打开 `WsaDexProbe/.MainActivity` 和 `.LockedActivity`：
+
+- 验证两个 HWND、两个不同 display 和两条硬件解码流；
+- 分别输入 `C3_ONE` 与 `C3_TWO`，只允许当前窗口收到；
+- 把响应式窗口改为 `900x700`、`600x900`，把锁竖屏窗口改为 `900x600`，必须从来宾日志看到真实像素/方向变化；
+- 最大化、无边框全屏和恢复都发送最终客户区几何，而不是只缩放 swap chain；
+- 最小化后恢复，首个窗口 task 仍存在；关闭窗口 1 后窗口 2 仍能接收 `C3_SURVIVOR`；
+- 最终确认两个 virtual display 和两个 probe task 都为 0，Socket 阶段 ADB `0/0`。
+
+预期摘要位于 `C:\ProgramData\WsaHyperV\C3\c3-summary.txt`，截图分别为 `c3-window1.png`/`c3-window2.png`，完整 host 和 observer 日志为 `c3-host.log`/`c3-adb-observation.log`。当前机器只有一块宿主显示器时，跨显示器 DPI 切换按未验证记录；不得从单屏 DPI 值推断跨屏结果。
+
+## 10. 日常启动与连接
 
 **[Windows 管理员]** 在 Hyper-V 管理器中启动 `WsaHyperVB2`，或执行：
 
@@ -411,19 +451,20 @@ $ip = (Get-NetNeighbor -InterfaceAlias 'vEthernet (Default Switch)' -AddressFami
 & $adb -s "${ip}:5555" pull /data/local/tmp/screen.png .
 ```
 
-## 10. 迭代：改了什么，就重跑什么
+## 11. 迭代：改了什么，就重跑什么
 
 | 改动 | 重新执行 |
 |---|---|
-| `aosp-overlays/`（产品 mk、BoardConfig、init、fstab、sepolicy、测试 APK、`wsa-bridge`） | 第 3 节 → `m -j4`（必要时加探针 APK）→ 打包 → B2、C1、C2 验收 |
-| 来宾代理或 [宿主桥协议](protocol.md) | 两端与协议文档同一提交修改 → 第 3 节 → `m -j4` → 打包 → C1 与 C2 验收 |
+| `aosp-overlays/`（产品 mk、BoardConfig、init、fstab、sepolicy、测试 APK、`wsa-bridge`） | 第 3 节 → `m -j4`（必要时加探针 APK）→ 打包 → B2、C1、C2、C3 验收 |
+| 来宾代理或 [宿主桥协议](protocol.md) | 两端与协议文档同一提交修改 → 第 3 节 → `m -j4` → 打包 → C1、C2、C3 验收 |
 | 只改宿主 `host/` | C1 验收（脚本会重新构建 `wsa-hostctl`） |
 | C2 的 WinUI 3、`SwapChainPanel`、D3D/DXGI、解码或输入代码 | C2 功能验收，并按 [验收手册](verification.md#c2画面与宿主呈现基线) 记录同场景性能基线；后端替换不能绕过 C1 |
+| C3 的多窗口、几何、AppWindow presenter 或输入代码 | C3 双窗/生命周期验收，并重跑 C2 性能与 C1 控制回归 |
 | `tools/apply-aosp-runtime-patches.sh` | 第 3 节 → `m -j4` → 打包 → B2、C1、C2 验收 |
 | 从产品中移除包或文件 | 构建前先执行 `m installclean`；构建后检查 `installed-files.txt` 与最终镜像，避免陈旧文件被重新打包 |
 | 内核配置（`build-hyperv-aosp-kernel.sh`） | 内核 → `m -j4` → 打包 → B2 与 C1 验收 |
 | 分区、GRUB 或内核命令行（`package-hyperv-aosp.sh`） | 打包 → B2 与 C1 验收 |
-| Windows 验收脚本或 `tools/WsaHyperV.psm1` | B2、C1 与 C2 验收 |
+| Windows 验收脚本或 `tools/WsaHyperV.psm1` | B2、C1、C2 与 C3 验收 |
 | `repo sync` 或更换源码标签 | 第 2 节重新生成并提交锁定 manifest → 第 3 节 → A2、B2、C1、C2 全量重建及全部验收 |
 
 改动会影响 Soong 产品变量时（例如 `BoardConfig.mk` 中的 sepolicy 目录、`PRODUCT_PACKAGES`），会触发完整的 Soong 重新分析：本机约 30 分钟，`soong_build` 峰值约 19 GiB。只改 `PRODUCT_*_PROPERTIES` 一类 Kati 变量时，只重新生成 Kati，全量 `m -j4` 约 3.5 分钟（C1 加入锁屏默认值时实测 03:24）。只改 Java 源码、`.te` 文件或 prebuilt 文件内容时也不会重新分析，增量构建约 5 分钟。
@@ -438,7 +479,7 @@ Remove-VM -Name WsaHyperVB2 -Force
 - VHDX 被启动过一次后就会写入 FRP、metadata 和 userdata，不再与 `SHA256SUMS` 一致；冷启动验收前必须重新打包。重新打包到 `B2` 会覆盖日常使用的数据盘；需要保留时用第 6 节的独立目录与独立 VM 验收。
 - 提交前运行 `tools/verify-aosp-tree.sh`，并在 [交接记录](status.md) 追加实际命令、结果和证据位置。
 
-## 11. 产物的可重复性边界
+## 12. 产物的可重复性边界
 
 | 产物 | 相同输入重复生成时 |
 |---|---|
@@ -452,7 +493,7 @@ Remove-VM -Name WsaHyperVB2 -Force
 
 判断是否一致时，比较 `SHA256SUMS` 中的非 VHDX 项以及 `manifest.txt` 的 `system_sha256` / `vendor_sha256`，不要直接比较 VHDX 哈希。
 
-## 12. 故障与经验
+## 13. 故障与经验
 
 | 现象 | 原因 | 处理 |
 |---|---|---|

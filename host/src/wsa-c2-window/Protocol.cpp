@@ -313,17 +313,20 @@ void HyperVStream::CancelReceive() noexcept
 
 ControlClient::ControlClient(HyperVStream stream) : m_stream(std::move(stream)) {}
 
-std::string ControlClient::Hello()
+std::string ControlClient::Hello(uint32_t requiredMinor)
 {
     JsonObject payload;
     payload.SetNamedValue(L"major", JsonValue::CreateNumberValue(1));
-    payload.SetNamedValue(L"minor", JsonValue::CreateNumberValue(1));
+    payload.SetNamedValue(L"minor", JsonValue::CreateNumberValue(requiredMinor));
     payload.SetNamedValue(L"client", JsonValue::CreateStringValue(L"wsa-c2-window"));
     const auto response = Request(kHello, payload);
     if (static_cast<uint32_t>(response.GetNamedNumber(L"major")) != 1 ||
-        static_cast<uint32_t>(response.GetNamedNumber(L"minor")) < 1)
+        static_cast<uint32_t>(response.GetNamedNumber(L"minor")) < requiredMinor)
     {
-        throw std::runtime_error("guest negotiated a protocol version without C2 support");
+        throw std::runtime_error(
+            "guest negotiated protocol 1." +
+            std::to_string(static_cast<uint32_t>(response.GetNamedNumber(L"minor"))) +
+            ", but this client requires 1." + std::to_string(requiredMinor));
     }
     m_sessionId = ToUtf8(response.GetNamedString(L"sessionId").c_str());
     if (m_sessionId.size() != 16)
@@ -419,6 +422,24 @@ JsonObject ControlClient::CloseWindow(uint32_t windowId)
     JsonObject payload;
     payload.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(windowId));
     return Request(kCloseWindow, payload);
+}
+
+JsonObject ControlClient::UpdateGeometry(
+    uint32_t windowId,
+    uint32_t width,
+    uint32_t height,
+    uint32_t densityDpi,
+    uint32_t expectedGeometryVersion)
+{
+    JsonObject payload;
+    payload.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(windowId));
+    payload.SetNamedValue(L"width", JsonValue::CreateNumberValue(width));
+    payload.SetNamedValue(L"height", JsonValue::CreateNumberValue(height));
+    payload.SetNamedValue(L"densityDpi", JsonValue::CreateNumberValue(densityDpi));
+    payload.SetNamedValue(
+        L"expectedGeometryVersion",
+        JsonValue::CreateNumberValue(expectedGeometryVersion));
+    return Request(kUpdateGeometry, payload);
 }
 
 JsonObject ControlClient::SetFocus(uint32_t windowId, bool focused)

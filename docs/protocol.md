@@ -1,12 +1,12 @@
-# 宿主桥协议 v1.1
+# 宿主桥协议 v1.2
 
 Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBridge](../aosp-overlays/wsa-bridge/README.md)，宿主 [Wsa.Host.Bridge](../host/README.md)。本文是两端的共同规范；改协议时两端与本文同一提交更新。
 
 ## 传输
 
-- 来宾控制面在 `AF_VSOCK` 端口 **`0x5753`（22355）** 上监听，C2 画面流在端口 **`0x5754`（22356）** 上监听，地址都为 `VMADDR_CID_ANY`。
+- 来宾控制面在 `AF_VSOCK` 端口 **`0x5753`（22355）** 上监听，C2/C3 画面流在端口 **`0x5754`（22356）** 上监听，地址都为 `VMADDR_CID_ANY`。
 - 宿主用 `AF_HYPERV`（`HV_PROTOCOL_RAW`）连接 `(VmId, ServiceId)`。`VmId` 是 Hyper-V VM 的 GUID（`(Get-VM).Id`）；`ServiceId` 由 vsock 端口按 Linux `hv_sock` 规则映射：GUID 的 Data1 为端口号，其余固定为 `facb-11e6-bd58-64006a7986d3`。端口 `0x5753` 对应 **`00005753-facb-11e6-bd58-64006a7986d3`**。
-- 控制连接只携带控制与输入消息。画面通道（C2）使用 `0x5754` 的另一条连接，不与控制复用。
+- 控制连接只携带控制与输入消息。每个窗口的画面使用 `0x5754` 的独立连接，不与控制复用。
 - 不经过网络栈，不依赖 ADB。
 
 实测行为（2026-12-25，Windows 11 宿主 + 本项目 Hyper-V 内核，`tools/vsock-echo.c` 与 Python `socket.AF_HYPERV` 探针）：
@@ -39,17 +39,17 @@ Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBrid
 
 | type | 名称 | 方向 | 负载 | 成功响应负载 |
 |---|---|---|---|---|
-| `0x0001` | `Hello` | 宿主→来宾 | `{"major":1,"minor":0,"client":"..."}` | `{"major":1,"minor":0,"server":"...","sessionId":"<16 hex>","maxJson":65536,"maxData":1048576,"sdk":37,"fingerprint":"..."}` |
+| `0x0001` | `Hello` | 宿主→来宾 | `{"major":1,"minor":N,"client":"..."}` | `{"major":1,"minor":min(N,2),"server":"...","sessionId":"<16 hex>","maxJson":65536,"maxData":1048576,"sdk":37,"fingerprint":"..."}` |
 | `0x0002` | `Ping` | 宿主→来宾 | 空 | `{}` |
 | `0x0010` | `InstallBegin` | 宿主→来宾 | `{"packageName":"...","size":N,"sha256":"<64 hex>"}` | `{}` |
 | `0x0011` | `InstallData` | 宿主→来宾 | APK 字节片段 | 无（出错时回 `Error`） |
 | `0x0012` | `InstallCommit` | 宿主→来宾 | `{}` | `{"packageName":"...","versionCode":N}` |
-| `0x0020` | `OpenApp` | 宿主→来宾 | C1：`{"windowId":W,"packageName":"...","activity":"可选"}`；C2：再加 `width`、`height`、`densityDpi` 和可选 `fps` | C1：原响应；C2：再含 `streamPort`、`width`、`height`、`densityDpi`、`fps`、`codec` |
+| `0x0020` | `OpenApp` | 宿主→来宾 | C1：`{"windowId":W,"packageName":"...","activity":"可选"}`；C2：再加 `width`、`height`、`densityDpi` 和可选 `fps` | C1：原响应；C2：再含 `streamPort`、`width`、`height`、`densityDpi`、`fps`、`codec`、`geometryVersion` |
 | `0x0021` | `CloseWindow` | 宿主→来宾 | `{"windowId":W}` | `{"windowId":W,"taskRemoved":true}`；C2 另外返回 `streamClosed` 与 `displayReleased` |
-| `0x0022` | `UpdateGeometry` | 宿主→来宾 | `{"windowId":W,...}` | v1.0 未实现 |
+| `0x0022` | `UpdateGeometry` | 宿主→来宾 | C3：`{"windowId":W,"width":X,"height":Y,"densityDpi":D,"expectedGeometryVersion":G}` | `{"windowId":W,"width":X,"height":Y,"densityDpi":D,"displayId":N,"geometryVersion":G2,"streamReset":bool}` |
 | `0x0023` | `SetFocus` | 宿主→来宾 | `{"windowId":W,"focused":true}` | `{"windowId":W,"focused":true}` |
-| `0x0024` | `Input` | 宿主→来宾 | `{"windowId":W,"kind":"pointer","action":"down|move|up|cancel","x":X,"y":Y}` 或 `{"windowId":W,"kind":"key","action":"down|up","keyCode":K,"characters":"可选"}` | `{"windowId":W,"accepted":true,"kind":"..."}` |
-| `0x0030` | `StreamHello` | 宿主→来宾（`0x5754`） | `{"sessionId":"<16 hex>","windowId":W}` | `{"codec":"video/avc","width":...,"height":...,"densityDpi":...,"fps":...,"displayId":D,"annexB":true,"geometryVersion":1,"guestMonotonicUs":...}` |
+| `0x0024` | `Input` | 宿主→来宾 | C2 请求；C3 再加 `geometryVersion` | `{"windowId":W,"accepted":true,"kind":"..."}` |
+| `0x0030` | `StreamHello` | 宿主→来宾（`0x5754`） | C2：`{"sessionId":"<16 hex>","windowId":W}`；C3 再加 `expectedGeometryVersion` | `{"codec":"video/avc","width":...,"height":...,"densityDpi":...,"fps":...,"displayId":D,"annexB":true,"geometryVersion":G,"guestMonotonicUs":...}` |
 | `0x0031` | `VideoFrame` | 来宾→宿主（`0x5754`） | 负载见下方 | 无 |
 | `0x8000 \| type` | 响应 | 来宾→宿主 | 见上 | |
 | `0xFFFF` | `Error` | 来宾→宿主 | `{"code":"...","message":"...","fatal":bool}` | |
@@ -75,15 +75,32 @@ Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBrid
 
 `guestMonotonicUs` 与 Surface 编码器的 `presentationTimeUs` 使用来宾单调时钟。宿主用 `StreamHello` 往返时长的一半估计时钟偏移后，记录端到端到达/呈现延迟；这份数据是 C2 性能基线，而不是跨重启的持久时间。
 
+### v1.2 C3 几何扩展
+
+只有协商到 `minor >= 2` 的客户端可发送 `UpdateGeometry`。宽高、DPI 和最大像素限制沿用 `OpenApp`；`expectedGeometryVersion` 必须等于宿主最后确认的版本。旧请求到达时返回 `BAD_REQUEST`，不重新设置显示器，也不重启流。
+
+几何提交顺序固定如下：
+
+1. 来宾为新尺寸创建并启动新的 H.264 编码器，但暂不改变当前 virtual display。
+2. 下一代编码器就绪后，在同一个 virtual display 上先 detach 旧 Surface，再调用 `VirtualDisplay.resize(width,height,densityDpi)` 和 `setSurface(newSurface)`；Android task 和 `displayId` 不变。
+3. 来宾增加 `geometryVersion`，关闭旧视频连接，记录实际几何，停止旧编码器，然后返回 `streamReset=true`。
+4. 宿主收到成功响应后，停止旧 `VideoPipeline`，用响应中的 `geometryVersion` 建立新 `0x5754` 连接。`StreamHello.expectedGeometryVersion` 必须匹配当前版本，否则拒绝连接。
+5. 新连接先收到匹配几何的 `StreamHello`、编码器配置和 keyframe；这些项发生前不向 Android 注入新版本输入。
+
+与当前几何完全相同时，来宾返回同一 `geometryVersion`、`streamReset=false`，宿主不得重建 decode/present pipeline。DPI 变化即使像素尺寸未变也会增加版本，因为 Android density/config 会变化。
+
+C3 `Input` 的 `geometryVersion` 必须等于窗口当前版本。失配输入返回 `INPUT_REJECTED`，避免 resize 期间的坐标用旧尺寸送到新 display。`VideoFrame` 的 geometry version 必须与该连接的 `StreamHello` 一致；宿主丢弃失配帧而不是缩放旧帧。
+
 ## 会话与窗口
 
-- 第一帧必须是 `Hello`。`major` 不等于 1 时回 `UNSUPPORTED_VERSION`（附 `supported`）并断开；`minor` 取双方较小值。C2 宿主必须要求协商到 `minor >= 1`；v1.0 对端不能创建独立窗口。
+- 第一帧必须是 `Hello`。`major` 不等于 1 时回 `UNSUPPORTED_VERSION`（附 `supported`）并断开；`minor` 取双方较小值。C2 宿主要求 `minor >= 1`，C3 宿主要求 `minor >= 2`；v1.0 对端不能创建独立窗口。
 - 每次 `Hello` 成功产生新的 `sessionId`。来宾同时只保留一个会话；新会话握手成功后，旧连接收到 `SESSION_REPLACED` 并被关闭。
 - `windowId` 由宿主分配，取值 `1..2147483647`，只在所属会话内有效。断开后来宾丢弃该会话的窗口映射（task 不被结束）；新会话引用旧会话的 `windowId` 会被拒绝。
 - 带 `windowId` 的请求先校验窗口：`windowId` 缺失、不是整数、为 0 或越界，`OpenApp` 使用本会话已占用的标识，或其他请求使用本会话中不存在的标识，均回 `INVALID_WINDOW`。
 - v1.0（C1）中 `OpenApp` 在默认显示器启动应用的启动器 Activity（或指定的已导出 Activity）。v1.1（C2）指定几何时创建私有、可信、独立焦点的虚拟显示器，使用 `MediaCodec` H.264 输入 Surface，并按响应中的 `displayId` 启动；目标显示器启动失败时返回错误，不回落到默认屏。
-- `SetFocus` 是桥内输入门控，不改变 Android 全局焦点策略。`Input` 只接受当前 `focused=true` 的 C2 窗口；输入事件同时携带该窗口 `displayId` 和目标应用 UID，使它们不能进入其他窗口。
-- C2 虚拟窗口在 `CloseWindow`、会话被替换或控制连接结束时移除对应 task、关闭画面流并释放显示器。没有指定 C2 几何的 C1 旧窗口仍沿用“断线后保留 task，只丢映射”的行为。
+- `SetFocus(true)` 会同时清除该会话其他窗口的焦点。它是桥内输入门控，不改变 Android 全局焦点策略。`Input` 只接受当前 `focused=true` 的 C2/C3 窗口；输入事件同时携带该窗口 `displayId` 和目标应用 UID，使它们不能进入其他窗口。
+- 每个 C2/C3 窗口最多有一条视频连接；单个窗口的重连只替换自己的连接，不影响其他窗口。
+- C2/C3 虚拟窗口在 `CloseWindow`、会话被替换或控制连接结束时移除对应 task、关闭画面流并释放显示器。没有指定 C2 几何的 C1 旧窗口仍沿用“断线后保留 task，只丢映射”的行为。
 
 ## 错误码
 
@@ -100,7 +117,7 @@ Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBrid
 | `INVALID_WINDOW` | 否 | 见上 |
 | `INSTALL_FAILED` | 否 | 安装校验或 PackageInstaller 失败 |
 | `LAUNCH_FAILED` | 否 | 包或 Activity 不存在、未导出，或 task 未出现 |
-| `INPUT_REJECTED` | 否 | 窗口未获焦点、InputManager 拒绝或目标事件无法注入 |
+| `INPUT_REJECTED` | 否 | 窗口未获焦点、geometry version 失配、InputManager 拒绝或目标事件无法注入 |
 | `NOT_IMPLEMENTED` | 否 | 已定义但当前版本未实现 |
 | `INTERNAL` | 否 | 来宾内部错误 |
 

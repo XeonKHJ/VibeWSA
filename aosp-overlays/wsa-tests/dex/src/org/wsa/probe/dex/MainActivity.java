@@ -57,7 +57,7 @@ public class MainActivity extends Activity {
         pointerTarget.setOnTouchListener(
                 (view, event) -> {
                     if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
-                        Log.i(TAG, "C2_POINTER_OK displayId=" + getDisplay().getDisplayId());
+                        logPointer();
                         input.requestFocus();
                     }
                     return false;
@@ -69,7 +69,7 @@ public class MainActivity extends Activity {
         input.setOnTouchListener(
                 (view, event) -> {
                     if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
-                        Log.i(TAG, "C2_POINTER_OK displayId=" + getDisplay().getDisplayId());
+                        logPointer();
                     }
                     return false;
                 });
@@ -83,6 +83,14 @@ public class MainActivity extends Activity {
                     public void onTextChanged(
                             CharSequence sequence, int start, int before, int count) {
                         Log.i(TAG, "C2_TEXT=" + sequence);
+                        Log.i(
+                                TAG,
+                                "C3_TEXT="
+                                        + sequence
+                                        + " displayId="
+                                        + getDisplay().getDisplayId()
+                                        + " activity="
+                                        + getClass().getSimpleName());
                     }
 
                     @Override
@@ -168,6 +176,31 @@ public class MainActivity extends Activity {
                         + run;
         status.setText(value);
         Log.i(TAG, value.replace('\n', ' '));
+        Log.i(
+                TAG,
+                "C3_GEOMETRY displayId="
+                        + displayId
+                        + " activity="
+                        + getClass().getSimpleName()
+                        + " width="
+                        + width
+                        + " height="
+                        + height
+                        + " densityDpi="
+                        + getResources().getDisplayMetrics().densityDpi
+                        + " orientation="
+                        + orientation);
+    }
+
+    private void logPointer() {
+        int displayId = getDisplay().getDisplayId();
+        Log.i(TAG, "C2_POINTER_OK displayId=" + displayId);
+        Log.i(
+                TAG,
+                "C3_POINTER_OK displayId="
+                        + displayId
+                        + " activity="
+                        + getClass().getSimpleName());
     }
 
     private void testNetwork(String networkUrl) {

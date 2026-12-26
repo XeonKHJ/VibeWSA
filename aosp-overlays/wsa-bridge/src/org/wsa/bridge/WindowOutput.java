@@ -18,9 +18,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
-/**
- * Owns a private virtual display, its H.264 encoder and the optional host video connection.
- */
+/** Owns a virtual display and the replaceable H.264 encoder backing its surface. */
 final class WindowOutput implements AutoCloseable {
     private static final String TAG = "WsaBridge";
     private static final String MIME_TYPE = MediaFormat.MIMETYPE_VIDEO_AVC;
@@ -39,17 +37,51 @@ final class WindowOutput implements AutoCloseable {
             this.densityDpi = densityDpi;
             this.frameRate = frameRate;
         }
+
+        boolean matchesGeometry(DisplaySpec other) {
+            return width == other.width
+                    && height == other.height
+                    && densityDpi == other.densityDpi;
+        }
     }
 
-    private final DisplaySpec spec;
-    private final MediaCodec codec;
-    private final Surface encoderSurface;
-    private final VirtualDisplay display;
-    private final Thread encoderThread;
-    private final Object streamLock = new Object();
+    static final class GeometryState {
+        final DisplaySpec spec;
+        final int geometryVersion;
+        final boolean streamReset;
 
+        GeometryState(DisplaySpec spec, int geometryVersion, boolean streamReset) {
+            this.spec = spec;
+            this.geometryVersion = geometryVersion;
+            this.streamReset = streamReset;
+        }
+    }
+
+    private static final class EncoderGeneration {
+        final DisplaySpec spec;
+        final int geometryVersion;
+        final MediaCodec codec;
+        final Surface surface;
+        volatile Thread thread;
+        volatile boolean active = true;
+
+        EncoderGeneration(
+                DisplaySpec spec, int geometryVersion, MediaCodec codec, Surface surface) {
+            this.spec = spec;
+            this.geometryVersion = geometryVersion;
+            this.codec = codec;
+            this.surface = surface;
+        }
+    }
+
+    private final int windowId;
+    private final VirtualDisplay display;
+    private final int displayId;
+    private final Object stateLock = new Object();
+
+    private EncoderGeneration generation;
     private volatile boolean released;
-    private volatile MediaStream stream;
+    private MediaStream stream;
     private byte[] codecConfig;
     private byte[] lastKeyFrame;
     private long lastKeyPresentationTimeUs;
@@ -60,25 +92,11 @@ final class WindowOutput implements AutoCloseable {
     private int sequence;
 
     WindowOutput(Context context, int windowId, DisplaySpec spec) throws BridgeError {
-        this.spec = spec;
-        MediaCodec createdCodec = null;
-        Surface createdSurface = null;
+        this.windowId = windowId;
+        EncoderGeneration createdGeneration = null;
         VirtualDisplay createdDisplay = null;
         try {
-            MediaFormat format = MediaFormat.createVideoFormat(MIME_TYPE, spec.width, spec.height);
-            int bitRate = Math.max(500_000,
-                    Math.min(4_000_000, spec.width * spec.height * spec.frameRate / 30));
-            format.setInteger(MediaFormat.KEY_COLOR_FORMAT,
-                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
-            format.setInteger(MediaFormat.KEY_BIT_RATE, bitRate);
-            format.setInteger(MediaFormat.KEY_FRAME_RATE, spec.frameRate);
-            format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 5);
-
-            createdCodec = MediaCodec.createEncoderByType(MIME_TYPE);
-            createdCodec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
-            createdSurface = createdCodec.createInputSurface();
-            createdCodec.start();
-
+            createdGeneration = createEncoder(spec, 1);
             int flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
                     | DisplayManager.VIRTUAL_DISPLAY_FLAG_TRUSTED
                     | DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP
@@ -92,40 +110,24 @@ final class WindowOutput implements AutoCloseable {
                     spec.width,
                     spec.height,
                     spec.densityDpi,
-                    createdSurface,
+                    createdGeneration.surface,
                     flags);
             if (createdDisplay == null || createdDisplay.getDisplay() == null) {
                 throw new IOException("DisplayManager did not create a virtual display");
             }
-            codec = createdCodec;
-            encoderSurface = createdSurface;
             display = createdDisplay;
-            encoderThread = new Thread(this::encodeLoop, "wsa-video-" + windowId);
-            encoderThread.start();
+            displayId = createdDisplay.getDisplay().getDisplayId();
+            generation = createdGeneration;
+            startEncoder(generation);
         } catch (IOException | RuntimeException e) {
-            String detail = e.getClass().getSimpleName() + ": " + e.getMessage();
-            if (e instanceof MediaCodec.CodecException) {
-                MediaCodec.CodecException codecException = (MediaCodec.CodecException) e;
-                detail += " errorCode=" + codecException.getErrorCode()
-                        + " transient=" + codecException.isTransient()
-                        + " recoverable=" + codecException.isRecoverable()
-                        + " diagnostic=" + codecException.getDiagnosticInfo();
-            }
+            String detail = codecErrorDetail(e);
             Log.e(TAG, "cannot configure H.264 encoder for " + spec.width + "x"
                     + spec.height + "@" + spec.frameRate, e);
             if (createdDisplay != null) {
                 createdDisplay.release();
             }
-            if (createdSurface != null) {
-                createdSurface.release();
-            }
-            if (createdCodec != null) {
-                try {
-                    createdCodec.stop();
-                } catch (RuntimeException ignored) {
-                    // Codec may not have started.
-                }
-                createdCodec.release();
+            if (createdGeneration != null) {
+                releaseEncoder(createdGeneration);
             }
             throw new BridgeError("LAUNCH_FAILED",
                     "cannot create virtual display or H.264 encoder: " + detail, false);
@@ -133,98 +135,209 @@ final class WindowOutput implements AutoCloseable {
     }
 
     int displayId() {
-        return display.getDisplay().getDisplayId();
+        return displayId;
     }
 
-    JSONObject streamMetadata() throws JSONException {
+    int geometryVersion() {
+        synchronized (stateLock) {
+            return generation.geometryVersion;
+        }
+    }
+
+    GeometryState updateGeometry(DisplaySpec requested) throws BridgeError {
+        EncoderGeneration current;
+        synchronized (stateLock) {
+            if (released) {
+                throw BridgeError.invalidWindow("window output has been released");
+            }
+            current = generation;
+            if (current.spec.matchesGeometry(requested)) {
+                return new GeometryState(current.spec, current.geometryVersion, false);
+            }
+        }
+
+        EncoderGeneration next;
+        try {
+            next = createEncoder(
+                    new DisplaySpec(
+                            requested.width,
+                            requested.height,
+                            requested.densityDpi,
+                            current.spec.frameRate),
+                    current.geometryVersion + 1);
+        } catch (IOException | RuntimeException e) {
+            throw geometryError(requested, e);
+        }
+
+        MediaStream previousStream;
+        EncoderGeneration previous;
+        synchronized (stateLock) {
+            if (released || generation != current) {
+                releaseEncoder(next);
+                throw BridgeError.invalidWindow("window output changed while resizing");
+            }
+            try {
+                display.setSurface(null);
+                display.resize(next.spec.width, next.spec.height, next.spec.densityDpi);
+                display.setSurface(next.surface);
+            } catch (RuntimeException e) {
+                boolean rolledBack = rollbackSurface(current);
+                releaseEncoder(next);
+                throw geometryError(
+                        requested,
+                        new IOException(
+                                e.getMessage()
+                                        + (rolledBack
+                                                ? " (old geometry restored)"
+                                                : " (rollback failed)"),
+                                e));
+            }
+            previous = current;
+            previous.active = false;
+            previousStream = stream;
+            generation = next;
+            stream = null;
+            resetStreamState();
+        }
+
+        if (previousStream != null) {
+            previousStream.close();
+        }
+        releaseEncoder(previous);
+        startEncoder(next);
+        Log.i(TAG, "window " + windowId + " resized to " + next.spec.width + "x"
+                + next.spec.height + "@" + next.spec.densityDpi
+                + " displayId=" + displayId + " geometryVersion="
+                + next.geometryVersion);
+        return new GeometryState(next.spec, next.geometryVersion, true);
+    }
+
+    void attachStream(MediaStream next, int requestId, Integer expectedGeometryVersion)
+            throws BridgeError, IOException, JSONException {
+        synchronized (stateLock) {
+            if (released || generation == null) {
+                throw BridgeError.invalidWindow("window output is not active");
+            }
+            if (expectedGeometryVersion != null
+                    && expectedGeometryVersion != generation.geometryVersion) {
+                throw BridgeError.badRequest(
+                        "expectedGeometryVersion "
+                                + expectedGeometryVersion
+                                + " does not match current "
+                                + generation.geometryVersion);
+            }
+
+            MediaStream previous = stream;
+            try {
+                next.connection.writeResponse(
+                        Protocol.STREAM_HELLO,
+                        requestId,
+                        streamMetadataLocked().toString().getBytes(
+                                java.nio.charset.StandardCharsets.UTF_8));
+                if (codecConfig != null) {
+                    next.writeFrame(++sequence, videoPayload(
+                            lastKeyPresentationTimeUs,
+                            MediaCodec.BUFFER_FLAG_CODEC_CONFIG,
+                            generation.geometryVersion,
+                            codecConfig));
+                }
+                if (codecConfig != null && lastKeyFrame != null) {
+                    next.writeFrame(++sequence, videoPayload(
+                            lastKeyPresentationTimeUs,
+                            lastKeyFlags,
+                            generation.geometryVersion,
+                            lastKeyFrame));
+                }
+                stream = next;
+                streamReady = true;
+                streamNeedsConfig = codecConfig == null;
+                streamAwaitingKey = lastKeyFrame == null;
+                requestSyncFrame(generation);
+            } catch (IOException | RuntimeException e) {
+                next.close();
+                throw e instanceof IOException
+                        ? (IOException) e
+                        : new IOException("cannot initialize video stream", e);
+            }
+            if (previous != null && previous != next) {
+                previous.close();
+            }
+        }
+        Log.i(TAG, "video stream attached for display " + displayId
+                + " geometryVersion=" + geometryVersion());
+    }
+
+    private JSONObject streamMetadataLocked() throws JSONException {
+        DisplaySpec spec = generation.spec;
         return new JSONObject()
                 .put("codec", MIME_TYPE)
                 .put("width", spec.width)
                 .put("height", spec.height)
                 .put("densityDpi", spec.densityDpi)
                 .put("fps", spec.frameRate)
-                .put("displayId", displayId())
+                .put("displayId", displayId)
                 .put("annexB", true)
-                .put("geometryVersion", 1)
+                .put("geometryVersion", generation.geometryVersion)
                 .put("guestMonotonicUs", System.nanoTime() / 1000);
     }
 
-    void attachStream(MediaStream next) {
-        MediaStream previous = null;
-        boolean reject;
-        synchronized (streamLock) {
-            reject = released;
-            if (!reject) {
-                previous = stream;
-                stream = next;
-                streamNeedsConfig = true;
-                streamAwaitingKey = true;
-                streamReady = false;
-            }
-        }
-        if (reject) {
-            next.close();
-            return;
-        }
-        if (previous != null && previous != next) {
-            previous.close();
-        }
-        byte[] config;
-        byte[] keyFrame;
-        long keyTime;
-        int keyFlags;
-        synchronized (streamLock) {
-            config = codecConfig;
-            keyFrame = lastKeyFrame;
-            keyTime = lastKeyPresentationTimeUs;
-            keyFlags = lastKeyFlags;
-        }
+    private EncoderGeneration createEncoder(DisplaySpec spec, int geometryVersion)
+            throws IOException {
+        MediaCodec codec = null;
+        Surface surface = null;
         try {
-            if (config != null) {
-                next.writeFrame(++sequence, videoPayload(
-                        keyTime, MediaCodec.BUFFER_FLAG_CODEC_CONFIG, config));
+            MediaFormat format = MediaFormat.createVideoFormat(MIME_TYPE, spec.width, spec.height);
+            int bitRate = Math.max(500_000,
+                    Math.min(4_000_000, spec.width * spec.height * spec.frameRate / 30));
+            format.setInteger(MediaFormat.KEY_COLOR_FORMAT,
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
+            format.setInteger(MediaFormat.KEY_BIT_RATE, bitRate);
+            format.setInteger(MediaFormat.KEY_FRAME_RATE, spec.frameRate);
+            format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 5);
+            codec = MediaCodec.createEncoderByType(MIME_TYPE);
+            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            surface = codec.createInputSurface();
+            codec.start();
+            return new EncoderGeneration(spec, geometryVersion, codec, surface);
+        } catch (IOException | RuntimeException e) {
+            if (surface != null) {
+                surface.release();
             }
-            if (config != null && keyFrame != null) {
-                next.writeFrame(++sequence, videoPayload(keyTime, keyFlags, keyFrame));
+            if (codec != null) {
+                try {
+                    codec.stop();
+                } catch (RuntimeException ignored) {
+                    // Codec may not have started.
+                }
+                codec.release();
             }
-        } catch (IOException e) {
-            Log.w(TAG, "cannot send cached video prefix for display " + displayId(), e);
-            detachFailedStream(next);
-            return;
+            throw e;
         }
-        synchronized (streamLock) {
-            if (released || stream != next) {
-                return;
-            }
-            streamReady = true;
-            streamNeedsConfig = config == null;
-            streamAwaitingKey = keyFrame == null;
-            Bundle parameters = new Bundle();
-            parameters.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
-            try {
-                codec.setParameters(parameters);
-            } catch (RuntimeException e) {
-                Log.w(TAG, "cannot request H.264 sync frame for display " + displayId(), e);
-            }
-        }
-        Log.i(TAG, "video stream attached for display " + displayId());
     }
 
-    private void encodeLoop() {
+    private void startEncoder(EncoderGeneration encoder) {
+        Thread thread = new Thread(
+                () -> encodeLoop(encoder), "wsa-video-" + windowId + "-" + encoder.geometryVersion);
+        encoder.thread = thread;
+        thread.start();
+    }
+
+    private void encodeLoop(EncoderGeneration encoder) {
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
-        while (!released && !Thread.currentThread().isInterrupted()) {
+        while (encoder.active && !released && !Thread.currentThread().isInterrupted()) {
             int index;
             try {
-                index = codec.dequeueOutputBuffer(info, 100_000);
+                index = encoder.codec.dequeueOutputBuffer(info, 100_000);
             } catch (RuntimeException e) {
-                if (!released) {
-                    Log.e(TAG, "encoder dequeue failed for display " + displayId(), e);
+                if (encoder.active && !released) {
+                    Log.e(TAG, "encoder dequeue failed for display " + displayId
+                            + " geometryVersion=" + encoder.geometryVersion, e);
                 }
                 break;
             }
             if (index >= 0) {
                 try {
-                    ByteBuffer output = codec.getOutputBuffer(index);
+                    ByteBuffer output = encoder.codec.getOutputBuffer(index);
                     if (output == null) {
                         continue;
                     }
@@ -234,14 +347,16 @@ final class WindowOutput implements AutoCloseable {
                     output.get(bytes);
                     byte[] annexB = toAnnexB(bytes);
                     if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
-                        synchronized (streamLock) {
-                            codecConfig = annexB;
-                            streamNeedsConfig = true;
-                            streamAwaitingKey = true;
+                        synchronized (stateLock) {
+                            if (encoder == generation) {
+                                codecConfig = annexB;
+                                streamNeedsConfig = true;
+                                streamAwaitingKey = true;
+                            }
                         }
-                        sendAttached(info, annexB, true);
+                        sendAttached(encoder, info, annexB, true);
                     } else {
-                        sendAttached(info, annexB, false);
+                        sendAttached(encoder, info, annexB, false);
                     }
                 } catch (IOException e) {
                     Log.w(TAG, "video stream write failed: " + e.getMessage());
@@ -249,66 +364,53 @@ final class WindowOutput implements AutoCloseable {
                     Log.w(TAG, "video encoder output failed: " + e.getMessage());
                 } finally {
                     try {
-                        codec.releaseOutputBuffer(index, false);
+                        encoder.codec.releaseOutputBuffer(index, false);
                     } catch (RuntimeException ignored) {
-                        // The codec can be released concurrently during close.
+                        // The codec can be released concurrently during resize or close.
                     }
                 }
             } else if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                cacheFormatConfig();
+                cacheFormatConfig(encoder);
             } else if (index == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED) {
-                Log.i(TAG, "video encoder output buffers changed for display " + displayId());
+                Log.i(TAG, "video encoder output buffers changed for display " + displayId
+                        + " geometryVersion=" + encoder.geometryVersion);
             }
         }
     }
 
-    private void cacheFormatConfig() {
+    private void cacheFormatConfig(EncoderGeneration encoder) {
         try {
-            MediaFormat format = codec.getOutputFormat();
+            MediaFormat format = encoder.codec.getOutputFormat();
             ByteBuffer first = format.getByteBuffer("csd-0");
             ByteBuffer second = format.getByteBuffer("csd-1");
             byte[] combined = concatAnnexB(first, second);
             if (combined != null) {
-                synchronized (streamLock) {
-                    codecConfig = combined;
-                    streamNeedsConfig = true;
+                synchronized (stateLock) {
+                    if (encoder == generation) {
+                        codecConfig = combined;
+                        streamNeedsConfig = true;
+                    }
                 }
             }
         } catch (RuntimeException e) {
-            Log.w(TAG, "cannot cache H.264 output format", e);
+            Log.w(TAG, "cannot cache H.264 output format for geometry "
+                    + encoder.geometryVersion, e);
         }
     }
 
-    private static byte[] concatAnnexB(ByteBuffer first, ByteBuffer second) {
-        if (first == null) {
-            return null;
-        }
-        try {
-            ByteArrayOutputStream output = new ByteArrayOutputStream();
-            appendAnnexB(output, first);
-            if (second != null) {
-                appendAnnexB(output, second);
-            }
-            return output.toByteArray();
-        } catch (IOException e) {
-            throw new IllegalStateException(e);
-        }
-    }
-
-    private static void appendAnnexB(ByteArrayOutputStream output, ByteBuffer buffer)
-            throws IOException {
-        ByteBuffer duplicate = buffer.duplicate();
-        byte[] bytes = new byte[duplicate.remaining()];
-        duplicate.get(bytes);
-        output.write(toAnnexB(bytes));
-    }
-
-    private void sendAttached(MediaCodec.BufferInfo info, byte[] bytes, boolean config)
+    private void sendAttached(
+            EncoderGeneration encoder,
+            MediaCodec.BufferInfo info,
+            byte[] bytes,
+            boolean config)
             throws IOException {
         MediaStream current;
         byte[] configBytes;
         boolean sendConfig;
-        synchronized (streamLock) {
+        synchronized (stateLock) {
+            if (encoder != generation || !encoder.active) {
+                return;
+            }
             if (!config && (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0) {
                 lastKeyFrame = bytes;
                 lastKeyPresentationTimeUs = info.presentationTimeUs;
@@ -335,17 +437,25 @@ final class WindowOutput implements AutoCloseable {
         try {
             if (sendConfig) {
                 current.writeFrame(++sequence, videoPayload(
-                        info.presentationTimeUs, MediaCodec.BUFFER_FLAG_CODEC_CONFIG, configBytes));
-                synchronized (streamLock) {
-                    if (current == stream) {
+                        info.presentationTimeUs,
+                        MediaCodec.BUFFER_FLAG_CODEC_CONFIG,
+                        encoder.geometryVersion,
+                        configBytes));
+                synchronized (stateLock) {
+                    if (current == stream && encoder == generation) {
                         streamNeedsConfig = false;
                     }
                 }
             }
             current.writeFrame(++sequence, videoPayload(
-                    info.presentationTimeUs, info.flags, bytes));
-            synchronized (streamLock) {
-                if (current == stream && (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0) {
+                    info.presentationTimeUs,
+                    info.flags,
+                    encoder.geometryVersion,
+                    bytes));
+            synchronized (stateLock) {
+                if (current == stream
+                        && encoder == generation
+                        && (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0) {
                     streamAwaitingKey = false;
                 }
             }
@@ -355,27 +465,105 @@ final class WindowOutput implements AutoCloseable {
         }
     }
 
-    private byte[] videoPayload(long presentationTimeUs, int codecFlags, byte[] bytes) {
+    private byte[] videoPayload(
+            long presentationTimeUs, int codecFlags, int geometryVersion, byte[] bytes) {
         ByteBuffer payload = ByteBuffer.allocate(CONFIG_FRAME_HEADER_SIZE + bytes.length)
                 .order(ByteOrder.LITTLE_ENDIAN);
         payload.putLong(presentationTimeUs);
         payload.putInt(codecFlags);
-        payload.putInt(1);
+        payload.putInt(geometryVersion);
         payload.put(bytes);
         return payload.array();
     }
 
     private void detachFailedStream(MediaStream failed) {
-        synchronized (streamLock) {
+        synchronized (stateLock) {
             if (stream != failed) {
                 return;
             }
             stream = null;
-            streamReady = false;
-            streamNeedsConfig = true;
-            streamAwaitingKey = true;
+            resetStreamState();
         }
         failed.close();
+    }
+
+    private boolean rollbackSurface(EncoderGeneration current) {
+        try {
+            display.resize(
+                    current.spec.width, current.spec.height, current.spec.densityDpi);
+            display.setSurface(current.surface);
+            return true;
+        } catch (RuntimeException e) {
+            Log.e(TAG, "cannot restore virtual display after resize failure", e);
+            return false;
+        }
+    }
+
+    private void requestSyncFrame(EncoderGeneration encoder) {
+        Bundle parameters = new Bundle();
+        parameters.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+        try {
+            encoder.codec.setParameters(parameters);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "cannot request H.264 sync frame for display " + displayId
+                    + " geometryVersion=" + encoder.geometryVersion, e);
+        }
+    }
+
+    private void resetStreamState() {
+        codecConfig = null;
+        lastKeyFrame = null;
+        lastKeyPresentationTimeUs = 0;
+        lastKeyFlags = 0;
+        streamNeedsConfig = true;
+        streamAwaitingKey = true;
+        streamReady = false;
+    }
+
+    private BridgeError geometryError(DisplaySpec spec, Exception cause) {
+        return new BridgeError(
+                "INTERNAL",
+                "cannot apply geometry "
+                        + spec.width + "x" + spec.height + "@" + spec.densityDpi
+                        + ": " + codecErrorDetail(cause),
+                false);
+    }
+
+    private static String codecErrorDetail(Exception exception) {
+        String detail = exception.getClass().getSimpleName() + ": " + exception.getMessage();
+        if (exception instanceof MediaCodec.CodecException) {
+            MediaCodec.CodecException codecException =
+                    (MediaCodec.CodecException) exception;
+            detail += " errorCode=" + codecException.getErrorCode()
+                    + " transient=" + codecException.isTransient()
+                    + " recoverable=" + codecException.isRecoverable()
+                    + " diagnostic=" + codecException.getDiagnosticInfo();
+        }
+        return detail;
+    }
+
+    private static byte[] concatAnnexB(ByteBuffer first, ByteBuffer second) {
+        if (first == null) {
+            return null;
+        }
+        try {
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            appendAnnexB(output, first);
+            if (second != null) {
+                appendAnnexB(output, second);
+            }
+            return output.toByteArray();
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static void appendAnnexB(ByteArrayOutputStream output, ByteBuffer buffer)
+            throws IOException {
+        ByteBuffer duplicate = buffer.duplicate();
+        byte[] bytes = new byte[duplicate.remaining()];
+        duplicate.get(bytes);
+        output.write(toAnnexB(bytes));
     }
 
     private static byte[] toAnnexB(byte[] input) {
@@ -402,34 +590,45 @@ final class WindowOutput implements AutoCloseable {
         return offset == input.length ? output.toByteArray() : input;
     }
 
+    private static void releaseEncoder(EncoderGeneration encoder) {
+        encoder.active = false;
+        Thread thread = encoder.thread;
+        if (thread != null) {
+            thread.interrupt();
+            try {
+                thread.join(1000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        try {
+            encoder.codec.stop();
+        } catch (RuntimeException ignored) {
+            // A failed encoder must still release its resources.
+        }
+        encoder.codec.release();
+        encoder.surface.release();
+    }
+
     @Override
     public void close() {
-        MediaStream current;
-        synchronized (streamLock) {
+        EncoderGeneration current;
+        MediaStream currentStream;
+        synchronized (stateLock) {
             if (released) {
                 return;
             }
             released = true;
-            current = stream;
+            current = generation;
+            current.active = false;
+            currentStream = stream;
             stream = null;
-            streamReady = false;
+            resetStreamState();
         }
-        if (current != null) {
-            current.close();
+        if (currentStream != null) {
+            currentStream.close();
         }
         display.release();
-        encoderThread.interrupt();
-        encoderSurface.release();
-        try {
-            encoderThread.join(1000);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
-        try {
-            codec.stop();
-        } catch (RuntimeException ignored) {
-            // A failed encoder must still release its resources.
-        }
-        codec.release();
+        releaseEncoder(current);
     }
 }

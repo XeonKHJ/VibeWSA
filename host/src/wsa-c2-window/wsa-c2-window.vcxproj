@@ -88,6 +88,7 @@
       <PrecompiledHeader>Create</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="CliOptions.cpp" />
+    <ClCompile Include="C3Application.cpp" />
     <ClCompile Include="Protocol.cpp" />
     <ClCompile Include="VideoPipeline.cpp" />
     <ClCompile Include="main.cpp" />
@@ -95,6 +96,7 @@
   <ItemGroup>
     <ClInclude Include="pch.h" />
     <ClInclude Include="CliOptions.h" />
+    <ClInclude Include="C3Application.h" />
     <ClInclude Include="Protocol.h" />
     <ClInclude Include="VideoPipeline.h" />
   </ItemGroup>

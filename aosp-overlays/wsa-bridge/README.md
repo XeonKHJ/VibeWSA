@@ -13,6 +13,8 @@ Android 侧的宿主桥服务，实现 [宿主桥协议](../../docs/protocol.md)
 | C2 显示 | `DisplayManager` 私有可信虚拟显示器 + `MediaCodec` H.264 输入 Surface | 应用由 `ActivityOptions` 启动到独立 `displayId`；编码后的 Annex-B NAL 经 `0x5754` 画面连接发送 |
 | C2 输入 | `SetFocus` 门控 + `InputManager.injectInputEvent(..., targetUid)` | 事件同时限定 `displayId` 和目标 UID；不向其他窗口或默认显示器串输入 |
 
+| C3 几何 | `VirtualDisplay.resize` 保留 display/task；新 `MediaCodec` Surface 按 generation 替换 | v1.2 `expectedGeometryVersion` 拒绝旧 StreamHello/输入；只关闭和重连发生变化的窗口 |
+
 日志标签 `WsaBridge`：监听端口、会话建立/替换/结束、安装与窗口映射、被拒绝的请求。
 
 修改协议时同时更新 [docs/protocol.md](../../docs/protocol.md) 和宿主 [Wsa.Host.Bridge](../../host/README.md)。

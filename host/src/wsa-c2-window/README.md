@@ -1,9 +1,10 @@
-# C2 Windows host window
+# C2/C3 Windows host window
 
 This directory contains the unpackaged, self-contained x64 C++/WinRT C2 host.
-It owns one WinUI 3 `Window` and one `SwapChainPanel`; H.264 is decoded by a
-hardware-only Media Foundation MFT into a D3D11 texture and converted/presented
-through D3D11 video processing and a DXGI composition swap chain.
+The default C2 mode owns one WinUI 3 `Window`; adding `--second-activity` selects
+C3 mode with a second `Window`. Each window has its own `SwapChainPanel`, D3D11
+renderer, hardware-only Media Foundation H.264 MFT, counters, focus state and
+`0x5754` stream. C3 shares one `0x5753` control connection.
 
 ## Build
 
@@ -65,6 +66,44 @@ no software decode, `Image`, or `SoftwareBitmap` fallback. Input is scoped by th
 single `windowId` and normal mouse, pointer, arrow, editing, modifier, digit,
 letter, and F-key events are mapped to Android key/motion events.
 
+## C3 two-window mode
+
+Open a second activity in the same installed APK:
+
+```powershell
+& .\host\src\wsa-c2-window\bin\Release\x64\wsa-c2-window.exe `
+  --vm-id $vmId `
+  --apk C:\ProgramData\WsaHyperV\C3\apks\WsaDexProbe.apk `
+  --package org.wsa.probe.dex `
+  --activity .MainActivity `
+  --second-activity .LockedActivity
+```
+
+`--second-width`, `--second-height`, `--second-density`, and `--second-fps`
+configure the second display. Native resize, maximize, restore, DPI changes and
+minimize are mapped to v1.2 `UpdateGeometry`; `F11` toggles
+`AppWindowPresenterKind::FullScreen`. The Android task/display identity remains
+stable while only the affected stream and decoder are restarted.
+
+Automated C3 mode is:
+
+```powershell
+& .\host\src\wsa-c2-window\bin\Release\x64\wsa-c2-window.exe `
+  --vm-id $vmId `
+  --apk C:\ProgramData\WsaHyperV\C3\apks\WsaDexProbe.apk `
+  --package org.wsa.probe.dex `
+  --activity .MainActivity --second-activity .LockedActivity `
+  --c3-acceptance --duration-seconds 10 `
+  --screenshot C:\evidence\c3-window1.png `
+  --second-screenshot C:\evidence\c3-window2.png
+```
+
+It validates two distinct displays/HWNDs, isolated input, responsive and locked
+layouts, maximize/fullscreen/restore, minimize/restore, independent close, per-
+window hardware decode and per-window frame statistics. Use
+`tools\probe-hyperv-c3.ps1 -ObserveWithAdb -Cleanup` for the complete Hyper-V
+VM lifecycle and guest-side log/display/task checks.
+
 The guest software encoder can take more than 10 seconds for its first cold
 frame, so acceptance waits up to 30 seconds for the first presented frame, then
 clears warm-up latency/backlog and measures a full 10-second interval. The C2
@@ -72,5 +111,6 @@ probe VM uses 4 vCPUs; `New-WsaHyperVVm` keeps its 2-vCPU default for B2/C1.
 AF_HYPERV video receive is blocking, and shutdown closes the socket before
 joining the network thread.
 
-Run-time validation still requires a C2-enabled guest image. C2 does not add the
-privileged-agent/UAC separation; validation may run this executable elevated.
+Run-time validation requires a C2- or C3-enabled guest image. The window host
+does not add the privileged-agent/UAC separation; validation may run this
+executable elevated.

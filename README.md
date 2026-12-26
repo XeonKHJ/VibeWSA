@@ -2,7 +2,7 @@
 
 在 Hyper-V Gen 2 VM 中运行自编 AOSP，让 Android 应用以独立 Windows 窗口运行。Windows 管理窗口、键鼠和网络接入；Android 保留应用运行时、权限模型和窗口内部布局。
 
-**当前状态：A1、A2、B1、B2、C1、C2 通过。** 自编 AOSP `android-17.0.0_r2` 已在 Hyper-V Gen 2 上启动；Windows 可通过 Hyper-V Socket 安装、启动和关闭应用，并在 WinUI 3 独立窗口中硬件解码该应用的虚拟显示器画面，鼠标与键盘按 `displayId`/UID 隔离。下一项是 C3：双窗口与窗口生命周期。
+**当前状态：A1、A2、B1、B2、C1、C2 通过；C3 实现已完成，等待真实 Hyper-V 冷启动验收。** 自编 AOSP `android-17.0.0_r2` 已在 Hyper-V Gen 2 上启动；Windows 可通过 Hyper-V Socket 安装、启动和关闭应用，并在 WinUI 3 独立窗口中硬件解码该应用的虚拟显示器画面，鼠标与键盘按 `displayId`/UID 隔离。C3 增加第二个 HWND、真实 resize/DPI、presenter 生命周期、输入隔离和独立视频流重启。
 
 | 文档 | 用途 |
 |---|---|

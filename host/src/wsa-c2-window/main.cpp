@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "CliOptions.h"
+#include "C3Application.h"
 #include "Protocol.h"
 #include "VideoPipeline.h"
 
@@ -229,7 +230,7 @@ struct C2Application : ApplicationT<C2Application>
                         g_options.vmId,
                         kControlPort,
                         std::chrono::seconds(g_options.connectWaitSeconds)));
-                const auto sessionId = control->Hello();
+                const auto sessionId = control->Hello(1);
                 std::cout << "session_id=" << sessionId << '\n';
                 std::cout << "installing " << g_options.apkPath.string() << '\n';
                 control->Install(g_options.apkPath, g_options.packageName);
@@ -252,7 +253,7 @@ struct C2Application : ApplicationT<C2Application>
                     try
                     {
                         m_video = std::make_unique<VideoPipeline>(
-                            g_options, sessionId, m_panel, m_counters);
+                            g_options, sessionId, kWindowId, 1, m_panel, m_counters);
                         m_video->Start();
                         m_videoReady.store(true, std::memory_order_release);
                         if (m_closing.load(std::memory_order_acquire))
@@ -780,6 +781,11 @@ int wmain(int argc, wchar_t** argv)
     MFShutdown();
     try
     {
+        if (g_options.IsC3())
+        {
+            RunC3Application(g_options);
+            return g_exitCode.load(std::memory_order_acquire);
+        }
         Application::Start([](auto&&) {
             make<C2Application>();
         });

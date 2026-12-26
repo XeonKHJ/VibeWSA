@@ -138,6 +138,24 @@ public sealed class BridgeClient : IDisposable
     public JsonObject CloseWindow(long windowId) =>
         Request(BridgeProtocol.CloseWindow, new JsonObject { ["windowId"] = windowId }, BridgeProtocol.RequestTimeout);
 
+    public JsonObject UpdateGeometry(
+        long windowId,
+        int width,
+        int height,
+        int densityDpi,
+        int expectedGeometryVersion) =>
+        Request(
+            BridgeProtocol.UpdateGeometry,
+            new JsonObject
+            {
+                ["windowId"] = windowId,
+                ["width"] = width,
+                ["height"] = height,
+                ["densityDpi"] = densityDpi,
+                ["expectedGeometryVersion"] = expectedGeometryVersion,
+            },
+            BridgeProtocol.RequestTimeout);
+
     public JsonObject SetFocus(long windowId, bool focused) =>
         Request(
             BridgeProtocol.SetFocus,

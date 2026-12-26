@@ -737,9 +737,17 @@ int HardwareDecoder::ProcessPendingOutputs(
 VideoPipeline::VideoPipeline(
     const CliOptions& options,
     std::string sessionId,
+    uint32_t windowId,
+    uint32_t expectedGeometryVersion,
     SwapChainPanel const& panel,
     PerformanceCounters& counters) :
-    m_options(options), m_sessionId(std::move(sessionId)), m_panel(panel), m_counters(counters)
+    m_options(options),
+    m_sessionId(std::move(sessionId)),
+    m_windowId(windowId),
+    m_expectedGeometryVersion(expectedGeometryVersion),
+    m_presentedAtStart(counters.framesPresented.load(std::memory_order_relaxed)),
+    m_panel(panel),
+    m_counters(counters)
 {
 }
 
@@ -788,7 +796,10 @@ StreamMetadata VideoPipeline::Start()
             const auto streamHelloSentQpc = QueryPerformanceNow();
             JsonObject hello;
             hello.SetNamedValue(L"sessionId", JsonValue::CreateStringValue(winrt::to_hstring(m_sessionId)));
-            hello.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(1));
+            hello.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(m_windowId));
+            hello.SetNamedValue(
+                L"expectedGeometryVersion",
+                JsonValue::CreateNumberValue(m_expectedGeometryVersion));
             const auto text = ToUtf8(hello.Stringify().c_str());
             stream->SendFrame(kStreamHello, 1, {reinterpret_cast<const uint8_t*>(text.data()), text.size()});
             const auto response = stream->ReceiveFrame(std::chrono::seconds(30), kMaxJson);
@@ -804,6 +815,10 @@ StreamMetadata VideoPipeline::Start()
             m_metadata.height = static_cast<uint32_t>(metadata.GetNamedNumber(L"height"));
             m_metadata.densityDpi = static_cast<uint32_t>(metadata.GetNamedNumber(L"densityDpi"));
             m_metadata.fps = static_cast<uint32_t>(metadata.GetNamedNumber(L"fps"));
+            m_metadata.displayId =
+                static_cast<uint64_t>(metadata.GetNamedNumber(L"displayId"));
+            m_metadata.geometryVersion =
+                static_cast<uint32_t>(metadata.GetNamedNumber(L"geometryVersion"));
             m_metadata.guestMonotonicUs =
                 static_cast<uint64_t>(metadata.GetNamedNumber(L"guestMonotonicUs"));
             const auto sentUs = PerformanceTimestampUs(streamHelloSentQpc);
@@ -825,6 +840,16 @@ StreamMetadata VideoPipeline::Start()
             {
                 throw std::runtime_error("StreamHello returned invalid dimensions");
             }
+            if (!m_metadata.displayId || !m_metadata.geometryVersion)
+            {
+                throw std::runtime_error("StreamHello returned an invalid display or geometry");
+            }
+            if (m_expectedGeometryVersion &&
+                m_metadata.geometryVersion != m_expectedGeometryVersion)
+            {
+                throw std::runtime_error(
+                    "StreamHello geometryVersion did not match expected version");
+            }
             promise.set_value(m_metadata);
             m_ready.store(true, std::memory_order_release);
 
@@ -840,6 +865,11 @@ StreamMetadata VideoPipeline::Start()
                 decoded.presentationTimeUs = ReadUInt64(bytes.first<8>());
                 decoded.codecFlags = ReadUInt32(bytes.subspan<8, 4>());
                 decoded.geometryVersion = ReadUInt32(bytes.subspan<12, 4>());
+                if (decoded.geometryVersion != m_metadata.geometryVersion)
+                {
+                    m_counters.framesDropped.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
                 decoded.receivedAt = QueryPerformanceNow();
                 decoded.bytes.assign(bytes.begin() + 16, bytes.end());
                 if (h264Dump.is_open())
@@ -898,6 +928,8 @@ StreamMetadata VideoPipeline::Start()
                   << " height=" << metadata.height
                   << " densityDpi=" << metadata.densityDpi
                   << " fps=" << metadata.fps
+                  << " displayId=" << metadata.displayId
+                  << " geometryVersion=" << metadata.geometryVersion
                   << " guestMonotonicUs=" << metadata.guestMonotonicUs
                   << " hostGuestOffsetUs=" << metadata.hostMonotonicUsOffset
                   << " hardwareDecode=true\n";
@@ -944,7 +976,7 @@ bool VideoPipeline::WaitForFirstFrame(std::chrono::seconds timeout)
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     while (std::chrono::steady_clock::now() < deadline)
     {
-        if (m_counters.framesPresented.load(std::memory_order_relaxed) > 0)
+        if (m_counters.framesPresented.load(std::memory_order_relaxed) > m_presentedAtStart)
         {
             return true;
         }
@@ -954,7 +986,7 @@ bool VideoPipeline::WaitForFirstFrame(std::chrono::seconds timeout)
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
-    return m_counters.framesPresented.load(std::memory_order_relaxed) > 0;
+    return m_counters.framesPresented.load(std::memory_order_relaxed) > m_presentedAtStart;
 }
 
 bool VideoPipeline::WaitForFrames(std::chrono::seconds duration)

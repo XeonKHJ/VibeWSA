@@ -8,6 +8,10 @@
 | `WsaNativeProbe` | JNI；APK 只预期包含 `x86_64` 原生库 |
 | `WsaWebViewProbe` | Framework WebView 和本地 HTML 资源 |
 
+`WsaDexProbe` 同时输出旧的 `C2_*` 标记和 C3 的
+`C3_GEOMETRY`、`C3_POINTER_OK`、`C3_TEXT`，每条 C3 输入/几何日志都带
+`displayId` 和 `activity`，用于区分响应式窗口与 `LockedActivity`。
+
 在宿主仓库中修改源码，再复制到 AOSP 树的专用 `vendor/wsa/wsa-tests` 目录：
 
 ```bash

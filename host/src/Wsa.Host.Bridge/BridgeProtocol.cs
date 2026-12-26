@@ -8,7 +8,7 @@ public static class BridgeProtocol
     public const uint Magic = 0x42415357;
     public const int HeaderSize = 16;
     public const int Major = 1;
-    public const int Minor = 1;
+    public const int Minor = 2;
     public const int MaxJson = 64 * 1024;
     public const int MaxData = 1024 * 1024;
 

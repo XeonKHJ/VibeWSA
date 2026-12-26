@@ -2,7 +2,7 @@
 
 **状态：A1、A2、B1、B2、C1、C2 已通过。**
 
-**下一项：C3 — 双窗口与窗口生命周期。** C2 已在 WinUI 3 `HWND` 内显示独立 Android `displayId` 的 H.264 画面，并验证按显示器/UID 路由的鼠标与键盘、关闭回收和硬件 D3D11 解码；C1 与 B2 在同一最终镜像上回归通过。
+**下一项：C3 — 双窗口与窗口生命周期。** C2 已在 WinUI 3 `HWND` 内显示独立 Android `displayId` 的 H.264 画面，并验证按显示器/UID 路由的鼠标与键盘、关闭回收和硬件 D3D11 解码；C3 的 guest/host/probe/PowerShell 实现及最小构建已完成，但尚未获得真实 Hyper-V 五项验收证据，因此仍保持未完成。
 
 | 项目 | 当前记录 |
 |---|---|
@@ -12,11 +12,11 @@
 | WSL 2 构建环境 | Ubuntu 26.04 LTS x86_64；WSL 30 GiB RAM / 20 GiB swap；源码和输出均在 ext4；必需工具检查通过 |
 | Linux/KVM 对照环境 | 普通用户已加入 `kvm`；`/dev/kvm` 可读写 |
 | Windows 代理 | WSL 镜像网络；`http://localhost:1080` 能访问 AOSP 源码 |
-| Windows Hyper-V 宿主 | 已提升权限；`vmms` 运行；`WsaHyperVB1` 为 Gen 2，停止后保留在 `C:\ProgramData\WsaHyperV\B1` |
+| Windows Hyper-V 宿主 | 已提升权限；`vmms` 运行。历史 `WsaHyperVB1`、`WsaHyperVB2` 和手动体验用 `WsaHyperVC1`/C2 VM 已清理；验收时从独立目录重新创建临时 VM |
 | C2 宿主呈现 | WinUI 3 Window + C++/WinRT + `SwapChainPanel` + D3D11/DXGI + Media Foundation 硬件 H.264 解码；最终冷启动实测 30.9 fps、0% 丢帧、P95 27.194 ms |
 | 验收结果 | A1、A2、B1、B2、C1、C2 通过；C3-D1 未验证 |
-| 复现 | 按 [复现手册](reproduce.md) 执行；源码树由 `tools/verify-aosp-tree.sh` 校验，C1 步骤见第 7 节、C2 步骤见第 8 节 |
-| 已知阻塞 | 无；日常 `WsaHyperVB2` 仍是 C2 之前的镜像。更新它会覆盖数据盘 |
+| 复现 | 按 [复现手册](reproduce.md) 执行；源码树由 `tools/verify-aosp-tree.sh` 校验，C1/C2/C3 分别见第 7/8/9 节 |
+| 已知阻塞 | 无代码或环境阻塞；C3 尚待最终镜像打包与真实 Hyper-V 验收。测试 VM 按需创建并在验收后删除 |
 
 ### A1 — 2026-12-23 — 通过
 

@@ -10,6 +10,8 @@ struct StreamMetadata
     uint32_t height{};
     uint32_t densityDpi{};
     uint32_t fps{};
+    uint64_t displayId{};
+    uint32_t geometryVersion{};
     uint64_t guestMonotonicUs{};
     int64_t hostMonotonicUsOffset{};
 };
@@ -120,6 +122,8 @@ public:
     VideoPipeline(
         const CliOptions& options,
         std::string sessionId,
+        uint32_t windowId,
+        uint32_t expectedGeometryVersion,
         winrt::Microsoft::UI::Xaml::Controls::SwapChainPanel const& panel,
         PerformanceCounters& counters);
     ~VideoPipeline();
@@ -135,6 +139,9 @@ private:
     static constexpr size_t kFrameQueueLimit = 16;
     CliOptions m_options;
     std::string m_sessionId;
+    uint32_t m_windowId{};
+    uint32_t m_expectedGeometryVersion{};
+    uint64_t m_presentedAtStart{};
     winrt::Microsoft::UI::Xaml::Controls::SwapChainPanel m_panel;
     PerformanceCounters& m_counters;
     std::atomic<bool> m_stopping{};
