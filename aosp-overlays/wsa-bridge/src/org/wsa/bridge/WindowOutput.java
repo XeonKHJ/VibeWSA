@@ -194,7 +194,6 @@ final class WindowOutput implements AutoCloseable {
                     throw BridgeError.invalidWindow("window output changed while resizing");
                 }
                 try {
-                    display.setSurface(null);
                     display.resize(next.spec.width, next.spec.height, next.spec.densityDpi);
                     display.setSurface(next.surface);
                 } catch (RuntimeException e) {

@@ -68,6 +68,8 @@ public:
         ID3D11Texture2D* texture,
         uint32_t subresource,
         const std::filesystem::path& screenshotPath);
+    void UpdateCompositionScale();
+    void RunCompositionScaleTest();
     void Resize(
         uint32_t sourceWidth,
         uint32_t sourceHeight,
@@ -92,6 +94,7 @@ private:
     void CreateDevice();
     void CreateSwapChain();
     void SetSwapChainTransform();
+    void SetSwapChainTransform(float scaleX, float scaleY);
     void CreateVideoProcessor();
 };
 
@@ -119,6 +122,7 @@ private:
     std::filesystem::path m_screenshotPath;
     std::atomic<bool>& m_stopping;
     uint32_t m_presentedFrames{};
+    bool m_firstScreenshotSaved{};
     UINT m_dxgiToken = 0;
     bool m_async = false;
     bool m_providesSamples = false;
@@ -150,9 +154,12 @@ public:
 
     StreamMetadata Start();
     bool WaitForFirstFrame(std::chrono::seconds timeout);
+    bool WaitForStreamHealth(std::chrono::seconds duration);
     void BeginBenchmark();
     bool WaitForFrames(std::chrono::seconds duration);
     bool ScreenshotSaved() const noexcept;
+    void UpdateCompositionScale();
+    void RunCompositionScaleTest();
     void Stop();
 
 private:

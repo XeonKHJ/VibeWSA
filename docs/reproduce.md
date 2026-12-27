@@ -364,7 +364,17 @@ C2 验收按顺序执行：
 
 如果当前 Windows 工作区放不下请求的 `720x1280`，宿主先以 WinUI 首次稳定客户区为准并记录 `initial_winui_client=...`；此时 `OpenApp` 会收到实际客户区而不是让 DWM 自动裁切固定尺寸。原性能基线只在可容纳 720x1280 的工作区比较。
 
-脚本保持固定的 720x1280 性能口径。人工运行 `wsa-c2-window.exe` 时可用原生 Windows 边框 resize、最大化和 restore；每次最终物理客户区都经过 `FitDisplaySize`，按原比例向下量化到 16 像素边界，guest/source 单边不超过 2560、总像素不超过 4,194,304，然后通过 `UpdateGeometry` 改变 Android display、编码器与视频连接。D3D backbuffer 仍使用完整物理 HWND 尺寸，因此 `3840x2054` 最大化可以由 `2560x1360` guest 流无黑边拉满；DXGI 还应用 inverse `CompositionScale`，避免 WinUI 在物理 backbuffer 上再做 150%/200% 缩放。raw HWND 每秒兜底一次，防止 maximize/presenter 事件丢失；新代首帧最多等待 90 秒，完整 geometry transition 最多 180 秒。验收 resize 后必须在 ADB 日志看到 `C3_GEOMETRY` 的真实新尺寸与方向，并确认新 `StreamHello.geometryVersion`、首帧、输入坐标和 task/display 身份继续匹配；同时比较 `--screenshot` 与 `PrintWindow` 客户区，最佳位移必须为 `(0,0)`，否则仍算可见画面裁切。
+脚本保持固定的 720x1280 性能口径。人工运行 `wsa-c2-window.exe` 时可用原生 Windows 边框 resize、最大化和 restore；每次最终物理客户区都经过 `FitDisplaySize`，按原比例向下量化到 16 像素边界，guest/source 单边不超过 2560、总像素不超过 4,194,304，然后通过 `UpdateGeometry` 改变 Android display、编码器与视频连接。D3D backbuffer 仍使用完整物理 HWND 尺寸，因此 `3840x2054` 最大化可以由 `2560x1360` guest 流无黑边拉满；DXGI 还应用 inverse `CompositionScale`，避免 WinUI 在物理 backbuffer 上再做 150%/200% 缩放。Android density 不由 Windows host DPI 重新计算，而保持初始值；跨 monitor 只改变物理/guest 像素几何。raw HWND 每秒兜底一次，防止 maximize/presenter 事件丢失；新代首帧最多等待 90 秒，完整 geometry transition 最多 180 秒。验收 resize 后必须在 ADB 日志看到 `C3_GEOMETRY` 的真实新尺寸与方向，并确认新 `StreamHello.geometryVersion`、首帧、输入坐标和 task/display 身份继续匹配；同时比较 `--screenshot` 与 `PrintWindow` 客户区，最佳位移必须为 `(0,0)`，否则仍算可见画面裁切。
+
+显示器拓扑变化的最小软件回归同时使用 `--composition-scale-test` 和
+`--cross-dpi-test`：前者不依赖测试机当时连接几块屏幕，在同一个 DXGI
+composition swapchain 上依次写入 1.0x、1.5x、2.0x 对应的 inverse matrix，
+调用 `GetMatrixTransform` 逐项校验后恢复真实 scale；后者执行真实 HWND
+小幅 resize/restore，验证 Android density 不变、geometry version 递增、每代有
+新帧且 display/task 身份不变。真实跨屏移动仍需额外记录
+`GetDpiForWindow`、`host_output`、`composition_scale_updated`、geometry
+version 和 visible/backbuffer 对齐结果；关闭/插入显示器导致窗口自动从
+不存在的 monitor 回到主屏时同样必须保持 `Responding=True`。
 
 预期 `C:\ProgramData\WsaHyperV\C2\c2-summary.txt` 至少包含：
 
@@ -541,5 +551,7 @@ Remove-VM -Name WsaHyperVB2 -Force
 | 宿主关闭窗口或验收进程后留下高 CPU `wsa-c2-window` | MFT/WinUI 对象和派生线程还活着，进程通过 `ExitProcess` 时陷在终止路径 | 先 flush MFT、清队列、关闭视频 socket、join；在 UI apartment reset `VideoPipeline` 后再退出。旧的不可终止诊断进程可在 CDB 中按具体 PID 执行 `.kill`，不要按进程名杀 |
 | 首帧存在，但 pointer 不触发 button，键盘没有落到 EditText | task visible 不等于窗口可命中；目标坐标还忽略了 56dp ActionBar | 等首帧并稳定 3 秒；探针 button/EditText 的坐标为 208 px（320 dpi）。pointer down->50 ms->up，之后等 250 ms 再发键 |
 | C2 性能出现低帧率或 P95 恶化 | 4/8/16 帧队列和软件 H.264 I-frame burst 没按真实窗口调优；同一时刻还留有旧调试进程 | 当前验证用 4 vCPU + 16 帧实时队列，并在输入完成后清空 warm-up/backlog；先确认 `0/0` ADB 和没有旧 `wsa-c2-window`，再记录同一 10 秒场景 |
+| 高 DPI resize/maximize 后右下侧出现黑边或内容被裁切 | WinUI `CompositionScale` 再缩放已经以物理像素创建的 backbuffer；只改 swapchain 大小或 source rect 不能覆盖两个坐标系 | backbuffer 使用真实 HWND 物理客户区，video processor 同时设置 source/destination/output rect；composition swapchain 应用 `1 / CompositionScale`，并由 `CompositionScaleChanged` 更新；用 pre-`Present` PNG 与 `PrintWindow` 校验 `(0,0)` 位移 |
+| 跨 DPI resize 后 Android 布局突然变形或静态应用黑屏 | Windows DPI 被二次写入 Android density，并在 display resize 时先移除旧 Surface；静态应用只产首帧，2 秒持续帧健康检查会误杀重启连接 | guest density 保持窗口初始值；先准备新 encoder，再直接原子替换 virtual-display Surface；首帧后只检查 stream/decoder live，连续帧门槛仅用于性能用例 |
 | C2 冷启动超过 420 秒 | 首次 APEX/data/FBE 初始化在当前 Hyper-V/I/O 下可达约 12 分钟 | C2 probe 默认 1800 秒；不能用 Cuttlefish 时长代替 |
 | `package-hyperv-aosp.sh` 已完成 qemu-img，却卡在 WSL `sha256sum -c SHA256SUMS` 的 D+ 状态 | 对 `/mnt/c` 上的多 GiB VHDX 做第二次 drvfs 哈希时可能长期阻塞在 Plan 9 RPC | 保留脚本已生成的 `SHA256SUMS`；在 Windows 管理员 PowerShell 中用 `Get-FileHash` 独立核对所有项。任何一项不符都不得启动验收，也不得标成打包通过 |

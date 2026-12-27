@@ -113,7 +113,6 @@ struct C2Application : ApplicationT<C2Application>
     std::thread m_sessionThread;
     std::thread m_inputThread;
     std::string m_sessionId;
-    uint32_t m_baseWindowsDpi = 96;
     uint32_t m_baseAndroidDpi = 320;
     std::atomic<uint32_t> m_width{};
     std::atomic<uint32_t> m_height{};
@@ -163,7 +162,6 @@ struct C2Application : ApplicationT<C2Application>
         m_root.Children().Append(m_panel);
         m_root.Children().Append(m_statistics);
         m_window.Content(m_root);
-        m_baseWindowsDpi = std::max<UINT>(96, ::GetDpiForWindow(hwnd));
         m_baseAndroidDpi = g_options.densityDpi;
         const auto outer = m_appWindow.Size();
         const auto client = m_appWindow.ClientSize();
@@ -248,6 +246,23 @@ struct C2Application : ApplicationT<C2Application>
         m_root.SizeChanged([this](IInspectable const&, SizeChangedEventArgs const&) {
             RequestGeometry();
         });
+        m_panel.CompositionScaleChanged(
+            [this](IInspectable const&, IInspectable const&) {
+                try
+                {
+                    if (m_video)
+                    {
+                        m_video->UpdateCompositionScale();
+                    }
+                    RequestGeometry();
+                }
+                catch (const std::exception& error)
+                {
+                    ReportError(
+                        std::string("composition scale update failed: ")
+                        + error.what());
+                }
+            });
         m_root.Loaded([this](IInspectable const&, RoutedEventArgs const&) {
             const auto xamlRoot = m_root.XamlRoot();
             if (xamlRoot)
@@ -382,16 +397,8 @@ struct C2Application : ApplicationT<C2Application>
         {
             return;
         }
-        const uint32_t hostDpi =
-            std::max<UINT>(96, ::GetDpiForWindow(reinterpret_cast<HWND>(m_hwnd)));
-        const uint32_t density = std::clamp<uint32_t>(
-            static_cast<uint32_t>(
-                std::lround(
-                    static_cast<double>(m_baseAndroidDpi)
-                    * hostDpi
-                    / m_baseWindowsDpi)),
-            72,
-            640);
+        const uint32_t density =
+            std::clamp<uint32_t>(m_baseAndroidDpi, 72, 640);
         const auto fitted = FitDisplaySize(
             static_cast<int32_t>(client.width),
             static_cast<int32_t>(client.height));
@@ -559,7 +566,7 @@ struct C2Application : ApplicationT<C2Application>
                 throw std::runtime_error(
                     "restarted stream did not present a frame");
             }
-            if (!pipeline->WaitForFrames(std::chrono::seconds(2)))
+            if (!pipeline->WaitForStreamHealth(std::chrono::seconds(2)))
             {
                 throw std::runtime_error(
                     "restarted stream did not remain active");
@@ -680,6 +687,10 @@ struct C2Application : ApplicationT<C2Application>
                             output.height,
                             m_counters);
                         m_video->Start();
+                        if (g_options.compositionScaleTest)
+                        {
+                            m_video->RunCompositionScaleTest();
+                        }
                         m_videoReady.store(true, std::memory_order_release);
                         std::thread([this] {
                             std::this_thread::sleep_for(std::chrono::seconds(1));
@@ -720,6 +731,12 @@ struct C2Application : ApplicationT<C2Application>
                 initialization.get();
                 m_control->SetFocus(kWindowId, true);
                 StartStatisticsTimer();
+                if (g_options.crossDpiTest)
+                {
+                    std::thread([this] {
+                        RunCrossDpiTest();
+                    }).detach();
+                }
                 if (g_options.acceptance)
                 {
                     RunAcceptance();
@@ -751,6 +768,95 @@ struct C2Application : ApplicationT<C2Application>
             }
         });
         m_sessionThread.detach();
+    }
+
+    void RunCrossDpiTest()
+    {
+        if (!m_video
+            || !m_video->WaitForFirstFrame(std::chrono::seconds(90)))
+        {
+            std::cout << "cross_dpi_test summary simulate=FAIL"
+                      << " restore=NOT_RUN display_id=" << m_displayId
+                      << " reason=initial_frame_missing\n";
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        const uint32_t originalWidth =
+            m_width.load(std::memory_order_acquire);
+        const uint32_t originalHeight =
+            m_height.load(std::memory_order_acquire);
+        const uint32_t originalDensity =
+            m_densityDpi.load(std::memory_order_acquire);
+        const uint32_t simulatedWidth =
+            originalWidth > 64 ? originalWidth - 16 : originalWidth + 16;
+        auto transition =
+            [this, originalHeight, originalDensity](
+                uint32_t width, std::string_view phase) {
+            const uint64_t baseline =
+                m_counters.framesPresented.load(std::memory_order_relaxed);
+            const uint32_t baselineVersion =
+                g_geometryVersion.load(std::memory_order_acquire);
+            try
+            {
+                RunOnUi([this, width, originalHeight] {
+                    const auto outer = m_appWindow.Size();
+                    const auto client = m_appWindow.ClientSize();
+                    const int32_t borderWidth = std::max<int32_t>(
+                        0, outer.Width - client.Width);
+                    const int32_t borderHeight = std::max<int32_t>(
+                        0, outer.Height - client.Height);
+                    m_appWindow.Resize(SizeInt32{
+                        static_cast<int32_t>(width) + borderWidth,
+                        static_cast<int32_t>(originalHeight) + borderHeight });
+                });
+                const auto deadline =
+                    std::chrono::steady_clock::now()
+                    + std::chrono::seconds(180);
+                while (std::chrono::steady_clock::now() < deadline)
+                {
+                    if (m_width.load(std::memory_order_acquire) == width
+                        && m_height.load(std::memory_order_acquire)
+                            == originalHeight
+                        && m_densityDpi.load(std::memory_order_acquire)
+                            == originalDensity
+                        && g_geometryVersion.load(std::memory_order_acquire)
+                            > baselineVersion
+                        && m_videoReady.load(std::memory_order_acquire)
+                        && m_counters.framesPresented.load(
+                            std::memory_order_relaxed) > baseline)
+                    {
+                        std::cout << "cross_dpi_test phase=" << phase
+                                  << " width=" << width
+                                  << " density=" << originalDensity
+                                  << " version="
+                                  << g_geometryVersion.load(
+                                      std::memory_order_acquire)
+                                  << " result=PASS\n";
+                        return true;
+                    }
+                    std::this_thread::sleep_for(
+                        std::chrono::milliseconds(100));
+                }
+                throw std::runtime_error("geometry/frame transition timed out");
+            }
+            catch (const std::exception& error)
+            {
+                std::cout << "cross_dpi_test phase=" << phase
+                          << " width=" << width
+                          << " density=" << originalDensity
+                          << " result=FAIL reason=" << error.what()
+                          << '\n';
+                return false;
+            }
+        };
+        const bool simulated = transition(simulatedWidth, "simulate");
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        const bool restored = transition(originalWidth, "restore");
+        std::cout << "cross_dpi_test summary simulate="
+                  << (simulated ? "PASS" : "FAIL")
+                  << " restore=" << (restored ? "PASS" : "FAIL")
+                  << " display_id=" << m_displayId
+                  << '\n';
     }
 
     void StartStatisticsTimer()

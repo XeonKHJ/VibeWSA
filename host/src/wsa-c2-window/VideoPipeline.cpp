@@ -210,14 +210,62 @@ void D3DRenderer::CreateSwapChain()
 
 void D3DRenderer::SetSwapChainTransform()
 {
-    const float compositionScaleX = m_panel.CompositionScaleX();
-    const float compositionScaleY = m_panel.CompositionScaleY();
+    SetSwapChainTransform(
+        m_panel.CompositionScaleX(),
+        m_panel.CompositionScaleY());
+}
+
+void D3DRenderer::SetSwapChainTransform(float scaleX, float scaleY)
+{
     DXGI_MATRIX_3X2_F inverseScale{};
     inverseScale._11 =
-        compositionScaleX > 0.0f ? 1.0f / compositionScaleX : 1.0f;
+        scaleX > 0.0f ? 1.0f / scaleX : 1.0f;
     inverseScale._22 =
-        compositionScaleY > 0.0f ? 1.0f / compositionScaleY : 1.0f;
+        scaleY > 0.0f ? 1.0f / scaleY : 1.0f;
     check_hresult(m_swapChain.as<IDXGISwapChain2>()->SetMatrixTransform(&inverseScale));
+}
+
+void D3DRenderer::UpdateCompositionScale()
+{
+    SetSwapChainTransform();
+}
+
+void D3DRenderer::RunCompositionScaleTest()
+{
+    const float actualScaleX = m_panel.CompositionScaleX();
+    const float actualScaleY = m_panel.CompositionScaleY();
+    const auto swapChain = m_swapChain.as<IDXGISwapChain2>();
+    try
+    {
+        constexpr float scales[] = {1.0f, 1.5f, 2.0f};
+        for (const float scale : scales)
+        {
+            SetSwapChainTransform(scale, scale);
+            DXGI_MATRIX_3X2_F actual{};
+            check_hresult(swapChain->GetMatrixTransform(&actual));
+            const float expected = 1.0f / scale;
+            if (std::abs(actual._11 - expected) > 0.0001f
+                || std::abs(actual._22 - expected) > 0.0001f)
+            {
+                throw std::runtime_error(
+                    "DXGI composition matrix did not round-trip at scale "
+                    + std::to_string(scale));
+            }
+            std::cout << "composition_scale_test scale=" << scale
+                      << " matrix="
+                      << actual._11 << "x" << actual._22
+                      << " result=PASS\n";
+        }
+    }
+    catch (...)
+    {
+        SetSwapChainTransform(actualScaleX, actualScaleY);
+        throw;
+    }
+    SetSwapChainTransform(actualScaleX, actualScaleY);
+    std::cout << "composition_scale_test restored="
+              << actualScaleX << "x" << actualScaleY
+              << " result=PASS\n";
 }
 
 void D3DRenderer::CreateVideoProcessor()
@@ -805,14 +853,21 @@ int HardwareDecoder::ProcessPendingOutputs(
         check_hresult(dxgiBuffer->GetResource(IID_PPV_ARGS(texture.put())));
         check_hresult(dxgiBuffer->GetSubresourceIndex(&subresource));
         counters.framesDecoded.fetch_add(1, std::memory_order_relaxed);
+        const bool saveFirstScreenshot =
+            m_presentedFrames == 0 && !m_firstScreenshotSaved;
+        const bool saveStableScreenshot = m_presentedFrames >= 16;
         const std::filesystem::path screenshotPath =
-            m_presentedFrames >= 16
+            saveFirstScreenshot || saveStableScreenshot
                 ? m_screenshotPath
                 : std::filesystem::path{};
         const bool presented = m_renderer.Present(texture.get(), subresource, screenshotPath);
         if (presented && !screenshotPath.empty())
         {
-            m_screenshotPath.clear();
+            if (saveStableScreenshot)
+            {
+                m_screenshotPath.clear();
+            }
+            m_firstScreenshotSaved = true;
         }
         if (!presented)
         {
@@ -1119,6 +1174,13 @@ bool VideoPipeline::WaitForFrames(std::chrono::seconds duration)
         !m_stopping.load(std::memory_order_acquire);
 }
 
+bool VideoPipeline::WaitForStreamHealth(std::chrono::seconds duration)
+{
+    std::this_thread::sleep_for(duration);
+    return !m_stopping.load(std::memory_order_acquire)
+        && m_ready.load(std::memory_order_acquire);
+}
+
 void VideoPipeline::BeginBenchmark()
 {
     {
@@ -1140,6 +1202,29 @@ bool VideoPipeline::ScreenshotSaved() const noexcept
     return m_options.screenshotPath.empty() ||
         (std::filesystem::is_regular_file(m_options.screenshotPath, error) &&
          std::filesystem::file_size(m_options.screenshotPath, error) > 0);
+}
+
+void VideoPipeline::UpdateCompositionScale()
+{
+    if (!m_renderer)
+    {
+        return;
+    }
+    m_renderer->UpdateCompositionScale();
+    std::cout << "composition_scale_updated="
+              << m_panel.CompositionScaleX()
+              << "x" << m_panel.CompositionScaleY()
+              << '\n';
+}
+
+void VideoPipeline::RunCompositionScaleTest()
+{
+    if (!m_renderer)
+    {
+        throw std::runtime_error("composition scale test has no renderer");
+    }
+    m_renderer->RunCompositionScaleTest();
+    UpdateCompositionScale();
 }
 
 void VideoPipeline::Stop()

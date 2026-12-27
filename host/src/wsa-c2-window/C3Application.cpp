@@ -85,7 +85,6 @@ struct WindowRuntime
     TextBlock statistics{nullptr};
     DispatcherQueue dispatcher{nullptr};
     HWND hwnd{};
-    uint32_t baseWindowsDpi = 96;
     uint32_t baseAndroidDpi = 320;
     RectInt32 savedOuterRect{};
     bool haveSavedOuterRect{};
@@ -217,7 +216,6 @@ void WindowRuntime::Initialize(int32_t x, int32_t y)
     root.Children().Append(statistics);
     window.Content(root);
 
-    baseWindowsDpi = std::max<UINT>(96, ::GetDpiForWindow(hwnd));
     baseAndroidDpi = options.densityDpi;
     const auto outer = appWindow.Size();
     const auto client = appWindow.ClientSize();
@@ -266,6 +264,24 @@ void WindowRuntime::ConfigureEvents()
     root.SizeChanged([this](IInspectable const&, SizeChangedEventArgs const&) {
         RequestGeometry();
     });
+    panel.CompositionScaleChanged(
+        [this](IInspectable const&, IInspectable const&) {
+            try
+            {
+                if (video)
+                {
+                    video->UpdateCompositionScale();
+                }
+                RequestGeometry();
+            }
+            catch (const std::exception& error)
+            {
+                application->ReportError(
+                    *this,
+                    std::string("composition scale update failed: ")
+                    + error.what());
+            }
+        });
     root.Loaded([this](IInspectable const&, RoutedEventArgs const&) {
         const auto xamlRoot = root.XamlRoot();
         if (xamlRoot)
@@ -760,6 +776,10 @@ void C3Application::StartVideoOnUi(WindowRuntime& runtime)
             output.height,
             runtime.counters);
         const auto metadata = runtime.video->Start();
+        if (m_options.compositionScaleTest)
+        {
+            runtime.video->RunCompositionScaleTest();
+        }
         runtime.displayId.store(metadata.displayId);
         runtime.width.store(metadata.width);
         runtime.height.store(metadata.height);
@@ -800,7 +820,7 @@ void C3Application::RestartVideo(WindowRuntime& runtime)
                     "restarted stream did not present a frame for window "
                     + std::to_string(runtime.windowId));
             }
-            if (!runtime.video->WaitForFrames(std::chrono::seconds(2)))
+            if (!runtime.video->WaitForStreamHealth(std::chrono::seconds(2)))
             {
                 throw std::runtime_error(
                     "restarted stream did not remain active for window "
@@ -864,15 +884,8 @@ void C3Application::QueueGeometry(WindowRuntime& runtime)
     {
         return;
     }
-    const uint32_t hostDpi = std::max<UINT>(96, ::GetDpiForWindow(runtime.hwnd));
-    const uint32_t density = std::clamp<uint32_t>(
-        static_cast<uint32_t>(
-            std::lround(
-                static_cast<double>(runtime.baseAndroidDpi)
-                * hostDpi
-                / runtime.baseWindowsDpi)),
-        72,
-        640);
+    const uint32_t density =
+        std::clamp<uint32_t>(runtime.baseAndroidDpi, 72, 640);
     const auto fitted = FitDisplaySize(
         static_cast<int32_t>(client.width),
         static_cast<int32_t>(client.height));

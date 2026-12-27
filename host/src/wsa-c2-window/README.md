@@ -43,7 +43,8 @@ $vmId = (Get-VM WsaHyperVB2).Id
 ```
 
 Optional arguments are `--activity`, `--width`, `--height`, `--density`, `--fps`,
-`--acceptance`, `--duration-seconds`, and `--connect-wait-seconds`.
+`--acceptance`, `--duration-seconds`, `--connect-wait-seconds`, and
+`--composition-scale-test` / `--cross-dpi-test`.
 `--h264-dump` writes the received Annex-B stream to a file for decoder diagnosis.
 `--acceptance` sends focus, touches the probe input target at
 `(width/2, 104*densityDpi/160)`, then types `C2_OK` (`C2_POINTER_OK` and
@@ -94,7 +95,17 @@ Because `SwapChainPanel` composes in DIP space, the physical backbuffer also rec
 an `IDXGISwapChain2` matrix transform of `1 / CompositionScaleX/Y`. Without that
 inverse scale, XAML renders an already-physical surface a second time at 150%/200%
 DPI and crops the right/bottom content; a correct backbuffer screenshot alone would
-not detect that visible-layer failure.
+not detect that visible-layer failure. `CompositionScaleChanged` reapplies the
+matrix immediately so monitor removal, insertion and cross-monitor moves do not
+leave the last swapchain transform active. `--composition-scale-test` verifies
+1.0x, 1.5x and 2.0x inverse-matrix round trips on the same renderer and restores
+the monitor's actual scale; it does not require a particular physical monitor
+topology. Static apps that emit only a few frames receive a first-frame screenshot;
+animated apps retain the later stable-generation screenshot.
+Android density remains the initial requested value when a window changes host
+monitor; only physical/guest dimensions change. The renderer's
+`CompositionScaleChanged` handler and the guest virtual display do the DPI
+translation rather than writing a second Windows DPI factor into Android.
 
 Pointer drag moves use a coalescing input queue: consecutive `move` events retain
 only the latest position, while `down`, `up`, `cancel`, keyboard and focus events
@@ -155,6 +166,12 @@ Pointer cancel/release events are emitted only after an actual down in that
 runtime. The final HWND remains alive until UI-thread finalize so the last WinUI
 dispatcher is not torn down from a background thread. The C2 probe VM uses 4
 vCPUs; `New-WsaHyperVVm` keeps its 2-vCPU default for B2/C1.
+`--cross-dpi-test` performs a real HWND size round trip with Android density held
+constant and verifies a new frame for each geometry generation. Use it with
+`--composition-scale-test` to cover host scale independently of physical monitor
+topology. Restart health after geometry requires a first frame and a live
+stream/decoder; static apps are not required to keep producing animation frames.
+The C2/C3 benchmark path still requires the original continuous-frame thresholds.
 AF_HYPERV video receive is blocking, and shutdown closes the socket before
 joining the network thread.
 

@@ -158,6 +158,14 @@ CliOptions ParseCliOptions(int argc, wchar_t** argv)
         {
             result.connectWaitSeconds = ParseUInt(option, ConsumeValue(index, argc, argv, option), 1);
         }
+        else if (option == L"--composition-scale-test")
+        {
+            result.compositionScaleTest = true;
+        }
+        else if (option == L"--cross-dpi-test")
+        {
+            result.crossDpiTest = true;
+        }
         else if (option == L"--help" || option == L"-h")
         {
             PrintUsage();
@@ -209,6 +217,10 @@ CliOptions ParseCliOptions(int argc, wchar_t** argv)
         throw std::invalid_argument(
             "C3 width and height values must be multiples of 16");
     }
+    if (result.crossDpiTest && result.IsC3())
+    {
+        throw std::invalid_argument("--cross-dpi-test is only supported in C2 mode");
+    }
     return result;
 }
 
@@ -233,5 +245,7 @@ void PrintUsage()
         "  --h264-dump PATH         append received Annex-B H.264 frames for diagnosis\n"
         "  --second-h264-dump PATH  append the second C3 Annex-B stream\n"
         "  --duration-seconds N     acceptance observation duration (default 10)\n"
-        "  --connect-wait-seconds N total initial connection wait (default 15)\n";
+        "  --connect-wait-seconds N total initial connection wait (default 15)\n"
+        "  --composition-scale-test verify 1.0x/1.5x/2.0x DXGI inverse transforms\n"
+        "  --cross-dpi-test          simulate physical geometry at fixed density\n";
 }

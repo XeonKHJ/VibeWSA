@@ -23,6 +23,8 @@ struct CliOptions
     bool c3Acceptance = false;
     uint32_t durationSeconds = 10;
     uint32_t connectWaitSeconds = 15;
+    bool compositionScaleTest = false;
+    bool crossDpiTest = false;
 
     bool IsC3() const noexcept
     {
