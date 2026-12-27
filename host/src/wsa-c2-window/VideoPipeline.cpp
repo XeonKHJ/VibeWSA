@@ -427,10 +427,14 @@ HardwareDecoder::HardwareDecoder(
     D3DRenderer& renderer,
     const StreamMetadata& metadata,
     std::filesystem::path screenshotPath,
+    uint32_t screenshotDelaySeconds,
     std::atomic<bool>& stopping) :
     m_renderer(renderer),
     m_metadata(metadata),
     m_screenshotPath(std::move(screenshotPath)),
+    m_screenshotDelaySeconds(screenshotDelaySeconds),
+    m_screenshotNotBefore(
+        std::chrono::steady_clock::now() + std::chrono::seconds(screenshotDelaySeconds)),
     m_stopping(stopping)
 {
     check_hresult(MFStartup(MF_VERSION));
@@ -853,17 +857,24 @@ int HardwareDecoder::ProcessPendingOutputs(
         check_hresult(dxgiBuffer->GetResource(IID_PPV_ARGS(texture.put())));
         check_hresult(dxgiBuffer->GetSubresourceIndex(&subresource));
         counters.framesDecoded.fetch_add(1, std::memory_order_relaxed);
+        const bool delayedScreenshot =
+            m_screenshotDelaySeconds > 0 &&
+            !m_firstScreenshotSaved &&
+            std::chrono::steady_clock::now() >= m_screenshotNotBefore;
         const bool saveFirstScreenshot =
-            m_presentedFrames == 0 && !m_firstScreenshotSaved;
-        const bool saveStableScreenshot = m_presentedFrames >= 16;
+            m_screenshotDelaySeconds == 0 &&
+            m_presentedFrames == 0 &&
+            !m_firstScreenshotSaved;
+        const bool saveStableScreenshot =
+            m_screenshotDelaySeconds == 0 && m_presentedFrames >= 16;
         const std::filesystem::path screenshotPath =
-            saveFirstScreenshot || saveStableScreenshot
+            saveFirstScreenshot || saveStableScreenshot || delayedScreenshot
                 ? m_screenshotPath
                 : std::filesystem::path{};
         const bool presented = m_renderer.Present(texture.get(), subresource, screenshotPath);
         if (presented && !screenshotPath.empty())
         {
-            if (saveStableScreenshot)
+            if (saveStableScreenshot || delayedScreenshot)
             {
                 m_screenshotPath.clear();
             }
@@ -1093,7 +1104,11 @@ StreamMetadata VideoPipeline::Start()
             m_outputWidth,
             m_outputHeight);
         m_decoder = std::make_unique<HardwareDecoder>(
-            *m_renderer, metadata, m_options.screenshotPath, m_stopping);
+            *m_renderer,
+            metadata,
+            m_options.screenshotPath,
+            m_options.screenshotDelaySeconds,
+            m_stopping);
         m_counters.hardwareDecode.store(true, std::memory_order_release);
         std::cout << "stream metadata codec=" << metadata.codec
                   << " width=" << metadata.width

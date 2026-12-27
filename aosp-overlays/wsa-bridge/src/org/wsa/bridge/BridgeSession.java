@@ -1,7 +1,9 @@
 package org.wsa.bridge;
 
 import android.os.Build;
+import android.os.SELinux;
 import android.os.SystemClock;
+import android.os.SystemProperties;
 import android.util.Log;
 
 import org.json.JSONException;
@@ -10,7 +12,9 @@ import org.json.JSONObject;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.util.Iterator;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.regex.Pattern;
 
@@ -221,7 +225,13 @@ final class BridgeSession implements Runnable {
                     .put("maxJson", Protocol.MAX_JSON)
                     .put("maxData", Protocol.MAX_DATA)
                     .put("sdk", Build.VERSION.SDK_INT)
-                    .put("fingerprint", Build.FINGERPRINT));
+                    .put("fingerprint", Build.FINGERPRINT)
+                    .put("buildType", Build.TYPE)
+                    .put("buildTags", Build.TAGS)
+                    .put("secure", SystemProperties.getBoolean("ro.secure", false))
+                    .put("debuggable", Build.IS_DEBUGGABLE)
+                    .put("selinuxEnforced", SELinux.isSELinuxEnforced())
+                    .put("adbTcpPort", SystemProperties.getInt("persist.adb.tcp.port", -1)));
         } catch (JSONException e) {
             throw new IllegalStateException(e);
         }
@@ -298,8 +308,9 @@ final class BridgeSession implements Runnable {
             }
         }
         WindowOutput.DisplaySpec displaySpec = displaySpec(request);
+        Map<String, String> stringExtras = stringExtras(request);
         AppOperations.LaunchResult result =
-                operations.launch(windowId, packageName, activity, displaySpec);
+                operations.launch(windowId, packageName, activity, displaySpec, stringExtras);
         synchronized (windows) {
             for (Map.Entry<Integer, WindowRecord> entry : windows.entrySet()) {
                 if (entry.getValue().taskId == result.taskId) {
@@ -333,6 +344,37 @@ final class BridgeSession implements Runnable {
         } catch (JSONException e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    private Map<String, String> stringExtras(JSONObject request) throws BridgeError {
+        if (!request.has("stringExtras")) {
+            return Map.of();
+        }
+        if (protocolMinor < 3) {
+            throw BridgeError.badRequest("stringExtras requires protocol minor 3");
+        }
+        JSONObject extras = request.optJSONObject("stringExtras");
+        if (extras == null) {
+            throw BridgeError.badRequest("stringExtras must be an object");
+        }
+        if (extras.length() > 8) {
+            throw BridgeError.badRequest("stringExtras contains too many values");
+        }
+        Map<String, String> result = new LinkedHashMap<>();
+        Iterator<String> keys = extras.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            Object value = extras.opt(key);
+            if (!key.matches("[A-Za-z0-9_.-]{1,64}") || !(value instanceof String)) {
+                throw BridgeError.badRequest("invalid stringExtras entry");
+            }
+            String text = (String) value;
+            if (text.length() > 4096) {
+                throw BridgeError.badRequest("stringExtras value is too long");
+            }
+            result.put(key, text);
+        }
+        return result;
     }
 
     private void closeWindow(Connection.Frame frame) throws BridgeError, IOException {

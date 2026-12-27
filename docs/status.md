@@ -1,8 +1,8 @@
 # 交接记录
 
-**状态：A1、A2、B1、B2、C1、C2、C3 已通过。**
+**状态：A1、A2、B1、B2、C1、C2、C3、D1 已通过。**
 
-**下一项：D1 — 发行前裁剪与用户镜像验收。** C3 已在真实 Hyper-V Gen 2 VM 中通过双 HWND/双 display、隔离输入、resize、横竖布局、最大化、无边框全屏、恢复、最小化和独立关闭；同一最终源码已重新通过 C1、C2 和 B2。
+**下一项：E1 — GPU-P Android 硬件渲染。** D1 的 `user` 镜像已在真实 Hyper-V Gen 2 上通过无 ADB 冷启动、DEX/JNI/WebView、系统更新后的 userdata 持久化，以及 no-ADB C1/C3 回归。
 
 | 项目 | 当前记录 |
 |---|---|
@@ -14,9 +14,9 @@
 | Windows 代理 | WSL 镜像网络；`http://localhost:1080` 能访问 AOSP 源码 |
 | Windows Hyper-V 宿主 | 已提升权限；`vmms` 运行。历史 `WsaHyperVB1`、`WsaHyperVB2` 和手动体验用 `WsaHyperVC1`/C2 VM 已清理；验收时从独立目录重新创建临时 VM |
 | C2 宿主呈现 | WinUI 3 Window + C++/WinRT + `SwapChainPanel` + D3D11/DXGI + Media Foundation 硬件 H.264 解码；最终冷启动实测 30.9 fps、0% 丢帧、P95 27.194 ms |
-| 验收结果 | A1、A2、B1、B2、C1、C2、C3 通过；D1 未验证 |
+| 验收结果 | A1、A2、B1、B2、C1、C2、C3、D1 通过 |
 | 复现 | 按 [复现手册](reproduce.md) 执行；源码树由 `tools/verify-aosp-tree.sh` 校验，C1/C2/C3 分别见第 7/8/9 节 |
-| 已知阻塞 | 无代码或环境阻塞；进入 D1 前需按发行目标重新裁剪并用 `user` 镜像验收。测试 VM 已按需删除 |
+| 已知阻塞 | D1 无代码或环境阻塞；E1 依赖可用的 Hyper-V GPU-P / Android 用户态驱动接口。测试 VM 已按需删除 |
 
 ### A1 — 2026-12-23 — 通过
 
@@ -209,5 +209,16 @@
 - **证据：** C3 的 `C:\ProgramData\WsaHyperV\C3\c3-summary.txt`、`c3-host.log`、`c3-adb-observation.log`、`c3-window1.png`、`c3-window2.png`；同源码回归的 `C:\ProgramData\WsaHyperV\FinalRegression\c1-summary.txt`、`c2-summary.txt`、`b2-summary.txt` 及对应 host/observer 日志。WSL 构建日志为 `~/aosp/logs/c3-atomic-swap-module.log` 与 `c3-atomic-swap-build.log`。
 - **未验证：** 验收机最终只有一块宿主显示器，因此真实跨两块不同 DPI monitor 的拖动仍为“未验证”；没有为宿主显示器旋转建立额外硬件结论。当前已通过的 1.0/1.5/2.0 composition-scale 确定性测试不能代替该硬件用例。
 - **下一步：** D1，切换 `user` 镜像并收敛预装能力、开发调试入口和系统镜像替换后的数据保留。
+
+### D1 — 2026-12-28 — 通过
+
+- **环境与构建：** **[WSL]** Ubuntu 26.04、`~/aosp/src`、`aosp_hyperv_x86_64-cp4a-user`；运行 `stage-aosp-overlays.sh`、幂等 `apply-aosp-runtime-patches.sh`、release key 准备、`GOMEMLIMIT=8GiB GOGC=50 GOMAXPROCS=2 m -j8` 和三个 probe APK 的目标构建。最终完整构建退出 0（`~/aosp/logs/d1-final-release-build.log`，06:09），release audit 全部 PASS（`d1-final-release-audit.log`），raw build 为 `dev-keys`、`user`、`debuggable=0`；`verify-aosp-tree.sh` 从 pristine HEAD 逐字节重建全部 162 个修改文件并通过。
+- **运行时依赖修复：** 去掉 adbd APEX 后，Framework/ART 仍有三组必要依赖。补丁只为 WSA Android 目标提供 ART 内的 `libadbconnection_client.so`、system 内的 ADB pairing auth/connection/server 共享库（不含 `adbd`），并在 `services.jar` R8 shrink 中保留两个仍由 JNI 无条件注册的 GNSS Java class；Cuttlefish/default 继续使用原模块，未重新开放 ADB 或 location HAL。
+- **宿主修复：** `user` 静态 probe 只发送首帧时，AF_HYPERV 的阻塞 receive 必须靠关闭 socket 唤醒；`HyperVStream` 以 atomic exchange/close 取消接收。不能把 `SO_RCVTIMEO` 当 TCP 使用，否则空闲流约 5 秒后会被 `WSAECONNABORTED`。DEX marker 改为 user-only 的可见 pointer target 背景色，amber/green/blue/purple 不依赖 ADB 或 OCR。
+- **真实 D1 验收：** **[Windows 管理员]** 从提升权限终端 `wsl --shutdown`，运行 `tools\probe-hyperv-d1.ps1 -WorkRoot C:\ProgramData\WsaHyperV\D1 -ReplacementWorkRoot C:\ProgramData\WsaHyperV\D1-Update -Cleanup`。临时 VM 为 Gen 2、4 vCPU、Secure Boot Off。guest TCP 5555 拒绝；Bridge Hello 报告 `buildType=user`、`buildTags=dev-keys`、`secure=true`、`debuggable=false`、`selinuxEnforced=true`、`adbTcpPort=-1`；DEX/JNI/WebView host acceptance 均通过，bridge AVC 0、host ADB 0。
+- **系统更新持久化：** FBE metadata key 位于 system VHDX 的 `metadata` 分区，因此不能整文件覆盖。`Replace-WsaHyperVSystemPartitions` 更新 GPT 分区 1–9，保留分区 10 `metadata`、11 `misc`、12 `frp`，继续使用同一 data VHDX。第二次 boot 成功，DEX 计数从 `run=1` 变为 `run=2`，视觉 marker 从 AMBER 变 GREEN，`userdata_persistence=PASS`。
+- **user 回归：** 同一输出分别打包 `D1-C1`、`D1-C3` 并只走 Socket。C1 `26/26 PASS`、ADB `0/0`；C3 为 `displayId=2/3`、geometry `592x896`/`896x592`、两窗 `31.0/30.8 fps`、0/0 drop、P95 `10.799/10.605 ms`、输入/resize/关闭隔离均 PASS。
+- **证据：** `C:\ProgramData\WsaHyperV\D1\d1-summary.txt`、`d1-final-acceptance-r6.log`、初始/替换两份 COM1 日志、DEX AMBER/GREEN、Native BLUE、WebView PURPLE 截图；`D1-C1\c1-summary.txt`、`D1-C3\c3-summary.txt` 和两份 host 日志。干净发行包位于 `C:\ProgramData\WsaHyperV\D1-Release`，WSL 日志位于 `~/aosp/logs/d1-{final-release-build,final-release-audit,final-package,update-final-package,c1-package,c3-package,release-package}.log`。
+- **下一步：** E1。GPU-P 仍需独立验证宿主 adapter、Android allocation/Gralloc/HWC/EGL/Vulkan 和 SurfaceFlinger 真正走宿主 GPU；不能用当前 H.264/D3D11 路径代替。
 
 后续按任务追加简短记录：`任务 ID — 日期 — 通过/失败/未验证`，并附实际命令、证据位置、阻塞和下一步。不要把计划中的操作写成已执行。

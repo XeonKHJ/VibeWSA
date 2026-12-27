@@ -20,6 +20,11 @@ Optional environment:
   WSA_FAT_ROOT
   WSA_MTOOLS_ROOT
   WSA_PACKAGE_OVERWRITE=1
+  WSA_PACKAGE_INCLUDE_DEV_TOOLS=0|1
+  WSA_PACKAGE_INCLUDE_TEST_APKS=0|1
+
+user builds omit dev tools and test APKs by default. userdebug builds keep them
+for development acceptance unless explicitly disabled.
 EOF
 }
 
@@ -50,6 +55,28 @@ simg2img="$aosp_root/out/host/linux-x86/bin/simg2img"
 lz4="$aosp_root/out/host/linux-x86/bin/lz4"
 adb_exe="$aosp_root/out/host/windows-x86/bin/adb.exe"
 adb_win_api="$aosp_root/out/host/windows-x86/lib/AdbWinApi.dll"
+build_type="$(
+  sed -n 's/^ro.build.type=//p' "$product_out/system/build.prop"
+)"
+[[ -n "$build_type" ]] || {
+  echo "Cannot determine AOSP build variant from system/build.prop" >&2
+  exit 1
+}
+if [[ "$build_type" == user ]]; then
+  include_dev_tools="${WSA_PACKAGE_INCLUDE_DEV_TOOLS:-0}"
+  include_test_apks="${WSA_PACKAGE_INCLUDE_TEST_APKS:-0}"
+  AOSP_SOURCE_ROOT="$aosp_root" bash "$script_dir/audit-hyperv-release.sh"
+else
+  include_dev_tools="${WSA_PACKAGE_INCLUDE_DEV_TOOLS:-1}"
+  include_test_apks="${WSA_PACKAGE_INCLUDE_TEST_APKS:-1}"
+fi
+for option in include_dev_tools include_test_apks; do
+  value="${!option}"
+  [[ "$value" == 0 || "$value" == 1 ]] || {
+    echo "$option must be 0 or 1" >&2
+    exit 1
+  }
+done
 
 for required in \
     "$product_out/kernel" \
@@ -147,6 +174,13 @@ if [[ -e "$system_vhdx" || -e "$data_vhdx" ]]; then
 fi
 
 mkdir -p "$output_dir/host-tools" "$output_dir/apks"
+rm -rf -- "$output_dir/host-tools" "$output_dir/apks"
+if [[ "$include_dev_tools" == 1 ]]; then
+  mkdir -p "$output_dir/host-tools"
+fi
+if [[ "$include_test_apks" == 1 ]]; then
+  mkdir -p "$output_dir/apks"
+fi
 mkdir -p "$HOME/aosp/work"
 work_dir="$(mktemp -d "$HOME/aosp/work/b2-package.XXXXXX")"
 cleanup() {
@@ -432,23 +466,27 @@ env LD_LIBRARY_PATH="$qemu_lib" "$qemu_img" convert \
   -p -m 1 -T none -S 4M -f raw -O vhdx -o block_size=2097152 \
   "$work_dir/data.raw" "$data_vhdx"
 
-[[ -x "$adb_exe" ]] ||
-  { echo "Windows ADB is missing: $adb_exe" >&2; exit 1; }
-[[ -f "$adb_win_api" ]] ||
-  { echo "Windows ADB support DLL is missing: $adb_win_api" >&2; exit 1; }
-cp -- "$adb_exe" "$output_dir/host-tools/adb.exe"
-cp -- "$adb_win_api" "$output_dir/host-tools/AdbWinApi.dll"
+if [[ "$include_dev_tools" == 1 ]]; then
+  [[ -x "$adb_exe" ]] ||
+    { echo "Windows ADB is missing: $adb_exe" >&2; exit 1; }
+  [[ -f "$adb_win_api" ]] ||
+    { echo "Windows ADB support DLL is missing: $adb_win_api" >&2; exit 1; }
+  cp -- "$adb_exe" "$output_dir/host-tools/adb.exe"
+  cp -- "$adb_win_api" "$output_dir/host-tools/AdbWinApi.dll"
+fi
 
-for package in WsaDexProbe WsaNativeProbe WsaWebViewProbe; do
-  apk="$(
-    find "$product_out" -type f -name "${package}.apk" -print -quit
-  )"
-  [[ -n "$apk" ]] || {
-    echo "B2 probe APK is missing: $package" >&2
-    exit 1
-  }
-  cp -- "$apk" "$output_dir/apks/${package}.apk"
-done
+if [[ "$include_test_apks" == 1 ]]; then
+  for package in WsaDexProbe WsaNativeProbe WsaWebViewProbe; do
+    apk="$(
+      find "$product_out" -type f -name "${package}.apk" -print -quit
+    )"
+    [[ -n "$apk" ]] || {
+      echo "Validation probe APK is missing: $package" >&2
+      exit 1
+    }
+    cp -- "$apk" "$output_dir/apks/${package}.apk"
+  done
+fi
 
 cp -- "$work_dir/grub.cfg" "$output_dir/grub.cfg"
 cp -- "$work_dir/BOOTX64.EFI" "$output_dir/BOOTX64.EFI"
@@ -458,9 +496,11 @@ cp -- "$aosp_root/vendor/wsa/wsa_hyperv_x86_64/kernel/manifest.txt" \
   "$output_dir/kernel-manifest.txt"
 
 {
-  echo "product=aosp_hyperv_x86_64-cp4a-userdebug"
+  echo "product=aosp_hyperv_x86_64-cp4a-$build_type"
   echo "system_vhdx=$system_vhdx"
   echo "data_vhdx=$data_vhdx"
+  echo "include_dev_tools=$include_dev_tools"
+  echo "include_test_apks=$include_test_apks"
   echo "kernel_cmdline=$kernel_cmdline"
   echo "system_sha256=$(sha256sum "$product_out/system.img" | cut -d' ' -f1)"
   echo "vendor_sha256=$(sha256sum "$product_out/vendor.img" | cut -d' ' -f1)"
@@ -470,19 +510,28 @@ cp -- "$aosp_root/vendor/wsa/wsa_hyperv_x86_64/kernel/manifest.txt" \
 
 (
   cd "$output_dir"
-  sha256sum \
+  sha_inputs=(
     wsa-b2-system.vhdx \
     wsa-b2-data.vhdx \
     BOOTX64.EFI \
     grub.cfg \
     initramfs.cpio \
-    vmlinuz \
-    host-tools/adb.exe \
-    host-tools/AdbWinApi.dll \
-    apks/WsaDexProbe.apk \
-    apks/WsaNativeProbe.apk \
-    apks/WsaWebViewProbe.apk \
-    >SHA256SUMS
+    vmlinuz
+  )
+  if [[ "$include_dev_tools" == 1 ]]; then
+    sha_inputs+=(
+      host-tools/adb.exe
+      host-tools/AdbWinApi.dll
+    )
+  fi
+  if [[ "$include_test_apks" == 1 ]]; then
+    sha_inputs+=(
+      apks/WsaDexProbe.apk
+      apks/WsaNativeProbe.apk
+      apks/WsaWebViewProbe.apk
+    )
+  fi
+  sha256sum "${sha_inputs[@]}" >SHA256SUMS
 )
 
 env LD_LIBRARY_PATH="$qemu_lib" "$qemu_img" info "$system_vhdx"

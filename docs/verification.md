@@ -45,6 +45,16 @@ C3 使用 [probe-hyperv-c3.ps1](../tools/probe-hyperv-c3.ps1) 建立 6-vCPU 临�
 
 **2026-12-26 实测通过：** Hyper-V Gen 2 / 6 vCPU / Secure Boot Off 的冷启动，`displayId=2/3`，响应式窗口完成 `896x704 -> 2560x1360 -> 2560x1440 -> 896x704 -> 592x896`，锁竖屏窗口完成 `640x960 -> 896x592` 且保持 portrait。全部生命周期与输入/资源回收检查通过；两窗热稳态分别为 `29.100 fps / 0% 丢帧 / P95 19.524 ms` 与 `29.600 fps / 0% 丢帧 / P95 45.477 ms`，Socket 阶段 ADB `0/0`。只读观察确认 SELinux `Enforcing`、AVC 0、关闭后 display/task 为 0。跨屏 DPI 因机器单显示器仍标为未验证。
 
+## D1：发行构建与用户数据验收
+
+1. `user` lunch 必须是 `aosp_hyperv_x86_64-cp4a-user`，完整 `m -j4` 后运行 `tools/audit-hyperv-release.sh`；`ro.build.type=user`、`ro.debuggable=0`、没有 ADB/TCP 属性或 adbd APEX，camera/fingerprint/NPU/sensor/Wi-Fi/telephony 等错误 feature 均为 `unavailable`。
+2. 发行打包默认 `WSA_PACKAGE_INCLUDE_DEV_TOOLS=0`、`WSA_PACKAGE_INCLUDE_TEST_APKS=0`。验收目录可仅将 probe APK 显式设为 `WSA_PACKAGE_INCLUDE_TEST_APKS=1` 作为宿主测具；APK 不写入来宾 system/product/vendor 分区，Socket 阶段和整个验收过程均不得启动 ADB。
+3. `probe-hyperv-d1.ps1` 必须从干净双 VHDX 冷启动，串口显示 `WSA_HYPERV_BUILD_TYPE=user`，guest TCP 5555 拒绝连接。桥 `Hello` 必须同时报告 `buildType=user`、`buildTags=dev-keys`（使用本机 validation key；AOSP target-files 后签名才会变为 `release-keys`）、`secure=true`、`debuggable=false`、`selinuxEnforced=true`、`adbTcpPort=-1`。通过桥安装并打开 DEX、x86_64 JNI 和 WebView；DEX 截图中的 `releaseType=user`、`debuggableApp=false`、`featureAudit=PASS` 和 network marker 必须通过，native/webview 截图必须可见。
+4. 在 VM 停止后更新 system VHDX 的 OS 分区 `1–9`，保留 `metadata/misc/frp` 分区 10–12 并继续挂载原 data VHDX 冷启动；DEX 对同一 userdata 的 run 计数必须从 1 变为 2，视觉 marker 也必须由 amber 变 green。
+5. 同一 `user` 输出另包冷启动 `probe-hyperv-c1.ps1`（不带 `-ObserveWithAdb`）和 `probe-hyperv-c3.ps1`（不带 `-ObserveWithAdb`）；C1 必须 26/26，C3 双窗口、输入、resize、关闭及性能门槛沿用 C3 原标准。运行全程 ADB 进程为 0。
+
+**2026-12-28 实测通过：** `aosp_hyperv_x86_64-cp4a-user` release audit PASS；真实 Hyper-V 无 ADB 冷启动 `Hello` 报告 `secure=true/debuggable=false/adbTcpPort=-1`，DEX、x86_64 JNI 与 WebView 全部 PASS。系统 VHDX 更新保留 metadata/misc/FRP 分区，DEX marker 从 AMBER 变 GREEN、`run=1 -> 2`；C1 `26/26`、C3 两窗 `31.0/30.8 fps`、0/0 drop、P95 `10.799/10.605 ms` 均 PASS。真实双 DPI monitor、宿主旋转仍沿用 C3 的未验证状态。
+
 ## 证据格式
 
 每次写入任务 ID、日期、源码标签与 manifest 标识、内核/镜像标识、两端环境、实际命令或操作、预期/实际结果、证据位置。结果只写 **通过 / 失败 / 未验证**；部分通过时逐项标注。串口日志、截图和 APK 不提交到仓库，交接记录只保留可访问位置和必要的脱敏摘要。

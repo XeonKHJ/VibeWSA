@@ -13,6 +13,7 @@ Android 侧的宿主桥服务，实现 [宿主桥协议](../../docs/protocol.md)
 | C2 显示 | `DisplayManager` 私有可信虚拟显示器 + `MediaCodec` H.264 输入 Surface | 应用由 `ActivityOptions` 启动到独立 `displayId`；编码后的 Annex-B NAL 经 `0x5754` 画面连接发送 |
 | C2 输入 | `SetFocus` 门控 + `InputManager.injectInputEvent(..., targetUid)` | 事件同时限定 `displayId` 和目标 UID；`coalesced` drag move 只等待注入结果，关键输入仍等待分发完成 |
 | 动态几何 | `VirtualDisplay.resize` 保留 display/task；新 `MediaCodec` Surface 按 generation 替换 | v1.2 单窗 C2/C3 共用；`expectedGeometryVersion` 拒绝旧 StreamHello/输入，只关闭和重连发生变化的窗口 |
+| 发行观察 | `Hello` 报告 build/debuggable/SELinux/ADB-port；`OpenApp.stringExtras` 仅转为 Activity string extra | v1.3；D1 不开放 ADB/shell |
 | 编码延迟 | 保持原 VBR/约 1 Mbps；首个 C2 小流可显式 `lowLatency=true` 使用 `latency=0` + `max-bframes=0`，C3 省略该字段，5 秒 GOP | resize/最大化/全屏时宿主显式发送 `lowLatency=false`，避免部分软件 AVC 因不支持 latency 卡住 |
 
 日志标签 `WsaBridge`：监听端口、会话建立/替换/结束、安装与窗口映射、被拒绝的请求。

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+
 constexpr uint32_t kWsabMagic = 0x42415357;
 constexpr uint16_t kHello = 0x0001;
 constexpr uint16_t kInstallBegin = 0x0010;
@@ -60,7 +62,7 @@ public:
     void Close() noexcept;
 
 private:
-    SOCKET m_socket;
+    std::atomic<SOCKET> m_socket;
     void SendAll(std::span<const uint8_t> bytes);
     void ReceiveExactly(std::span<uint8_t> bytes);
 };
@@ -79,7 +81,8 @@ public:
         uint32_t height,
         uint32_t densityDpi,
         uint32_t fps,
-        bool lowLatency = false);
+        bool lowLatency = false,
+        std::string_view networkUrl = {});
     winrt::Windows::Data::Json::JsonObject CloseWindow(uint32_t windowId);
     winrt::Windows::Data::Json::JsonObject UpdateGeometry(
         uint32_t windowId,

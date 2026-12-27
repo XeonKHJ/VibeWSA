@@ -105,6 +105,7 @@ public:
         D3DRenderer& renderer,
         const StreamMetadata& metadata,
         std::filesystem::path screenshotPath,
+        uint32_t screenshotDelaySeconds,
         std::atomic<bool>& stopping);
     ~HardwareDecoder();
     void Cancel();
@@ -120,6 +121,8 @@ private:
     winrt::com_ptr<IMFMediaBuffer> m_outputBuffer;
     winrt::com_ptr<IMFSample> m_outputSample;
     std::filesystem::path m_screenshotPath;
+    uint32_t m_screenshotDelaySeconds{};
+    std::chrono::steady_clock::time_point m_screenshotNotBefore;
     std::atomic<bool>& m_stopping;
     uint32_t m_presentedFrames{};
     bool m_firstScreenshotSaved{};

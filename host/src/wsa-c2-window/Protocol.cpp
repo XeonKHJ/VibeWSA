@@ -169,14 +169,17 @@ HyperVStream::~HyperVStream()
     Close();
 }
 
-HyperVStream::HyperVStream(HyperVStream&& other) noexcept : m_socket(std::exchange(other.m_socket, INVALID_SOCKET)) {}
+HyperVStream::HyperVStream(HyperVStream&& other) noexcept
+    : m_socket(other.m_socket.exchange(INVALID_SOCKET))
+{
+}
 
 HyperVStream& HyperVStream::operator=(HyperVStream&& other) noexcept
 {
     if (this != &other)
     {
         Close();
-        m_socket = std::exchange(other.m_socket, INVALID_SOCKET);
+        m_socket.store(other.m_socket.exchange(INVALID_SOCKET));
     }
     return *this;
 }
@@ -234,7 +237,7 @@ HyperVStream HyperVStream::ConnectWithRetry(const GUID& vmId, uint32_t port, std
 
 void HyperVStream::SendFrame(uint16_t type, uint32_t requestId, std::span<const uint8_t> payload)
 {
-    if (m_socket == INVALID_SOCKET)
+    if (m_socket.load() == INVALID_SOCKET)
     {
         throw std::runtime_error("socket is closed");
     }
@@ -282,7 +285,9 @@ WireFrame HyperVStream::ReceiveFrame(std::chrono::milliseconds timeout, uint32_t
 void HyperVStream::SetReceiveTimeout(std::chrono::milliseconds timeout)
 {
     const DWORD milliseconds = static_cast<DWORD>(std::min<int64_t>(timeout.count(), 0x7fffffff));
-    if (setsockopt(m_socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&milliseconds), sizeof(milliseconds)) == SOCKET_ERROR)
+    if (setsockopt(
+            m_socket.load(), SOL_SOCKET, SO_RCVTIMEO,
+            reinterpret_cast<const char*>(&milliseconds), sizeof(milliseconds)) == SOCKET_ERROR)
     {
         ThrowSocket("setsockopt(SO_RCVTIMEO)");
     }
@@ -290,10 +295,15 @@ void HyperVStream::SetReceiveTimeout(std::chrono::milliseconds timeout)
 
 void HyperVStream::SendAll(std::span<const uint8_t> bytes)
 {
+    const SOCKET socket = m_socket.load();
+    if (socket == INVALID_SOCKET)
+    {
+        throw std::runtime_error("socket is closed");
+    }
     size_t offset = 0;
     while (offset < bytes.size())
     {
-        const auto count = send(m_socket, reinterpret_cast<const char*>(bytes.data() + offset),
+        const auto count = send(socket, reinterpret_cast<const char*>(bytes.data() + offset),
             static_cast<int>(std::min<size_t>(bytes.size() - offset, INT_MAX)), 0);
         if (count == SOCKET_ERROR || count == 0)
         {
@@ -305,10 +315,15 @@ void HyperVStream::SendAll(std::span<const uint8_t> bytes)
 
 void HyperVStream::ReceiveExactly(std::span<uint8_t> bytes)
 {
+    const SOCKET socket = m_socket.load();
+    if (socket == INVALID_SOCKET)
+    {
+        throw std::runtime_error("socket is closed");
+    }
     size_t offset = 0;
     while (offset < bytes.size())
     {
-        const auto count = recv(m_socket, reinterpret_cast<char*>(bytes.data() + offset),
+        const auto count = recv(socket, reinterpret_cast<char*>(bytes.data() + offset),
             static_cast<int>(std::min<size_t>(bytes.size() - offset, INT_MAX)), 0);
         if (count == SOCKET_ERROR)
         {
@@ -328,21 +343,17 @@ void HyperVStream::ReceiveExactly(std::span<uint8_t> bytes)
 
 void HyperVStream::Close() noexcept
 {
-    if (m_socket != INVALID_SOCKET)
+    const SOCKET socket = m_socket.exchange(INVALID_SOCKET);
+    if (socket != INVALID_SOCKET)
     {
-        shutdown(m_socket, SD_BOTH);
-        closesocket(m_socket);
-        m_socket = INVALID_SOCKET;
+        shutdown(socket, SD_BOTH);
+        closesocket(socket);
     }
 }
 
 void HyperVStream::CancelReceive() noexcept
 {
-    const SOCKET socket = m_socket;
-    if (socket != INVALID_SOCKET)
-    {
-        shutdown(socket, SD_BOTH);
-    }
+    Close();
 }
 
 ControlClient::ControlClient(HyperVStream stream) : m_stream(std::move(stream)) {}
@@ -366,6 +377,21 @@ std::string ControlClient::Hello(uint32_t requiredMinor)
     if (m_sessionId.size() != 16)
     {
         throw std::runtime_error("Hello returned an invalid sessionId");
+    }
+    if (response.HasKey(L"buildType"))
+    {
+        std::cout << "bridge_build_type="
+                  << ToUtf8(response.GetNamedString(L"buildType").c_str()) << '\n'
+                  << "bridge_build_tags="
+                  << ToUtf8(response.GetNamedString(L"buildTags").c_str()) << '\n'
+                  << "bridge_secure="
+                  << (response.GetNamedBoolean(L"secure") ? "true" : "false") << '\n'
+                  << "bridge_debuggable="
+                  << (response.GetNamedBoolean(L"debuggable") ? "true" : "false") << '\n'
+                  << "bridge_selinux_enforced="
+                  << (response.GetNamedBoolean(L"selinuxEnforced") ? "true" : "false") << '\n'
+                  << "bridge_adb_tcp_port="
+                  << static_cast<int32_t>(response.GetNamedNumber(L"adbTcpPort")) << '\n';
     }
     return m_sessionId;
 }
@@ -435,7 +461,8 @@ void ControlClient::Install(const std::filesystem::path& apkPath, std::string_vi
 
 JsonObject ControlClient::OpenApp(
     uint32_t windowId, std::string_view packageName, std::string_view activity,
-    uint32_t width, uint32_t height, uint32_t densityDpi, uint32_t fps, bool lowLatency)
+    uint32_t width, uint32_t height, uint32_t densityDpi, uint32_t fps, bool lowLatency,
+    std::string_view networkUrl)
 {
     JsonObject payload;
     payload.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(windowId));
@@ -451,6 +478,14 @@ JsonObject ControlClient::OpenApp(
     if (lowLatency)
     {
         payload.SetNamedValue(L"lowLatency", JsonValue::CreateBooleanValue(true));
+    }
+    if (!networkUrl.empty())
+    {
+        JsonObject stringExtras;
+        stringExtras.SetNamedValue(
+            L"network_url",
+            JsonValue::CreateStringValue(winrt::to_hstring(networkUrl)));
+        payload.SetNamedValue(L"stringExtras", stringExtras);
     }
     return Request(kOpenApp, payload);
 }

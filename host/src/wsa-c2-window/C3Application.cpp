@@ -627,8 +627,8 @@ void C3Application::StartSession()
                     m_options.vmId,
                     kControlPort,
                     std::chrono::seconds(m_options.connectWaitSeconds)));
-            m_sessionId = control->Hello(2);
-            std::cout << "session_id=" << m_sessionId << " protocol=1.2\n";
+            m_sessionId = control->Hello(3);
+            std::cout << "session_id=" << m_sessionId << " protocol=1.3\n";
             std::cout << "installing " << m_options.apkPath.string() << '\n';
             control->Install(m_options.apkPath, m_options.packageName);
             std::cout << "install=ok\n";

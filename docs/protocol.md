@@ -1,4 +1,4 @@
-# 宿主桥协议 v1.2
+# 宿主桥协议 v1.3
 
 Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBridge](../aosp-overlays/wsa-bridge/README.md)，宿主 [Wsa.Host.Bridge](../host/README.md)。本文是两端的共同规范；改协议时两端与本文同一提交更新。
 
@@ -39,12 +39,12 @@ Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBrid
 
 | type | 名称 | 方向 | 负载 | 成功响应负载 |
 |---|---|---|---|---|
-| `0x0001` | `Hello` | 宿主→来宾 | `{"major":1,"minor":N,"client":"..."}` | `{"major":1,"minor":min(N,2),"server":"...","sessionId":"<16 hex>","maxJson":65536,"maxData":1048576,"sdk":37,"fingerprint":"..."}` |
+| `0x0001` | `Hello` | 宿主→来宾 | `{"major":1,"minor":N,"client":"..."}` | `{"major":1,"minor":min(N,3),"server":"...","sessionId":"<16 hex>","maxJson":65536,"maxData":1048576,"sdk":37,"fingerprint":"...","buildType":"user|userdebug","buildTags":"dev-keys|release-keys|test-keys","secure":true,"debuggable":false,"selinuxEnforced":true,"adbTcpPort":-1}` |
 | `0x0002` | `Ping` | 宿主→来宾 | 空 | `{}` |
 | `0x0010` | `InstallBegin` | 宿主→来宾 | `{"packageName":"...","size":N,"sha256":"<64 hex>"}` | `{}` |
 | `0x0011` | `InstallData` | 宿主→来宾 | APK 字节片段 | 无（出错时回 `Error`） |
 | `0x0012` | `InstallCommit` | 宿主→来宾 | `{}` | `{"packageName":"...","versionCode":N}` |
-| `0x0020` | `OpenApp` | 宿主→来宾 | C1：`{"windowId":W,"packageName":"...","activity":"可选"}`；C2：再加 `width`、`height`、`densityDpi`、可选 `fps` 和可选 `lowLatency` | C1：原响应；C2：再含 `streamPort`、`width`、`height`、`densityDpi`、`fps`、`codec`、`geometryVersion` |
+| `0x0020` | `OpenApp` | 宿主→来宾 | C1：`{"windowId":W,"packageName":"...","activity":"可选"}`；可选 `stringExtras` 是字符串对象，最多 8 项；C2：再加 `width`、`height`、`densityDpi`、可选 `fps` 和可选 `lowLatency` | C1：原响应；C2：再含 `streamPort`、`width`、`height`、`densityDpi`、`fps`、`codec`、`geometryVersion` |
 | `0x0021` | `CloseWindow` | 宿主→来宾 | `{"windowId":W}` | `{"windowId":W,"taskRemoved":true}`；C2 另外返回 `streamClosed` 与 `displayReleased` |
 | `0x0022` | `UpdateGeometry` | 宿主→来宾 | v1.2：`{"windowId":W,"width":X,"height":Y,"densityDpi":D,"expectedGeometryVersion":G,"lowLatency":可选bool}` | `{"windowId":W,"width":X,"height":Y,"densityDpi":D,"displayId":N,"geometryVersion":G2,"streamReset":bool}` |
 | `0x0023` | `SetFocus` | 宿主→来宾 | `{"windowId":W,"focused":true}` | `{"windowId":W,"focused":true}` |
@@ -55,6 +55,8 @@ Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBrid
 | `0xFFFF` | `Error` | 来宾→宿主 | `{"code":"...","message":"...","fatal":bool}` | |
 
 `InstallBegin`、全部 `InstallData` 与 `InstallCommit` 使用同一个 `requestId`；同一会话同时只能有一个安装，`size` 取值 `1..1 GiB`。`InstallData` 不逐片应答；中途出现的错误（如超出声明大小）留到 `InstallCommit` 统一返回，所以每次安装只有一个结果。来宾在提交前校验总字节数与 SHA-256，并用 `packageName` 约束安装结果（包名不符则安装失败）。断开时未提交的安装被放弃。
+
+`OpenApp.stringExtras` 只接受最多 8 个字符串键值；键为 1..64 个 ASCII 字母、数字、`.`、`_` 或 `-`，值最长 4096 字符。来宾只把它们写入目标 Activity 的 `Intent` extra，不执行 shell、文件访问或组件路由，适用于发布验收时传入只读网络探针 URL。
 
 ### v1.1 C2 显示扩展
 
@@ -84,7 +86,7 @@ C2 初始小流可发送 `lowLatency=true`，将 AVC encoder 配置为 `latency=
 几何提交顺序固定如下：
 
 1. 来宾为新尺寸创建并启动新的 H.264 编码器，但暂不改变当前 virtual display。
-2. 下一代编码器就绪后，在同一个 virtual display 上先 detach 旧 Surface，再调用 `VirtualDisplay.resize(width,height,densityDpi)` 和 `setSurface(newSurface)`；Android task 和 `displayId` 不变。
+2. 下一代编码器就绪后，在同一个 virtual display 上按顺序调用 `VirtualDisplay.resize(width,height,densityDpi)` 与 `setSurface(newSurface)`，不先显式 detach 为 `null`；Android task、`displayId` 和旧 display 的可见 Surface 保持到原子替换边界。
 3. 来宾增加 `geometryVersion`，关闭旧视频连接，记录实际几何，停止旧编码器，然后返回 `streamReset=true`。
 4. 宿主收到成功响应后，停止旧 `VideoPipeline`，用响应中的 `geometryVersion` 建立新 `0x5754` 连接。`StreamHello.expectedGeometryVersion` 必须匹配当前版本，否则拒绝连接。
 5. 新连接先收到匹配几何的 `StreamHello`、编码器配置和 keyframe；这些项发生前不向 Android 注入新版本输入。
@@ -93,9 +95,13 @@ C2 初始小流可发送 `lowLatency=true`，将 AVC encoder 配置为 `latency=
 
 v1.2 `Input` 的 `geometryVersion` 必须等于窗口当前版本。失配输入返回 `INPUT_REJECTED`，避免 resize 期间的坐标用旧尺寸送到新 display。`VideoFrame` 的 geometry version 必须与该连接的 `StreamHello` 一致；宿主丢弃失配帧而不是缩放旧帧。`coalesced` 只标记宿主已把连续 drag move 合并为当前最新坐标；来宾可把该 move 的注入同步降为等待结果，`down`、`up`、`cancel` 和键盘仍等待完成。
 
+### v1.3 发行观察扩展
+
+`minor >= 3` 的客户端可在 `OpenApp` 发送 `stringExtras`，约束沿用上表；只有目标 Activity 收到这些 Intent 字符串。`Hello` 还返回真实 `buildType`、build tags、`ro.secure`、APK/bridge `debuggable`、SELinux enforcing 状态和有效 ADB TCP 端口。没有配置端口时 `adbTcpPort=-1`。这些只读字段让发行验收不依赖开放 ADB 或 guest shell。
+
 ## 会话与窗口
 
-- 第一帧必须是 `Hello`。`major` 不等于 1 时回 `UNSUPPORTED_VERSION`（附 `supported`）并断开；`minor` 取双方较小值。固定几何 C2 宿主可要求 `minor >= 1`，动态单窗或多窗宿主要求 `minor >= 2`；v1.0 对端不能创建独立窗口。
+- 第一帧必须是 `Hello`。`major` 不等于 1 时回 `UNSUPPORTED_VERSION`（附 `supported`）并断开；`minor` 取双方较小值。固定几何 C2 宿主可要求 `minor >= 1`，动态单窗或多窗宿主至少要求 `minor >= 2`；当前 D1/C2/C3 宿主要求 `minor >= 3`，确保 launch extra 和安全状态可观察。v1.0 对端不能创建独立窗口。
 - 每次 `Hello` 成功产生新的 `sessionId`。来宾同时只保留一个会话；新会话握手成功后，旧连接收到 `SESSION_REPLACED` 并被关闭。
 - `windowId` 由宿主分配，取值 `1..2147483647`，只在所属会话内有效。断开后来宾丢弃该会话的窗口映射（task 不被结束）；新会话引用旧会话的 `windowId` 会被拒绝。
 - 带 `windowId` 的请求先校验窗口：`windowId` 缺失、不是整数、为 0 或越界，`OpenApp` 使用本会话已占用的标识，或其他请求使用本会话中不存在的标识，均回 `INVALID_WINDOW`。

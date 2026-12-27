@@ -306,7 +306,7 @@ python -c "import socket; s=socket.socket(socket.AF_HYPERV, socket.SOCK_STREAM, 
 
 ## 8. C2：单应用 WinUI 3 窗口
 
-C2 建在 C1 之上：`0x5753` 控制连接只负责握手、安装、窗口、焦点、几何和输入；画面使用独立的 `0x5754` H.264 流。当前可 resize 单窗协商协议 v1.2，固定基线仍可与旧 v1.1 兼容；格式见 [宿主桥协议](protocol.md)。
+C2 建在 C1 之上：`0x5753` 控制连接只负责握手、安装、窗口、焦点、几何和输入；画面使用独立的 `0x5754` H.264 流。当前可 resize 单窗协商协议 v1.3（动态几何继承 v1.2），固定基线仍可与旧 v1.1 兼容；格式见 [宿主桥协议](protocol.md)。
 
 **[WSL]** 准备覆盖层与来宾产物：
 
@@ -397,7 +397,7 @@ result=PASS
 
 ## 9. C3：双窗口与窗口生命周期
 
-C3 使用协议 v1.2。`0x5753` 仍只有一条控制连接；每个 `WindowRuntime` 拥有独立 `windowId`、Android virtual display、`0x5754` 视频连接、HWND、D3D11/MFT 解码器和输入状态。resize 只替换发生变化窗口的 encoder Surface/视频流，不重建 task 或 display。
+C3 使用协议 v1.3。`0x5753` 仍只有一条控制连接；每个 `WindowRuntime` 拥有独立 `windowId`、Android virtual display、`0x5754` 视频连接、HWND、D3D11/MFT 解码器和输入状态。resize 只替换发生变化窗口的 encoder Surface/视频流，不重建 task 或 display。
 
 **[WSL]** 在完成第 8 节的覆盖层暂存和产品构建后，生成独立 C3 包：
 
@@ -436,7 +436,114 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass `
 
 预期摘要位于 `C:\ProgramData\WsaHyperV\C3\c3-summary.txt`，截图分别为 `c3-window1.png`/`c3-window2.png`，完整 host 和 observer 日志为 `c3-host.log`/`c3-adb-observation.log`。当前机器只有一块宿主显示器时，跨显示器 DPI 切换按未验证记录；不得从单屏 DPI 值推断跨屏结果。
 
-## 10. 日常启动与连接
+## 10. D1：`user` 发行镜像与 userdata 替换
+
+D1 只用真实 Hyper-V 验收；不得用 Cuttlefish、ADB 或只检查 build property
+代替发行结果。先在 WSL 准备覆盖层和运行时补丁：
+
+```bash
+AOSP_SOURCE_ROOT=~/aosp/src bash "$WSA_REPO/tools/stage-aosp-overlays.sh"
+AOSP_SOURCE_ROOT=~/aosp/src bash "$WSA_REPO/tools/apply-aosp-runtime-patches.sh"
+cd ~/aosp/src
+source build/envsetup.sh
+lunch aosp_hyperv_x86_64-cp4a-user
+export GOMEMLIMIT=8GiB GOGC=50 GOMAXPROCS=2
+WSA_RELEASE_KEY_DIR="$HOME/aosp/src/out/wsa-release" \
+bash "$WSA_REPO/tools/prepare-wsa-release-key.sh"
+export WSA_RELEASE_CERTIFICATE=out/wsa-release/platform
+m installclean
+m -j8
+m WsaDexProbe WsaNativeProbe WsaWebViewProbe -j4
+AOSP_SOURCE_ROOT=~/aosp/src bash "$WSA_REPO/tools/audit-hyperv-release.sh"
+```
+
+签名私钥只位于 AOSP `out/`，不会进入仓库，也不复制进 VHDX。这个随机 D1 validation key 让 raw build 标为 `dev-keys`，只证明自有 key 下
+`user` 构建与替换流程；AOSP 对 target-files 后签名才产生 `release-keys`，真正发行必须
+替换为受保护的外部 platform key，不能把本地 validation key 公开或提交。
+
+验收包只把三类 APK 放在宿主目录，guest image 默认仍无 ADB；发行包完全不放
+host ADB 或 probe APK。分别生成初始、替换和独立回归包：
+
+```bash
+OUTPUT_DIRECTORY=/mnt/c/ProgramData/WsaHyperV/D1 \
+WSA_PACKAGE_INCLUDE_DEV_TOOLS=0 \
+WSA_PACKAGE_INCLUDE_TEST_APKS=1 \
+WSA_PACKAGE_OVERWRITE=1 \
+bash "$WSA_REPO/tools/package-hyperv-aosp.sh"
+
+OUTPUT_DIRECTORY=/mnt/c/ProgramData/WsaHyperV/D1-Update \
+WSA_PACKAGE_INCLUDE_DEV_TOOLS=0 \
+WSA_PACKAGE_INCLUDE_TEST_APKS=0 \
+WSA_PACKAGE_OVERWRITE=1 \
+bash "$WSA_REPO/tools/package-hyperv-aosp.sh"
+```
+
+在 D1 初始包和替换包的 `manifest.txt` 中必须有
+`product=aosp_hyperv_x86_64-cp4a-user`、`include_dev_tools=0`，目录中不能出现
+`host-tools\adb.exe`。**[Windows 管理员]** 从提升权限终端运行：
+
+```powershell
+wsl --shutdown
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File tools\probe-hyperv-d1.ps1 `
+  -WorkRoot C:\ProgramData\WsaHyperV\D1 `
+  -ReplacementWorkRoot C:\ProgramData\WsaHyperV\D1-Update `
+  -Cleanup
+```
+
+脚本只使用 Host Bridge/HVSock、COM1 和 Windows 截图，不启动 ADB。它先验证
+TCP 5555 不可连接，再分别打开 DEX、JNI、WebView；DEX 可见层的 amber marker
+只会在 `Build.TYPE=user`、应用非 debuggable、hardware feature audit 与网络均
+通过时出现。随后 VM 关闭，替换 system VHDX 的只读 OS 分区 `1–9`，保留
+`10=metadata`、`11=misc`、`12=frp` 和第二块原 data VHDX。不能用整文件
+`Copy-Item` 覆盖 system VHDX：FBE key 位于 `metadata`，整盘覆盖会让 userdata
+仍保留但无法解密。第二次 DEX 的 marker 必须变为 green，表示 `run=2`
+从同一 userdata 读出。
+
+最后各自重新打包 D1-C1 与 D1-C3（避免启动过的 VHDX 触发哈希保护），并只走
+Socket 阶段，不加 `-ObserveWithAdb`：
+
+```bash
+OUTPUT_DIRECTORY=/mnt/c/ProgramData/WsaHyperV/D1-C1 \
+WSA_PACKAGE_INCLUDE_DEV_TOOLS=0 \
+WSA_PACKAGE_INCLUDE_TEST_APKS=1 \
+WSA_PACKAGE_OVERWRITE=1 \
+bash "$WSA_REPO/tools/package-hyperv-aosp.sh"
+
+OUTPUT_DIRECTORY=/mnt/c/ProgramData/WsaHyperV/D1-C3 \
+WSA_PACKAGE_INCLUDE_DEV_TOOLS=0 \
+WSA_PACKAGE_INCLUDE_TEST_APKS=1 \
+WSA_PACKAGE_OVERWRITE=1 \
+bash "$WSA_REPO/tools/package-hyperv-aosp.sh"
+```
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File tools\probe-hyperv-c1.ps1 `
+  -VmName WsaHyperVD1C1 `
+  -WorkRoot C:\ProgramData\WsaHyperV\D1-C1 `
+  -Cleanup
+
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File tools\probe-hyperv-c3.ps1 `
+  -VmName WsaHyperVD1C3 `
+  -WorkRoot C:\ProgramData\WsaHyperV\D1-C3 `
+  -Cleanup
+```
+
+完成后另打一次只含 VHDX/boot 文件的 D1-Release 包。C3 性能与输入/生命周期
+门槛沿用第 9 节；D1 还必须保留 `d1-summary.txt`、Native/WebView 截图、
+replace 前后的 AMBER/GREEN DEX 截图和两份 COM1 日志。
+
+```bash
+OUTPUT_DIRECTORY=/mnt/c/ProgramData/WsaHyperV/D1-Release \
+WSA_PACKAGE_INCLUDE_DEV_TOOLS=0 \
+WSA_PACKAGE_INCLUDE_TEST_APKS=0 \
+WSA_PACKAGE_OVERWRITE=1 \
+bash "$WSA_REPO/tools/package-hyperv-aosp.sh"
+```
+
+## 11. 日常启动与连接
 
 **[Windows 管理员]** 在 Hyper-V 管理器中启动 `WsaHyperVB2`，或执行：
 
@@ -466,7 +573,7 @@ $ip = (Get-NetNeighbor -InterfaceAlias 'vEthernet (Default Switch)' -AddressFami
 & $adb -s "${ip}:5555" pull /data/local/tmp/screen.png .
 ```
 
-## 11. 迭代：改了什么，就重跑什么
+## 12. 迭代：改了什么，就重跑什么
 
 | 改动 | 重新执行 |
 |---|---|
@@ -477,6 +584,7 @@ $ip = (Get-NetNeighbor -InterfaceAlias 'vEthernet (Default Switch)' -AddressFami
 | C3 的多窗口、几何、AppWindow presenter 或输入代码 | C3 双窗/生命周期验收，并重跑 C2 性能与 C1 控制回归 |
 | `OpenApp` 可见等待或 `LAUNCH_TIMEOUT` | C2/C3 冷启动，确认 4-vCPU 下 task 可见等待在宿主 30 秒请求上限内完成 |
 | `tools/apply-aosp-runtime-patches.sh` | 第 3 节 → `m -j4` → 打包 → B2、C1、C2 验收 |
+| D1 产品包、feature、`user` 属性或发布打包选项 | `m installclean` → `m -j4` → release audit → D1、C1、C3，无 ADB |
 | 从产品中移除包或文件 | 构建前先执行 `m installclean`；构建后检查 `installed-files.txt` 与最终镜像，避免陈旧文件被重新打包 |
 | 内核配置（`build-hyperv-aosp-kernel.sh`） | 内核 → `m -j4` → 打包 → B2 与 C1 验收 |
 | 分区、GRUB 或内核命令行（`package-hyperv-aosp.sh`） | 打包 → B2 与 C1 验收 |
@@ -495,7 +603,7 @@ Remove-VM -Name WsaHyperVB2 -Force
 - VHDX 被启动过一次后就会写入 FRP、metadata 和 userdata，不再与 `SHA256SUMS` 一致；冷启动验收前必须重新打包。重新打包到 `B2` 会覆盖日常使用的数据盘；需要保留时用第 6 节的独立目录与独立 VM 验收。
 - 提交前运行 `tools/verify-aosp-tree.sh`，并在 [交接记录](status.md) 追加实际命令、结果和证据位置。
 
-## 12. 产物的可重复性边界
+## 13. 产物的可重复性边界
 
 | 产物 | 相同输入重复生成时 |
 |---|---|
@@ -509,7 +617,7 @@ Remove-VM -Name WsaHyperVB2 -Force
 
 判断是否一致时，比较 `SHA256SUMS` 中的非 VHDX 项以及 `manifest.txt` 的 `system_sha256` / `vendor_sha256`，不要直接比较 VHDX 哈希。
 
-## 13. 故障与经验
+## 14. 故障与经验
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
@@ -553,5 +661,11 @@ Remove-VM -Name WsaHyperVB2 -Force
 | C2 性能出现低帧率或 P95 恶化 | 4/8/16 帧队列和软件 H.264 I-frame burst 没按真实窗口调优；同一时刻还留有旧调试进程 | 当前验证用 4 vCPU + 16 帧实时队列，并在输入完成后清空 warm-up/backlog；先确认 `0/0` ADB 和没有旧 `wsa-c2-window`，再记录同一 10 秒场景 |
 | 高 DPI resize/maximize 后右下侧出现黑边或内容被裁切 | WinUI `CompositionScale` 再缩放已经以物理像素创建的 backbuffer；只改 swapchain 大小或 source rect 不能覆盖两个坐标系 | backbuffer 使用真实 HWND 物理客户区，video processor 同时设置 source/destination/output rect；composition swapchain 应用 `1 / CompositionScale`，并由 `CompositionScaleChanged` 更新；用 pre-`Present` PNG 与 `PrintWindow` 校验 `(0,0)` 位移 |
 | 跨 DPI resize 后 Android 布局突然变形或静态应用黑屏 | Windows DPI 被二次写入 Android density，并在 display resize 时先移除旧 Surface；静态应用只产首帧，2 秒持续帧健康检查会误杀重启连接 | guest density 保持窗口初始值；先准备新 encoder，再直接原子替换 virtual-display Surface；首帧后只检查 stream/decoder live，连续帧门槛仅用于性能用例 |
+| `audit-hyperv-release.sh` 在 `user` 输出发现 adbd/ADB property | product 仍直接或经 Cuttlefish/base_system 继承了开发包 | 只在 `userdebug` 包启用 adbd/TCP；执行 `m installclean` 清除旧 system 输出后再构建，不能把旧 `out/` 文件从 installed list 之外手工包装 |
+| D1 DEX marker 一直是红色 | Build 仍非 `user`、APK 为 debuggable、PackageManager 仍宣告禁止的 feature，或网络未返回 200 | 先看串口 `WSA_HYPERV_BUILD_TYPE`，再比较截图中的 releaseType/debuggableApp/featureAudit/network；不要把 UI 截图非空单独当作 D1 通过 |
+| D1 去掉 adbd APEX 后 ART zygote 或 system_server 启动时崩溃 | ART 的 JDWP client、system_server 的 ADB pairing 库仍有运行时依赖，R8 还可能删掉 native JNI 要找的 Java class | 用 WSA-only runtime libraries 保持同 SONAME；不恢复 `adbd`。分别检查 `libadbconnection_client.so`、三个 pairing `.so` 和 GNSS JNI target classes |
+| D1 marker 文本或颜色没有出现在截图中 | Android overlay child 被 activity 内容或编码第一帧遮挡 | `user` 只把 amber/green marker 放在可见 pointer target 的背景上；`userdebug` 不改变 C2/C3 几何 |
+| D1 静态 probe 收到首帧后关闭卡住 | AF_HYPERV 的 `recv` 阻塞，`shutdown()` 不足以唤醒另一线程；若改为 `SO_RCVTIMEO` 又会在空闲时主动中止连接 | 保持视频流阻塞 recv；`CancelReceive()` 用 atomic exchange 后真正 `closesocket`，join 网络线程 |
+| D1 替换 system 后 userdata 无法挂载或 DEX marker 仍是 amber | 整盘覆盖替换了 FBE key 所在的 `metadata`，或重建了 data VHDX | D1 runner 只更新 OS 分区 1–9，保留 metadata/misc/FRP 10–12 和同一路径 data VHDX；run 2 的 green marker 是持久化证据 |
 | C2 冷启动超过 420 秒 | 首次 APEX/data/FBE 初始化在当前 Hyper-V/I/O 下可达约 12 分钟 | C2 probe 默认 1800 秒；不能用 Cuttlefish 时长代替 |
 | `package-hyperv-aosp.sh` 已完成 qemu-img，却卡在 WSL `sha256sum -c SHA256SUMS` 的 D+ 状态 | 对 `/mnt/c` 上的多 GiB VHDX 做第二次 drvfs 哈希时可能长期阻塞在 Plan 9 RPC | 保留脚本已生成的 `SHA256SUMS`；在 Windows 管理员 PowerShell 中用 `Get-FileHash` 独立核对所有项。任何一项不符都不得启动验收，也不得标成打包通过 |

@@ -4,7 +4,11 @@ LOCAL_SENSOR_FILE_OVERRIDES := true
 LOCAL_SENSOR_PRODUCT_PACKAGE := android.hardware.sensors-service.example
 LOCAL_ENABLE_LIGHT := false
 LOCAL_ENABLE_OEMLOCK := false
+LOCAL_ENABLE_CONFIRMATIONUI := false
+LOCAL_ENABLE_INIT_DEV_CONFIG := false
 TARGET_DISABLE_BIOMETRICS_FACE := true
+TARGET_NO_TELEPHONY := true
+TARGET_USES_CF_RILD := false
 
 $(call inherit-product, device/google/cuttlefish/vsoc_x86_64_only/phone/aosp_cf.mk)
 $(call soong_config_set_bool,cuttlefish_config,use_general_files,false)
@@ -34,15 +38,31 @@ PRODUCT_PACKAGES += \
     wsa_hyperv_ueventd_rc \
     WsaBridge
 
+PRODUCT_COPY_FILES += \
+    vendor/wsa/wsa_hyperv_x86_64/wsa_excluded_hardware.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/wsa_excluded_hardware.xml
+
 PRODUCT_VENDOR_PROPERTIES += \
     ro.frp.pst=/dev/block/by-name/frp \
     ro.vendor.wsa.platform=hyperv \
     ro.radio.noril=1
 
 PRODUCT_PRODUCT_PROPERTIES += \
-    persist.adb.tcp.port=5555 \
-    ro.adb.secure=0 \
     ro.lockscreen.disable.default=true
+
+ifeq ($(TARGET_BUILD_VARIANT),user)
+PRODUCT_PRODUCT_PROPERTIES := $(filter-out \
+    persist.adb.tcp.port=5555 \
+    ro.adb.secure=0, \
+    $(PRODUCT_PRODUCT_PROPERTIES))
+$(call soong_config_set_bool,cuttlefish_config,wsa_release,true)
+ifneq ($(WSA_RELEASE_CERTIFICATE),)
+PRODUCT_DEFAULT_DEV_CERTIFICATE := $(WSA_RELEASE_CERTIFICATE)
+endif
+else
+PRODUCT_PRODUCT_PROPERTIES += \
+    persist.adb.tcp.port=5555 \
+    ro.adb.secure=0
+endif
 
 PRODUCT_SOONG_ONLY := true
 PRODUCT_SOONG_INCREMENTAL_ANALYSIS := true

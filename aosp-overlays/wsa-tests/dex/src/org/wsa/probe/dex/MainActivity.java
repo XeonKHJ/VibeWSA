@@ -3,7 +3,11 @@ package org.wsa.probe.dex;
 import android.app.Activity;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
 import android.content.res.Configuration;
+import android.graphics.Color;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -26,11 +30,30 @@ import java.nio.charset.StandardCharsets;
 
 public class MainActivity extends Activity {
     private static final String TAG = "WsaDexProbe";
+    private static final String[] UNSUPPORTED_FEATURES = {
+        "android.hardware.audio.output",
+        "android.hardware.bluetooth",
+        "android.hardware.camera",
+        "android.hardware.fingerprint",
+        "android.hardware.location",
+        "android.hardware.microphone",
+        "android.hardware.npu",
+        "android.hardware.telephony",
+        "android.hardware.usb.host",
+        "android.hardware.uwb",
+        "android.hardware.wifi",
+        "android.software.verified_boot",
+        "android.software.virtualization_framework"
+    };
     private TextView status;
+    private TextView releaseMarker;
     private EditText input;
     private Button pointerTarget;
     private final Handler animationHandler = new Handler(Looper.getMainLooper());
     private int animationTick;
+    private int releaseRun;
+    private boolean networkExpected;
+    private Boolean networkPassed;
     private final Runnable animate =
             new Runnable() {
                 @Override
@@ -115,17 +138,30 @@ public class MainActivity extends Activity {
                 new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT));
+        releaseMarker = new TextView(this);
+        releaseMarker.setTextColor(Color.WHITE);
+        int markerHeight = (int) (8 * getResources().getDisplayMetrics().density);
+        if ("user".equals(Build.TYPE)) {
+            root.addView(
+                    releaseMarker,
+                    0,
+                    new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, markerHeight));
+        }
         setContentView(root);
 
         SharedPreferences preferences = getSharedPreferences("probe", Context.MODE_PRIVATE);
-        int run = preferences.getInt("run", 0) + 1;
-        preferences.edit().putInt("run", run).apply();
-        updateStatus(getResources().getConfiguration(), run);
+        releaseRun = preferences.getInt("run", 0) + 1;
+        preferences.edit().putInt("run", releaseRun).apply();
+        updateStatus(getResources().getConfiguration(), releaseRun);
 
         String networkUrl = getIntent().getStringExtra("network_url");
         if (networkUrl != null && !networkUrl.isEmpty()) {
+            networkExpected = true;
+            networkPassed = false;
             testNetwork(networkUrl);
         }
+        updateReleaseMarker();
     }
 
     @Override
@@ -176,7 +212,13 @@ public class MainActivity extends Activity {
                         + "\norientation="
                         + orientation
                         + "\nrun="
-                        + run;
+                        + run
+                        + "\nreleaseType="
+                        + Build.TYPE
+                        + "\ndebuggableApp="
+                        + ((getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0)
+                        + "\nfeatureAudit="
+                        + featureAudit();
         status.setText(value);
         Log.i(TAG, value.replace('\n', ' '));
         Log.i(
@@ -246,13 +288,62 @@ public class MainActivity extends Activity {
                                                 + exception.getMessage();
                             }
                             String finalResult = result;
+                            boolean passed =
+                                    finalResult.matches(
+                                            "^network-ok code=200 body=.*$");
                             runOnUiThread(
                                     () -> {
+                                        networkPassed = passed;
                                         status.append("\n" + finalResult);
                                         Log.i(TAG, finalResult);
+                                        updateReleaseMarker();
                                     });
                         },
                         "wsa-network-probe")
                 .start();
+    }
+
+    private String featureAudit() {
+        PackageManager packageManager = getPackageManager();
+        StringBuilder unexpected = new StringBuilder();
+        for (String feature : UNSUPPORTED_FEATURES) {
+            if (packageManager.hasSystemFeature(feature)) {
+                if (unexpected.length() > 0) {
+                    unexpected.append(',');
+                }
+                unexpected.append(feature);
+            }
+        }
+        return unexpected.length() == 0 ? "PASS" : "FAIL:" + unexpected;
+    }
+
+    private void updateReleaseMarker() {
+        if (releaseMarker == null || releaseRun == 0) {
+            return;
+        }
+        boolean debuggable =
+                (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+        boolean releasePassed =
+                "user".equals(Build.TYPE)
+                        && !debuggable
+                        && "PASS".equals(featureAudit())
+                        && (!networkExpected || Boolean.TRUE.equals(networkPassed));
+        int markerColor =
+                releasePassed
+                        ? (releaseRun % 2 == 1 ? Color.rgb(220, 150, 0) : Color.rgb(0, 170, 80))
+                        : Color.rgb(180, 0, 0);
+        releaseMarker.setBackgroundColor(markerColor);
+        if ("user".equals(Build.TYPE)) {
+            pointerTarget.setBackgroundColor(markerColor);
+        }
+        releaseMarker.setText(
+                "D1 "
+                        + (releasePassed ? "PASS" : "WAIT/FAIL")
+                        + " run="
+                        + releaseRun
+                        + " network="
+                        + (networkExpected
+                                ? (Boolean.TRUE.equals(networkPassed) ? "PASS" : "WAIT/FAIL")
+                                : "SKIP"));
     }
 }

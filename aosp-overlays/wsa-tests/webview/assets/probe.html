@@ -5,10 +5,13 @@
 <style>
 body { font: 24px sans-serif; margin: 32px; }
 #status { color: #137333; }
+#release { display: none; color: white; background: #7b1fa2; padding: 18px; }
 </style>
+<div id="release">D1_WEBVIEW_PASS</div>
 <h1>WSA WebView Probe</h1>
 <p id="status">JavaScript not executed</p>
 <script>
 document.querySelector("#status").textContent =
     "webview-ok " + innerWidth + "x" + innerHeight;
+document.querySelector("#release").style.display = "block";
 </script>

@@ -107,7 +107,8 @@ public sealed class BridgeClient : IDisposable
         int? height = null,
         int? densityDpi = null,
         int? fps = null,
-        bool lowLatency = false)
+        bool lowLatency = false,
+        IReadOnlyDictionary<string, string>? stringExtras = null)
     {
         var payload = new JsonObject { ["windowId"] = windowId, ["packageName"] = packageName };
         if (activity is not null)
@@ -135,6 +136,29 @@ public sealed class BridgeClient : IDisposable
         else if (fps.HasValue)
         {
             throw new ArgumentException("fps requires width, height and densityDpi");
+        }
+        if (stringExtras is { Count: > 0 })
+        {
+            if (stringExtras.Count > 8)
+            {
+                throw new ArgumentException("at most 8 string extras are supported");
+            }
+            var extras = new JsonObject();
+            foreach (var (key, value) in stringExtras)
+            {
+                if (key.Length is < 1 or > 64 || !key.All(c =>
+                        c is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z')
+                            or (>= '0' and <= '9') or '.' or '_' or '-'))
+                {
+                    throw new ArgumentException($"invalid launch extra name: {key}");
+                }
+                if (value.Length > 4096)
+                {
+                    throw new ArgumentException($"launch extra is too long: {key}");
+                }
+                extras[key] = value;
+            }
+            payload["stringExtras"] = extras;
         }
 
         return Request(BridgeProtocol.OpenApp, payload, BridgeProtocol.RequestTimeout);

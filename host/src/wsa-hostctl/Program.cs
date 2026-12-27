@@ -9,7 +9,7 @@ const string Usage = """
       hello                                     handshake and print the session
       ping                                      handshake, then Ping
       install --apk <path> --package <name>     stream an APK to PackageInstaller
-      open --window <id> --package <name> [--activity <name>]
+      open --window <id> --package <name> [--activity <name>] [--network-url <url>]
       c1-acceptance --apk <path> --package <name> [--wait-seconds <n>]
                                                 run the C1 acceptance sequence
 
@@ -49,10 +49,15 @@ try
             Print("install", client.Install(Required(options, "apk"), Required(options, "package")));
             break;
         case "open":
+            IReadOnlyDictionary<string, string>? stringExtras =
+                options.TryGetValue("network-url", out var networkUrl)
+                    ? new Dictionary<string, string> { ["network_url"] = networkUrl }
+                    : null;
             Print("open", client.OpenApp(
                 long.Parse(Required(options, "window")),
                 Required(options, "package"),
-                options.GetValueOrDefault("activity")));
+                options.GetValueOrDefault("activity"),
+                stringExtras: stringExtras));
             break;
         default:
             Console.Error.WriteLine($"unknown command: {command}");

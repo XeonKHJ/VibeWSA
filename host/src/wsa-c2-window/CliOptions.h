@@ -10,6 +10,7 @@ struct CliOptions
     std::filesystem::path secondH264DumpPath;
     std::string packageName;
     std::string activity;
+    std::string networkUrl;
     std::string secondActivity;
     uint32_t width = 720;
     uint32_t height = 1280;
@@ -21,8 +22,10 @@ struct CliOptions
     uint32_t secondFps = 30;
     bool acceptance = false;
     bool c3Acceptance = false;
+    bool staticApp = false;
     uint32_t durationSeconds = 10;
     uint32_t connectWaitSeconds = 15;
+    uint32_t screenshotDelaySeconds = 0;
     bool compositionScaleTest = false;
     bool crossDpiTest = false;
 

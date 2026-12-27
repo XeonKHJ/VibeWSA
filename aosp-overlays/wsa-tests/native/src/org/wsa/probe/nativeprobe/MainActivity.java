@@ -1,6 +1,7 @@
 package org.wsa.probe.nativeprobe;
 
 import android.app.Activity;
+import android.graphics.Color;
 import android.os.Bundle;
 import android.widget.TextView;
 
@@ -17,6 +18,8 @@ public final class MainActivity extends Activity {
         TextView text = new TextView(this);
         int padding = (int) (16 * getResources().getDisplayMetrics().density);
         text.setPadding(padding, padding, padding, padding);
+        text.setTextColor(Color.WHITE);
+        text.setBackgroundColor(Color.rgb(25, 118, 210));
         text.setText(nativeProbe());
         setContentView(text);
     }

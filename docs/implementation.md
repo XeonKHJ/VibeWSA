@@ -33,7 +33,7 @@ A2 已提供 [测试夹具](../aosp-overlays/wsa-tests/README.md)。未裁剪的
 
 ## D. 发行前收敛
 
-- [ ] **D1：产品裁剪与发行检查。** 从产品配置移除未提供的硬件 feature、HAL 或预装应用，每批改动复跑 APK 与窗口验收。构建 `user` 镜像，确认不依赖开发调试入口；验证替换系统镜像后 userdata 保留。依赖：C3。验收：D1。
+- [x] **D1：产品裁剪与发行检查。** Hyper-V 产品从 Cuttlefish phone 继承中显式移除未提供的 camera/fingerprint/NPU/传感器/Wi-Fi/telephony/虚拟设备等 HAL 与预装应用，并覆盖错误 hardware feature。发行 lunch 为 `aosp_hyperv_x86_64-cp4a-user`；`user` 包默认不含 host ADB 或 probe APK。真实 Hyper-V 已通过 no-ADB DEX/JNI/WebView、保留加密 userdata 的系统更新、C1 `26/26` 与双窗 C3；最终 clean release 包和 evidence 已生成。依赖：C3。验收：D1。
 
 ## E. 后续图形加速
 

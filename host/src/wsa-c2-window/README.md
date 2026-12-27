@@ -44,7 +44,10 @@ $vmId = (Get-VM WsaHyperVB2).Id
 
 Optional arguments are `--activity`, `--width`, `--height`, `--density`, `--fps`,
 `--acceptance`, `--duration-seconds`, `--connect-wait-seconds`, and
-`--composition-scale-test` / `--cross-dpi-test`.
+`--composition-scale-test` / `--cross-dpi-test`. `--network-url URL` adds the
+bounded protocol `stringExtras.network_url` value for release probes. `--static-app`
+keeps the functional first-frame/screenshot/close checks while omitting continuous
+animation performance gates for Native/WebView-style static content.
 `--h264-dump` writes the received Annex-B stream to a file for decoder diagnosis.
 `--acceptance` sends focus, touches the probe input target at
 `(width/2, 104*densityDpi/160)`, then types `C2_OK` (`C2_POINTER_OK` and
@@ -61,13 +64,18 @@ zero only when all checks pass:
   --screenshot C:\evidence\c2-frame.png
 ```
 
+`--screenshot-delay-seconds N` postpones capture until at least N seconds after
+the decoder starts. D1 uses this after a probe has completed its network and
+release-feature UI update instead of capturing the initial loading frame.
+
 The control connection uses guest port `0x5753`; the video connection uses
 `0x5754`. A missing hardware D3D11 device or hardware H.264 MFT is fatal. There is
 no software decode, `Image`, or `SoftwareBitmap` fallback. Input is scoped by the
 single `windowId` and normal mouse, pointer, arrow, editing, modifier, digit,
 letter, and F-key events are mapped to Android key/motion events.
 
-C2 negotiates protocol 1.2 and follows the native WinUI/AppWindow client size.
+C2 negotiates protocol 1.3 and follows the native WinUI/AppWindow client size;
+the v1.2 dynamic geometry wire shape remains unchanged.
 Dragging the Windows border, maximizing and restoring request a real Android
 virtual-display geometry update; the encoder, video stream and MFT are replaced
 at the new geometry version instead of stretching the old pixels. The initial

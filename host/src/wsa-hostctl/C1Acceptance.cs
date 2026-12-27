@@ -63,10 +63,20 @@ internal sealed class C1Acceptance
         {
             var hello = first.Hello();
             sessionA = (string?)hello["sessionId"] ?? "";
-            Record("hello", (int?)hello["major"] == 1 && sessionA.Length == 16, hello.ToJsonString());
+            Record("hello",
+                (int?)hello["major"] == 1 &&
+                sessionA.Length == 16 &&
+                hello["selinuxEnforced"]?.GetValue<bool>() == true,
+                hello.ToJsonString());
             summary["session_a"] = sessionA;
             summary["server"] = (string?)hello["server"] ?? "";
             summary["fingerprint"] = (string?)hello["fingerprint"] ?? "";
+            summary["build_type"] = (string?)hello["buildType"] ?? "";
+            summary["build_tags"] = (string?)hello["buildTags"] ?? "";
+            summary["secure"] = hello["secure"]?.ToJsonString() ?? "";
+            summary["debuggable"] = hello["debuggable"]?.ToJsonString() ?? "";
+            summary["selinux_enforced"] = hello["selinuxEnforced"]?.ToJsonString() ?? "";
+            summary["adb_tcp_port"] = hello["adbTcpPort"]?.ToJsonString() ?? "";
 
             Check("ping", () => { first.Ping(); return "ok"; });
 

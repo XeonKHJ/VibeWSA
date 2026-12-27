@@ -640,8 +640,8 @@ struct C2Application : ApplicationT<C2Application>
                         g_options.vmId,
                         kControlPort,
                         std::chrono::seconds(g_options.connectWaitSeconds)));
-                m_sessionId = control->Hello(2);
-                std::cout << "session_id=" << m_sessionId << " protocol=1.2\n";
+                m_sessionId = control->Hello(3);
+                std::cout << "session_id=" << m_sessionId << " protocol=1.3\n";
                 std::cout << "installing " << g_options.apkPath.string() << '\n';
                 control->Install(g_options.apkPath, g_options.packageName);
                 std::cout << "install=ok\n";
@@ -653,7 +653,8 @@ struct C2Application : ApplicationT<C2Application>
                     g_options.height,
                     g_options.densityDpi,
                     g_options.fps,
-                    true);
+                    true,
+                    g_options.networkUrl);
                 std::cout << "open_app=" << ToUtf8(opened.Stringify().c_str()) << '\n';
                 m_displayId = static_cast<uint64_t>(opened.GetNamedNumber(L"displayId"));
                 const auto initialWidth =
@@ -935,26 +936,33 @@ struct C2Application : ApplicationT<C2Application>
                 throw std::runtime_error(
                     "guest did not produce a decoded/presented frame within 90s");
             }
-            std::this_thread::sleep_for(std::chrono::seconds(3));
-            const auto firstPresented =
-                m_counters.framesPresented.load(std::memory_order_relaxed);
-            const auto stableDeadline =
-                std::chrono::steady_clock::now() + std::chrono::seconds(30);
-            while (std::chrono::steady_clock::now() < stableDeadline
-                && m_counters.framesPresented.load(std::memory_order_relaxed)
-                    <= firstPresented)
+            if (g_options.staticApp)
             {
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                check("stream_stable", m_video->WaitForStreamHealth(std::chrono::seconds(3)));
             }
-            check(
-                "stream_stable",
-                m_counters.framesPresented.load(std::memory_order_relaxed)
-                    > firstPresented);
-            if (m_counters.framesPresented.load(std::memory_order_relaxed)
-                <= firstPresented)
+            else
             {
-                throw std::runtime_error(
-                    "guest did not continue producing frames after first frame");
+                std::this_thread::sleep_for(std::chrono::seconds(3));
+                const auto firstPresented =
+                    m_counters.framesPresented.load(std::memory_order_relaxed);
+                const auto stableDeadline =
+                    std::chrono::steady_clock::now() + std::chrono::seconds(30);
+                while (std::chrono::steady_clock::now() < stableDeadline
+                    && m_counters.framesPresented.load(std::memory_order_relaxed)
+                        <= firstPresented)
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+                check(
+                    "stream_stable",
+                    m_counters.framesPresented.load(std::memory_order_relaxed)
+                        > firstPresented);
+                if (m_counters.framesPresented.load(std::memory_order_relaxed)
+                    <= firstPresented)
+                {
+                    throw std::runtime_error(
+                        "guest did not continue producing frames after first frame");
+                }
             }
 
             JsonObject down;
@@ -1014,7 +1022,13 @@ struct C2Application : ApplicationT<C2Application>
             const auto presentedAtStart =
                 m_counters.framesPresented.load(std::memory_order_relaxed);
             const auto droppedAtStart = m_counters.framesDropped.load(std::memory_order_relaxed);
-            check("frames", m_video->WaitForFrames(std::chrono::seconds(g_options.durationSeconds)));
+            check(
+                "frames",
+                g_options.staticApp
+                    ? m_video->WaitForStreamHealth(
+                        std::chrono::seconds(g_options.durationSeconds))
+                    : m_video->WaitForFrames(
+                        std::chrono::seconds(g_options.durationSeconds)));
             const auto presentedDelta =
                 m_counters.framesPresented.load(std::memory_order_relaxed) - presentedAtStart;
             const auto droppedDelta =
@@ -1037,9 +1051,11 @@ struct C2Application : ApplicationT<C2Application>
             const double endToEndP95 = latency.empty()
                 ? 0.0
                 : latency[std::min(latency.size() - 1, (latency.size() - 1) * 95 / 100)];
-            check("frame_rate", presentedFps >= 20.0);
-            check("drop_rate", dropRate <= 0.05);
-            check("end_to_end_p95", !latency.empty() && endToEndP95 <= 150.0);
+            check("frame_rate", g_options.staticApp || presentedFps >= 20.0);
+            check("drop_rate", g_options.staticApp || dropRate <= 0.05);
+            check(
+                "end_to_end_p95",
+                g_options.staticApp || (!latency.empty() && endToEndP95 <= 150.0));
             check("screenshot", m_video->ScreenshotSaved());
             StopVideo();
             const auto close = m_control->CloseWindow(kWindowId);
@@ -1060,6 +1076,7 @@ struct C2Application : ApplicationT<C2Application>
                       << " presented_frames=" << m_counters.framesPresented.load(std::memory_order_relaxed)
                       << " dropped=" << m_counters.framesDropped.load(std::memory_order_relaxed)
                       << " screenshot_bytes=" << (screenshotError ? 0 : screenshotSize)
+                      << " static_app=" << (g_options.staticApp ? "true" : "false")
                       << " hardware_decode=" << (m_counters.hardwareDecode.load() ? "true" : "false")
                       << " expected_guest_pointer=C2_POINTER_OK"
                       << " expected_guest_text=C2_TEXT=C2_OK"

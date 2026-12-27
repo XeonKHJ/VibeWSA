@@ -24,7 +24,9 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -213,11 +215,12 @@ final class AppOperations {
     }
 
     LaunchResult launch(String packageName, String activity) throws BridgeError {
-        return launch(0, packageName, activity, null);
+        return launch(0, packageName, activity, null, Collections.emptyMap());
     }
 
     LaunchResult launch(int windowId, String packageName, String activity,
-            WindowOutput.DisplaySpec displaySpec) throws BridgeError {
+            WindowOutput.DisplaySpec displaySpec, Map<String, String> stringExtras)
+            throws BridgeError {
         PackageManager packageManager = context.getPackageManager();
         int targetUid;
         try {
@@ -247,6 +250,9 @@ final class AppOperations {
                         + component.flattenToShortString(), false);
             }
             intent = new Intent(Intent.ACTION_MAIN).setComponent(component);
+        }
+        for (Map.Entry<String, String> extra : stringExtras.entrySet()) {
+            intent.putExtra(extra.getKey(), extra.getValue());
         }
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         WindowOutput output = null;

@@ -19,3 +19,7 @@ allow wsa_bridge_app app_api_service:service_manager find;
 allow wsa_bridge_app mediaserver_service:service_manager find;
 # MediaCodec error telemetry looks up the standard platform media.metrics service.
 allow wsa_bridge_app mediametrics_service:service_manager find;
+
+# D1 reports the kernel enforcement mode in Hello without opening adbd.
+allow wsa_bridge_app selinuxfs:dir r_dir_perms;
+allow wsa_bridge_app selinuxfs:file r_file_perms;

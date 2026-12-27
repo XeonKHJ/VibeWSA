@@ -26,8 +26,11 @@ m WsaDexProbe WsaNativeProbe WsaWebViewProbe
 
 APK 是构建产物，不提交仓库。
 
-Hyper-V B2 使用 `aosp_hyperv_x86_64-cp4a-userdebug`；探针仍通过 adb 安装到
-`userdata`，不把 Cuttlefish/KVM 的运行结果代替 Hyper-V 验收。
+Hyper-V B2 使用 `aosp_hyperv_x86_64-cp4a-userdebug`；D1 发行验收使用同一产品的
+`-user` variant。`user` 验证包只把探针 APK 放在宿主目录，由 Hyper-V Socket
+桥安装到 `userdata`；不启动或打包 ADB。DEX probe 还会在可见画面中输出
+`Build.TYPE`、可调试标志、unsupported feature audit、network 结果和
+`run` 持久化 marker。
 
 构建完成后，可在 WSL 的 Linux/KVM 环境使用仓库根目录的启动器：
 

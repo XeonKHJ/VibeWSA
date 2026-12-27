@@ -105,6 +105,10 @@ CliOptions ParseCliOptions(int argc, wchar_t** argv)
         {
             result.activity = Narrow(ConsumeValue(index, argc, argv, option));
         }
+        else if (option == L"--network-url")
+        {
+            result.networkUrl = Narrow(ConsumeValue(index, argc, argv, option));
+        }
         else if (option == L"--second-activity")
         {
             result.secondActivity = Narrow(ConsumeValue(index, argc, argv, option));
@@ -150,6 +154,10 @@ CliOptions ParseCliOptions(int argc, wchar_t** argv)
         {
             result.c3Acceptance = true;
         }
+        else if (option == L"--static-app")
+        {
+            result.staticApp = true;
+        }
         else if (option == L"--duration-seconds")
         {
             result.durationSeconds = ParseUInt(option, ConsumeValue(index, argc, argv, option), 1);
@@ -157,6 +165,11 @@ CliOptions ParseCliOptions(int argc, wchar_t** argv)
         else if (option == L"--connect-wait-seconds")
         {
             result.connectWaitSeconds = ParseUInt(option, ConsumeValue(index, argc, argv, option), 1);
+        }
+        else if (option == L"--screenshot-delay-seconds")
+        {
+            result.screenshotDelaySeconds =
+                ParseUInt(option, ConsumeValue(index, argc, argv, option), 0);
         }
         else if (option == L"--composition-scale-test")
         {
@@ -229,6 +242,7 @@ void PrintUsage()
     std::cout <<
         "usage: wsa-c2-window --vm-id GUID --apk PATH --package NAME [options]\n"
         "  --activity NAME          optional Android activity\n"
+        "  --network-url URL        launch string extra network_url\n"
         "  --second-activity NAME   open a second independent Android window (C3)\n"
         "  --width N                guest pixels (default 720)\n"
         "  --height N               guest pixels (default 1280)\n"
@@ -240,7 +254,9 @@ void PrintUsage()
         "  --second-fps N           second guest frame rate (default 30)\n"
         "  --acceptance             run focus/click/text/frame/close acceptance\n"
         "  --c3-acceptance          run two-window geometry/lifecycle acceptance\n"
+        "  --static-app             skip animation/performance gates for static app capture\n"
         "  --screenshot PATH        save one decoded/presented D3D11 frame as PNG\n"
+        "  --screenshot-delay-seconds N wait before saving the first PNG (default 0)\n"
         "  --second-screenshot PATH save one frame from the second C3 window\n"
         "  --h264-dump PATH         append received Annex-B H.264 frames for diagnosis\n"
         "  --second-h264-dump PATH  append the second C3 Annex-B stream\n"
