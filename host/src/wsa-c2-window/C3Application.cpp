@@ -104,6 +104,7 @@ struct WindowRuntime
     std::atomic<bool> focused{};
     std::atomic<uint64_t> geometryRequestToken{};
     std::unordered_map<uint32_t, uint32_t> pressedKeyCodes;
+    bool pointerDown{};
     double benchmarkFps{};
     double benchmarkDropRate{};
     double benchmarkP95Ms{};
@@ -175,7 +176,7 @@ struct C3Application : ApplicationT<C3Application>
     bool WaitForGeometry(WindowRuntime& runtime, uint32_t previousVersion, std::chrono::seconds timeout);
     void SendAcceptanceInput(WindowRuntime& runtime, std::string_view text);
     void SendAcceptancePointerAndText(WindowRuntime& runtime, std::string_view text);
-    void CloseRemoteRuntime(WindowRuntime& runtime);
+    void CloseRemoteRuntime(WindowRuntime& runtime, bool closeUi = true);
     void MeasureBenchmark(WindowRuntime& runtime, std::chrono::seconds duration);
     void Finalize(int exitCode);
     bool AllWindowsClosed() const;
@@ -285,24 +286,38 @@ void WindowRuntime::ConfigureEvents()
         args.Handled(true);
     });
     root.PointerPressed([this](IInspectable const& sender, PointerRoutedEventArgs const& args) {
+        if (pointerDown)
+        {
+            args.Handled(true);
+            return;
+        }
+        pointerDown = true;
         root.CapturePointer(args.Pointer());
         SendPointer(sender, args, L"down");
         args.Handled(true);
     });
     root.PointerMoved([this](IInspectable const& sender, PointerRoutedEventArgs const& args) {
-        if (args.Pointer().IsInContact())
+        if (pointerDown && args.Pointer().IsInContact())
         {
             SendPointer(sender, args, L"move");
             args.Handled(true);
         }
     });
     root.PointerReleased([this](IInspectable const& sender, PointerRoutedEventArgs const& args) {
-        SendPointer(sender, args, L"up");
+        if (pointerDown)
+        {
+            SendPointer(sender, args, L"up");
+            pointerDown = false;
+        }
         root.ReleasePointerCapture(args.Pointer());
         args.Handled(true);
     });
     root.PointerCanceled([this](IInspectable const& sender, PointerRoutedEventArgs const& args) {
-        SendPointer(sender, args, L"cancel");
+        if (pointerDown)
+        {
+            SendPointer(sender, args, L"cancel");
+            pointerDown = false;
+        }
         root.ReleasePointerCapture(args.Pointer());
         args.Handled(true);
     });
@@ -914,6 +929,7 @@ void C3Application::ApplyGeometry(
     runtime.geometryTransition.store(true, std::memory_order_release);
     runtime.dispatcher.TryEnqueue([&runtime] {
         runtime.pressedKeyCodes.clear();
+        runtime.pointerDown = false;
     });
     try
     {
@@ -1056,17 +1072,21 @@ void C3Application::HandleActivation(WindowRuntime& runtime, bool activated)
             QueueFocus(&runtime);
         }
     }
-    else if (m_focusedWindow.load(std::memory_order_acquire) == runtime.windowId)
+    else
     {
-        m_focusedWindow.store(0, std::memory_order_release);
-        for (const auto& window : m_windows)
+        runtime.pointerDown = false;
+        if (m_focusedWindow.load(std::memory_order_acquire) == runtime.windowId)
         {
-            window->focused.store(false, std::memory_order_release);
-        }
-        if (m_controlReady.load(std::memory_order_acquire)
-            && !m_acceptanceRunning.load(std::memory_order_acquire))
-        {
-            QueueFocus(nullptr);
+            m_focusedWindow.store(0, std::memory_order_release);
+            for (const auto& window : m_windows)
+            {
+                window->focused.store(false, std::memory_order_release);
+            }
+            if (m_controlReady.load(std::memory_order_acquire)
+                && !m_acceptanceRunning.load(std::memory_order_acquire))
+            {
+                QueueFocus(nullptr);
+            }
         }
     }
 }
@@ -1406,7 +1426,7 @@ void C3Application::MeasureBenchmark(
             std::min(latency.size() - 1, (latency.size() - 1) * 95 / 100)];
 }
 
-void C3Application::CloseRemoteRuntime(WindowRuntime& runtime)
+void C3Application::CloseRemoteRuntime(WindowRuntime& runtime, bool closeUi)
 {
     if (!runtime.remoteOpen.load(std::memory_order_acquire))
     {
@@ -1419,9 +1439,12 @@ void C3Application::CloseRemoteRuntime(WindowRuntime& runtime)
             "CloseWindow did not remove task " + std::to_string(runtime.windowId));
     }
     runtime.remoteOpen.store(false, std::memory_order_release);
-    RunOnUi([this, &runtime] {
+    RunOnUi([this, &runtime, closeUi] {
         StopVideoOnUi(runtime);
-        runtime.CloseFromUi();
+        if (closeUi)
+        {
+            runtime.CloseFromUi();
+        }
     });
 }
 
@@ -1436,6 +1459,8 @@ void C3Application::RunAcceptance()
     };
     try
     {
+        constexpr auto frameTimeout = std::chrono::seconds(90);
+        constexpr auto geometryTimeout = std::chrono::seconds(180);
         auto& first = *m_windows[0];
         auto& second = *m_windows[1];
         check(
@@ -1450,9 +1475,9 @@ void C3Application::RunAcceptance()
                 && second.counters.hardwareDecode.load());
         check(
             "first_frames",
-            WaitForPresentedAfter(first, 0, std::chrono::seconds(30))
-                && WaitForPresentedAfter(second, 0, std::chrono::seconds(30)));
-        std::this_thread::sleep_for(std::chrono::seconds(3));
+            WaitForPresentedAfter(first, 0, frameTimeout)
+                && WaitForPresentedAfter(second, 0, frameTimeout));
+        std::this_thread::sleep_for(std::chrono::seconds(10));
 
         SendAcceptancePointerAndText(first, "C3_ONE");
         SendAcceptancePointerAndText(second, "C3_TWO");
@@ -1463,9 +1488,9 @@ void C3Application::RunAcceptance()
         RunOnUi([&first] { first.ResizeClient(896, 704); });
         check(
             "responsive_resize",
-            WaitForGeometry(first, firstVersion, std::chrono::seconds(30))
+            WaitForGeometry(first, firstVersion, geometryTimeout)
                 && WaitForPresentedAfter(
-                    first, firstFrames, std::chrono::seconds(30)));
+                    first, firstFrames, frameTimeout));
         check(
             "responsive_landscape",
             first.width.load() > first.height.load());
@@ -1476,30 +1501,30 @@ void C3Application::RunAcceptance()
         RunOnUi([&first] { first.Maximize(); });
         check(
             "maximize",
-            WaitForGeometry(first, maxVersion, std::chrono::seconds(30))
+            WaitForGeometry(first, maxVersion, geometryTimeout)
                 && WaitForPresentedAfter(
-                    first, maxFrames, std::chrono::seconds(30)));
+                    first, maxFrames, frameTimeout));
 
         const auto fullVersion = first.geometryVersion.load();
         const auto fullFrames = first.counters.framesPresented.load();
         RunOnUi([&first] { first.EnterFullScreen(); });
         check(
             "full_screen",
-            WaitForGeometry(first, fullVersion, std::chrono::seconds(30))
+            WaitForGeometry(first, fullVersion, geometryTimeout)
                 && WaitForPresentedAfter(
-                    first, fullFrames, std::chrono::seconds(30)));
+                    first, fullFrames, frameTimeout));
 
         const auto restoreVersion = first.geometryVersion.load();
         RunOnUi([&first] { first.Restore(); });
         check(
             "restore",
-            WaitForGeometry(first, restoreVersion, std::chrono::seconds(30)));
+            WaitForGeometry(first, restoreVersion, geometryTimeout));
 
         const auto portraitVersion = first.geometryVersion.load();
         RunOnUi([&first] { first.ResizeClient(592, 896); });
         check(
             "responsive_portrait",
-            WaitForGeometry(first, portraitVersion, std::chrono::seconds(30))
+            WaitForGeometry(first, portraitVersion, geometryTimeout)
                 && first.height.load() > first.width.load());
 
         const auto lockedVersion = second.geometryVersion.load();
@@ -1507,9 +1532,9 @@ void C3Application::RunAcceptance()
         RunOnUi([&second] { second.ResizeClient(896, 592); });
         check(
             "locked_window_resize",
-            WaitForGeometry(second, lockedVersion, std::chrono::seconds(30))
+            WaitForGeometry(second, lockedVersion, geometryTimeout)
                 && WaitForPresentedAfter(
-                    second, lockedFrames, std::chrono::seconds(30)));
+                    second, lockedFrames, frameTimeout));
         SendAcceptancePointerAndText(second, "C3_LOCKED");
 
         RunOnUi([&first] { first.Minimize(); });
@@ -1597,7 +1622,7 @@ void C3Application::RunAcceptance()
             WaitForPresentedAfter(
                 second, secondFramesAfterClose, std::chrono::seconds(30)));
         SendAcceptancePointerAndText(second, "C3_SURVIVOR");
-        CloseRemoteRuntime(second);
+        CloseRemoteRuntime(second, false);
 
         std::cout << "c3_acceptance_summary"
                   << " hwnd1=" << reinterpret_cast<uintptr_t>(first.hwnd)

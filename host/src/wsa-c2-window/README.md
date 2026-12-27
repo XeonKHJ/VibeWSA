@@ -90,6 +90,11 @@ the D3D video processor sets complete source, destination and output rectangles
 so DPI scaling and resize rounding do not leave black right/bottom bands. Diagnostic
 screenshots are copied from the backbuffer before `Present`, after 16 frames of the
 current pipeline generation, to avoid flip-chain and stale-generation false blacks.
+Because `SwapChainPanel` composes in DIP space, the physical backbuffer also receives
+an `IDXGISwapChain2` matrix transform of `1 / CompositionScaleX/Y`. Without that
+inverse scale, XAML renders an already-physical surface a second time at 150%/200%
+DPI and crops the right/bottom content; a correct backbuffer screenshot alone would
+not detect that visible-layer failure.
 
 Pointer drag moves use a coalescing input queue: consecutive `move` events retain
 only the latest position, while `down`, `up`, `cancel`, keyboard and focus events
@@ -142,10 +147,14 @@ ten-second dual-encoder benchmark; the original single-window C2 baseline stays
 on four vCPUs.
 
 The guest software encoder can take more than 10 seconds for its first cold
-frame, so acceptance waits up to 90 seconds for the first presented frame, then
-allows ten seconds after input for the encoder to settle before clearing
-warm-up latency/backlog and measuring a full 10-second interval. The C2
-probe VM uses 4 vCPUs; `New-WsaHyperVVm` keeps its 2-vCPU default for B2/C1.
+frame, so acceptance waits up to 90 seconds for the first presented frame and up
+to 180 seconds for a complete geometry/video generation. It then warms up for ten
+seconds before initial input, and allows another ten seconds after input to settle
+before clearing warm-up latency/backlog and measuring a full 10-second interval.
+Pointer cancel/release events are emitted only after an actual down in that
+runtime. The final HWND remains alive until UI-thread finalize so the last WinUI
+dispatcher is not torn down from a background thread. The C2 probe VM uses 4
+vCPUs; `New-WsaHyperVVm` keeps its 2-vCPU default for B2/C1.
 AF_HYPERV video receive is blocking, and shutdown closes the socket before
 joining the network thread.
 

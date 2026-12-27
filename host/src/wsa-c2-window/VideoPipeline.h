@@ -91,6 +91,7 @@ private:
 
     void CreateDevice();
     void CreateSwapChain();
+    void SetSwapChainTransform();
     void CreateVideoProcessor();
 };
 

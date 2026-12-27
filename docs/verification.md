@@ -23,7 +23,7 @@
 
 **2026-12-27 原生 resize 跟进通过：** 同一单 HWND 验证 `720x1280 -> 896x704 -> 2560x1360 -> 896x704`；小工作区额外验证 `720x880 -> 656x512 -> 1440x816 -> 656x512 -> 896x704`。Android `displayId` 保持 2，geometry version 随代递增，每代获得新 StreamHello/首帧。codec replacement 等待移出 UI thread 后，在 transition 中第二次 HWND move 约 `4.1 ms` 返回且进程始终 `Responding=True`。跟进 C2 run 的 click/text/close、frame-rate 与 drop-rate 通过；软件编码器 warm-up 仍让 P95 波动，最新一次为 `175.417 ms`，超过固定性能门槛，因此不覆盖原有 30.9 fps / P95 27.194 ms 的完整 C2 基线。
 
-**高 DPI 无黑边检查：** 144-DPI 显示器上进程必须为 Per-Monitor V2。guest `1344x1056` resize 时 physical swapchain 是 `1346x1059`；最大化可把 guest/source 按比例限制为 `2560x1360`，而 physical swapchain 必须继续填满 `3840x2054`，restore 再返回 v2 尺寸。source、destination、output rect 都以当前真实 D3D 纹理/物理背缓冲为边界。以现有 `--screenshot` 在 `Present` 前、每代至少 16 帧后保存四张稳定 PNG，逐边采样必须有 Android 背景覆盖，连续暗边不超过 16 px（最终实测为 0 px，左右/上下 32 px 暗像素均为 0%）。只改 swapchain 大小而不改变 guest geometry、依赖已失效 flip buffer 的截图、或只给黑边换背景色，均视为失败。
+**高 DPI 无黑边与无裁切检查：** 144/192-DPI 显示器上进程必须为 Per-Monitor V2。guest `1344x1056` resize 时 physical swapchain 是 `1346x1059`；最大化可把 guest/source 按比例限制为 `2560x1360`，而 physical swapchain 必须继续填满 `3840x2054`，restore 再返回 v2 尺寸。source、destination、output rect 都以当前真实 D3D 纹理/物理背缓冲为边界；physical swapchain 还必须设置 inverse `CompositionScale` matrix。以现有 `--screenshot` 在 `Present` 前、每代至少 16 帧后保存 PNG，同时用 `PrintWindow` 捕获同一 HWND 的实际客户区：逐边无暗带，且两张图同尺寸、最佳像素位移为 `(0, 0)`（只允许动画 text 造成很小的平均灰度差）。只检查 D3D backbuffer、只改 swapchain 大小、依赖已失效 flip buffer，或只给黑边换背景色，均视为失败。探针下半部空白属于测试 APK 的 `LinearLayout`，不代表缺少画面；输入框仍须保留左右 Android padding，而不能贴边/截右。
 
 ## C3：双窗口验收
 

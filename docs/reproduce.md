@@ -364,7 +364,7 @@ C2 验收按顺序执行：
 
 如果当前 Windows 工作区放不下请求的 `720x1280`，宿主先以 WinUI 首次稳定客户区为准并记录 `initial_winui_client=...`；此时 `OpenApp` 会收到实际客户区而不是让 DWM 自动裁切固定尺寸。原性能基线只在可容纳 720x1280 的工作区比较。
 
-脚本保持固定的 720x1280 性能口径。人工运行 `wsa-c2-window.exe` 时可用原生 Windows 边框 resize、最大化和 restore；每次最终物理客户区都经过 `FitDisplaySize`，按原比例向下量化到 16 像素边界，guest/source 单边不超过 2560、总像素不超过 4,194,304，然后通过 `UpdateGeometry` 改变 Android display、编码器与视频连接。D3D backbuffer 仍使用完整物理 HWND 尺寸，因此 `3840x2054` 最大化可以由 `2560x1360` guest 流无黑边拉满。raw HWND 每秒兜底一次，防止 maximize/presenter 事件丢失；新代首帧最多等待 90 秒。验收 resize 后必须在 ADB 日志看到 `C3_GEOMETRY` 的真实新尺寸与方向，并确认新 `StreamHello.geometryVersion`、首帧、输入坐标和 task/display 身份继续匹配。
+脚本保持固定的 720x1280 性能口径。人工运行 `wsa-c2-window.exe` 时可用原生 Windows 边框 resize、最大化和 restore；每次最终物理客户区都经过 `FitDisplaySize`，按原比例向下量化到 16 像素边界，guest/source 单边不超过 2560、总像素不超过 4,194,304，然后通过 `UpdateGeometry` 改变 Android display、编码器与视频连接。D3D backbuffer 仍使用完整物理 HWND 尺寸，因此 `3840x2054` 最大化可以由 `2560x1360` guest 流无黑边拉满；DXGI 还应用 inverse `CompositionScale`，避免 WinUI 在物理 backbuffer 上再做 150%/200% 缩放。raw HWND 每秒兜底一次，防止 maximize/presenter 事件丢失；新代首帧最多等待 90 秒，完整 geometry transition 最多 180 秒。验收 resize 后必须在 ADB 日志看到 `C3_GEOMETRY` 的真实新尺寸与方向，并确认新 `StreamHello.geometryVersion`、首帧、输入坐标和 task/display 身份继续匹配；同时比较 `--screenshot` 与 `PrintWindow` 客户区，最佳位移必须为 `(0,0)`，否则仍算可见画面裁切。
 
 预期 `C:\ProgramData\WsaHyperV\C2\c2-summary.txt` 至少包含：
 

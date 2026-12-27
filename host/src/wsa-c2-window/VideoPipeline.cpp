@@ -205,6 +205,19 @@ void D3DRenderer::CreateSwapChain()
     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
     desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
     check_hresult(m_factory->CreateSwapChainForComposition(m_device.get(), &desc, nullptr, m_swapChain.put()));
+    SetSwapChainTransform();
+}
+
+void D3DRenderer::SetSwapChainTransform()
+{
+    const float compositionScaleX = m_panel.CompositionScaleX();
+    const float compositionScaleY = m_panel.CompositionScaleY();
+    DXGI_MATRIX_3X2_F inverseScale{};
+    inverseScale._11 =
+        compositionScaleX > 0.0f ? 1.0f / compositionScaleX : 1.0f;
+    inverseScale._22 =
+        compositionScaleY > 0.0f ? 1.0f / compositionScaleY : 1.0f;
+    check_hresult(m_swapChain.as<IDXGISwapChain2>()->SetMatrixTransform(&inverseScale));
 }
 
 void D3DRenderer::CreateVideoProcessor()
@@ -245,6 +258,7 @@ void D3DRenderer::Resize(
     m_outputHeight = outputHeight;
     check_hresult(m_swapChain->ResizeBuffers(
         2, outputWidth, outputHeight, DXGI_FORMAT_B8G8R8A8_UNORM, 0));
+    SetSwapChainTransform();
     m_videoProcessor = nullptr;
     m_videoEnumerator = nullptr;
     CreateVideoProcessor();
