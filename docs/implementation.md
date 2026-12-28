@@ -17,15 +17,15 @@
 
 - [x] **A1：准备环境、固定源码。** WSL、KVM、Windows Hyper-V/WHP、`android-17.0.0_r2` 同步及 revision manifest 已通过；直接沿用。证据见 [交接记录](status.md#a1--2026-12-23--通过)。
 - [x] **A2：自编 Cuttlefish 和窗口行为探针。** `aosp_cf_x86_64_only_phone-cp4a-userdebug` 严格构建、Cuttlefish 对照与三类探针 APK 已通过；直接沿用。证据见 [交接记录](status.md#a2--2026-12-24--通过)。
-- [ ] **A3：可复现的 Windows WHP 宿主运行时构建（`crosvm.exe` + `gfxstream_backend.dll` + `libslirp-0.dll`）。** 在仓库 `tools/` 中固化从 AOSP 17 锁定 commit（`external/crosvm`、`external/minijail`、`hardware/google/gfxstream`）导出源码、应用最小补丁并构建 Windows x64 原生二进制的脚本：
-  - 固化补丁：`crosvm` Windows `device_virtio_net` vhost-user `workers[idx]` 空队列修复、多 scanout 路由辅助；`gfxstream` Windows `clang-cl` 编译兼容、Win32 外部时间线信号量扩展启用与 `WsaZeroCopySink`（按 `displayId` 导出跨进程 D3D11 NT Handle + `D3D12_FENCE` 时间线同步，环境变量门控）；
-  - 锁定工具链与第三方校验（`protoc`、`libslirp-0.dll` SHA-256），产物输出到仓库外目录并生成 `SHA256SUMS`，确保不污染 `~/aosp/src`（`verify-aosp-tree.sh` 必须通过）。依赖：A1。验收：A3。
+- [x] **A3：可复现的 Windows WHP 宿主运行时构建（`crosvm.exe` + `gfxstream_backend.dll` + `libslirp-0.dll`）。** 在仓库 `tools/whp/` 中固化从 AOSP 17 锁定 commit（`external/crosvm` `bf4364a7e`、`external/minijail` `df6974cef`、`hardware/google/gfxstream` `84e906894`）导出源码、应用最小补丁并构建 Windows x64 原生二进制的脚本：
+  - 固化补丁：`crosvm` Windows `device_virtio_net` vhost-user `workers[idx]` 空队列修复、多实例用户态命名管道辅助、host→guest `AF_VSOCK` 命名管道桥与管道断开 `OP_SHUTDOWN` 修复、每 scanout 独立 EDID 序列号、`WSA_DISPLAY_CTRL_PIPE` 动态显示增删改、多 scanout 资源路由；`gfxstream` Windows `clang-cl` 编译兼容、Win32 外部时间线信号量扩展启用与多 scanout `WsaZeroCopySink`（按 `scanoutId` 导出跨进程 D3D11 NT Handle + `D3D12_FENCE` 时间线同步，支持 `slotCount=0` 静默抑制与移除回收，环境变量门控）；
+  - 锁定工具链与第三方校验（`protoc`、`libslirp-0.dll` 等全部运行库 SHA-256），产物输出到 `%LOCALAPPDATA%\WsaWhp\runtime\` 并生成 `SHA256SUMS.txt` 与 `BUILD_INFO.txt`，不修改 `~/aosp/src`（`verify-aosp-tree.sh` 全部 PASS）。证据见 [交接记录](status.md#a3whp--2026-12-29--通过)。依赖：A1。验收：A3。
 
 A2 已提供 [测试夹具](../aosp-overlays/wsa-tests/README.md)。未裁剪的全量 AOSP 模块图在 30 GiB WSL 中无法完成分析，因此构建前均运行 `tools/prune-aosp-for-runtime.sh` 添加可逆的 `.find-ignore`，`--unprune` 可恢复全量扫描。
 
 ## B. WHP 启动、硬件 GPU 与 APK 基线
 
-- [ ] **B1：WHP 直接内核引导到早期用户空间与双盘探测。** 不依赖 U-Boot/GRUB 或管理员权限，在 Windows 11 x64 以 **Medium Integrity 普通用户令牌**启动 `crosvm --hypervisor whpx`，验证直接内核 + initramfs 启动到早期用户空间、`virtio-console` 诊断、以及独立 `system` + `userdata` 双 VirtIO 原始稀疏 GPT 盘识别。依赖：A3。验收：B1。
+- [x] **B1：WHP 直接内核引导到早期用户空间与双盘探测。** 不依赖 U-Boot/GRUB 或管理员权限，在 Windows 11 x64 以 **Medium Integrity 普通用户令牌**（`S-1-16-8192`, `Administrators=deny-only`）启动 `crosvm --hypervisor whpx`，验证直接引导官方 AOSP 17 GKI `6.18.32` 内核 + 最小 initramfs 到 PID 1 早期用户空间、`/dev/hvc0` `virtio-console` 诊断、9 个 VirtIO 总线设备与 `vda`/`vdb` 双 VirtIO 原始稀疏磁盘识别，并由 S5 干净关机（`crosvm_exit_code=0`, 4.81 s）。证据见 [交接记录](status.md#b1whp--2026-12-29--通过)。依赖：A3。验收：B1。
 - [ ] **B2：WHP 专用 AOSP 产品（`aosp_whp_x86_64`）与硬件 GPU 基线。** 在 `aosp-overlays/wsa_whp_x86_64/` 定义干净的 WHP 产品（保留 Cuttlefish 原样，通过 `verify-aosp-tree.sh`）：
   - 复用官方 AOSP 17 GKI `6.18.32` 内核与 VirtIO/minigbm/ranchu HWC3/vulkan.ranchu/ANGLE 硬件图形栈，彻底剥离 Cuttlefish 宿主守护依赖 HAL（`CuttlefishService`、`lights-cuttlefish`、`oemlock`、`sensors-multihal`、`threadnetwork`、`bt_hci`、`rild` 等），配置 `eth0` 自动适配 `libslirp` DHCP/NAT 与 `ro.lockscreen.disable.default=true`；
   - 排查并修复 `WsaNativeProbe` 在同进程先初始化 ANGLE 后查询 `VK_ANDROID_external_memory_android_hardware_buffer` 的扩展暴露问题，确保 Direct Vulkan + AHB + GLES ANGLE 均走 Intel Arc 140V 硬件路径且零 SwiftShader；

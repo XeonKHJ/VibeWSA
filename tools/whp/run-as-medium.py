@@ -1,0 +1,194 @@
+import ctypes
+from ctypes import wintypes
+import subprocess
+import sys
+
+advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+SAFER_SCOPEID_USER = 2
+SAFER_LEVELID_NORMALUSER = 0x20000
+SAFER_LEVEL_OPEN = 1
+TokenIntegrityLevel = 25
+SE_GROUP_INTEGRITY = 0x00000020
+SECURITY_MANDATORY_MEDIUM_RID = 0x00002000
+HANDLE = wintypes.HANDLE
+
+
+class SID_IDENTIFIER_AUTHORITY(ctypes.Structure):
+    _fields_ = [("Value", ctypes.c_byte * 6)]
+
+
+class SID_AND_ATTRIBUTES(ctypes.Structure):
+    _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", wintypes.DWORD)]
+
+
+class TOKEN_MANDATORY_LABEL(ctypes.Structure):
+    _fields_ = [("Label", SID_AND_ATTRIBUTES)]
+
+
+class STARTUPINFOW(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD),
+        ("lpReserved", wintypes.LPWSTR),
+        ("lpDesktop", wintypes.LPWSTR),
+        ("lpTitle", wintypes.LPWSTR),
+        ("dwX", wintypes.DWORD),
+        ("dwY", wintypes.DWORD),
+        ("dwXSize", wintypes.DWORD),
+        ("dwYSize", wintypes.DWORD),
+        ("dwXCountChars", wintypes.DWORD),
+        ("dwYCountChars", wintypes.DWORD),
+        ("dwFillAttribute", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("wShowWindow", wintypes.WORD),
+        ("cbReserved2", wintypes.WORD),
+        ("lpReserved2", ctypes.POINTER(ctypes.c_byte)),
+        ("hStdInput", HANDLE),
+        ("hStdOutput", HANDLE),
+        ("hStdError", HANDLE),
+    ]
+
+
+class PROCESS_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("hProcess", HANDLE),
+        ("hThread", HANDLE),
+        ("dwProcessId", wintypes.DWORD),
+        ("dwThreadId", wintypes.DWORD),
+    ]
+
+
+advapi32.SaferCreateLevel.argtypes = [
+    wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(HANDLE), ctypes.c_void_p
+]
+advapi32.SaferCreateLevel.restype = wintypes.BOOL
+advapi32.SaferComputeTokenFromLevel.argtypes = [
+    HANDLE, HANDLE, ctypes.POINTER(HANDLE), wintypes.DWORD, ctypes.c_void_p
+]
+advapi32.SaferComputeTokenFromLevel.restype = wintypes.BOOL
+advapi32.SaferCloseLevel.argtypes = [HANDLE]
+advapi32.SaferCloseLevel.restype = wintypes.BOOL
+advapi32.AllocateAndInitializeSid.argtypes = [
+    ctypes.POINTER(SID_IDENTIFIER_AUTHORITY), ctypes.c_byte,
+    wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+    wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+    ctypes.POINTER(ctypes.c_void_p)
+]
+advapi32.AllocateAndInitializeSid.restype = wintypes.BOOL
+advapi32.FreeSid.argtypes = [ctypes.c_void_p]
+advapi32.GetLengthSid.argtypes = [ctypes.c_void_p]
+advapi32.GetLengthSid.restype = wintypes.DWORD
+advapi32.SetTokenInformation.argtypes = [HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+advapi32.SetTokenInformation.restype = wintypes.BOOL
+advapi32.CreateProcessAsUserW.argtypes = [
+    HANDLE, wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p, ctypes.c_void_p,
+    wintypes.BOOL, wintypes.DWORD, ctypes.c_void_p, wintypes.LPCWSTR,
+    ctypes.POINTER(STARTUPINFOW), ctypes.POINTER(PROCESS_INFORMATION)
+]
+advapi32.CreateProcessAsUserW.restype = wintypes.BOOL
+kernel32.WaitForSingleObject.argtypes = [HANDLE, wintypes.DWORD]
+kernel32.GetExitCodeProcess.argtypes = [HANDLE, ctypes.POINTER(wintypes.DWORD)]
+kernel32.GetStdHandle.argtypes = [wintypes.DWORD]
+kernel32.GetStdHandle.restype = HANDLE
+kernel32.CloseHandle.argtypes = [HANDLE]
+
+
+kernel32.GetCurrentProcess.restype = HANDLE
+advapi32.OpenProcessToken.argtypes = [HANDLE, wintypes.DWORD, ctypes.POINTER(HANDLE)]
+advapi32.OpenProcessToken.restype = wintypes.BOOL
+advapi32.GetTokenInformation.argtypes = [
+    HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)
+]
+advapi32.GetTokenInformation.restype = wintypes.BOOL
+
+
+def get_current_integrity_rid() -> int:
+    h_tok = HANDLE()
+    TOKEN_QUERY = 0x0008
+    if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(h_tok)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        needed = wintypes.DWORD(0)
+        advapi32.GetTokenInformation(h_tok, TokenIntegrityLevel, None, 0, ctypes.byref(needed))
+        buf = ctypes.create_string_buffer(needed.value)
+        if not advapi32.GetTokenInformation(h_tok, TokenIntegrityLevel, buf, needed, ctypes.byref(needed)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        tml = ctypes.cast(buf, ctypes.POINTER(TOKEN_MANDATORY_LABEL)).contents
+        advapi32.GetSidSubAuthorityCount.argtypes = [ctypes.c_void_p]
+        advapi32.GetSidSubAuthorityCount.restype = ctypes.POINTER(ctypes.c_ubyte)
+        advapi32.GetSidSubAuthority.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+        advapi32.GetSidSubAuthority.restype = ctypes.POINTER(wintypes.DWORD)
+        count = advapi32.GetSidSubAuthorityCount(tml.Label.Sid).contents.value
+        return advapi32.GetSidSubAuthority(tml.Label.Sid, count - 1).contents.value
+    finally:
+        kernel32.CloseHandle(h_tok)
+
+
+def run_medium(cmdline: str) -> int:
+    h_level = HANDLE()
+    if not advapi32.SaferCreateLevel(
+        SAFER_SCOPEID_USER, SAFER_LEVELID_NORMALUSER, SAFER_LEVEL_OPEN, ctypes.byref(h_level), None
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    h_token = HANDLE()
+    try:
+        if not advapi32.SaferComputeTokenFromLevel(h_level, None, ctypes.byref(h_token), 0, None):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        advapi32.SaferCloseLevel(h_level)
+
+    auth = SID_IDENTIFIER_AUTHORITY((0, 0, 0, 0, 0, 16))
+    p_sid = ctypes.c_void_p()
+    if not advapi32.AllocateAndInitializeSid(
+        ctypes.byref(auth), 1, SECURITY_MANDATORY_MEDIUM_RID, 0, 0, 0, 0, 0, 0, 0, ctypes.byref(p_sid)
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        tml = TOKEN_MANDATORY_LABEL()
+        tml.Label.Sid = p_sid
+        tml.Label.Attributes = SE_GROUP_INTEGRITY
+        size = ctypes.sizeof(tml) + advapi32.GetLengthSid(p_sid)
+        if not advapi32.SetTokenInformation(h_token, TokenIntegrityLevel, ctypes.byref(tml), size):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        advapi32.FreeSid(p_sid)
+
+    si = STARTUPINFOW()
+    si.cb = ctypes.sizeof(si)
+    si.dwFlags = 0x00000100  # STARTF_USESTDHANDLES
+    si.hStdInput = kernel32.GetStdHandle(wintypes.DWORD(-10))
+    si.hStdOutput = kernel32.GetStdHandle(wintypes.DWORD(-11))
+    si.hStdError = kernel32.GetStdHandle(wintypes.DWORD(-12))
+    pi = PROCESS_INFORMATION()
+
+    cmd_buf = ctypes.create_unicode_buffer(cmdline)
+    ok = advapi32.CreateProcessAsUserW(
+        h_token, None, cmd_buf, None, None, True, 0, None, None, ctypes.byref(si), ctypes.byref(pi)
+    )
+    if not ok:
+        raise ctypes.WinError(ctypes.get_last_error())
+    kernel32.CloseHandle(h_token)
+    kernel32.CloseHandle(pi.hThread)
+    kernel32.WaitForSingleObject(pi.hProcess, 0xFFFFFFFF)
+    code = wintypes.DWORD(0)
+    kernel32.GetExitCodeProcess(pi.hProcess, ctypes.byref(code))
+    kernel32.CloseHandle(pi.hProcess)
+    return int(code.value)
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        print("usage: run-as-medium.py [--check | <cmd> [args...]]", file=sys.stderr)
+        return 2
+    if sys.argv[1] == "--check":
+        rid = get_current_integrity_rid()
+        label = {0x1000: "Low", 0x2000: "Medium", 0x3000: "High", 0x4000: "System"}.get(rid, f"0x{rid:x}")
+        print(f"integrity_rid=0x{rid:x} ({label})")
+        return 0 if rid == SECURITY_MANDATORY_MEDIUM_RID else 1
+    cmdline = subprocess.list2cmdline(sys.argv[1:])
+    return run_medium(cmdline)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -178,6 +178,43 @@ $adb -s 0.0.0.0:6520 shell uiautomator dump /data/local/tmp/wsa-ui.xml
 
 判定标准见 [验收手册](verification.md) 的 A2，实际结果见 [交接记录](status.md#a2--2026-12-24--通过)。
 
+## 4.5 A3（WHP）：可复现 Windows WHP 宿主运行时构建（`crosvm.exe` + `gfxstream_backend.dll` + `libslirp-0.dll`）
+
+> 以下 WHP 路线（A3 / B1 / B2 / C1 / C2 / C3 / D1 / E1）为当前活跃主线；后文第 5–11 节保留历史 Hyper-V Gen 2（H.264）基线流程以供对照复现 `milestone/hyperv-gen2-d1-pass`。
+
+**前提（Windows 侧）：** Rust 1.88+（`%USERPROFILE%\.cargo\bin`）、LLVM `clang-cl`（`C:\Program Files\LLVM\bin`）、Visual Studio BuildTools/Community（MSVC x64 + CMake + Ninja）、Vulkan SDK 1.4.x、`protoc` 21.12（`v3.21.12`，SHA-256 `6edb2a02f51f65b3e2e8086a643aac5254b11d71d7d9f55387b475af696c76e5`，放于 `%LOCALAPPDATA%\WsaWhp\tools\protoc\bin\protoc.exe` 或经 `-ProtocPath` 指定）、Windows 启用 `HypervisorPlatform` 功能（WHP）。
+
+**[WSL]** 从本地 `~/aosp/src` 只读 `git archive` 导出锁定 commit 的 `crosvm`、`minijail` 与 `gfxstream`（绝不改动 AOSP 树）：
+
+```bash
+export AOSP_SOURCE_ROOT=~/aosp/src
+bash "$WSA_REPO/tools/whp/export-whp-host-sources.sh"
+bash "$WSA_REPO/tools/verify-aosp-tree.sh"   # 必须全部 PASS
+```
+
+**[Windows 普通用户]** 幂等打补丁并构建 Windows 原生 WHP 运行时，产物与 `SHA256SUMS.txt`、`BUILD_INFO.txt` 自动输出到 `%LOCALAPPDATA%\WsaWhp\runtime\`：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\whp\build-whp-runtime.ps1
+```
+
+## 4.6 B1（WHP）：非管理员直启内核到早期用户空间与双 VirtIO 盘探测
+
+**[WSL]** 复用官方 AOSP 17 GKI `6.18.32` 内核与 `vendor_boot.img` 中的 5 个 VirtIO 模块，编译静态 PID 1（[whp-b1-init.c](../tools/whp-b1-init.c)）并生成 `initramfs.gz`：
+
+```bash
+export AOSP_SOURCE_ROOT=~/aosp/src
+bash "$WSA_REPO/tools/build-whp-b1-artifacts.sh" /mnt/c/Users/<you>/AppData/Local/WsaWhp/b1-artifacts
+```
+
+**[Windows 普通用户 Medium Integrity]** 运行 B1 验收（若当前为高完整性提示符，脚本会经 [run-as-medium.py](../tools/whp/run-as-medium.py) 自动降权至 `S-1-16-8192` 并校验 `Administrators` 为 deny-only）：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-b1.ps1
+```
+
+预期 `%LOCALAPPDATA%\WsaWhp\logs\b1\b1-summary.txt` 输出 `result=PASS`、`crosvm_exit_code=0`，`b1-hvc0.log` 包含 `WSA_B1_PHASE=EARLY_USERSPACE pid=1`、`WSA_B1_CONSOLE=PASS device=/dev/hvc0`、`WSA_B1_DISKS=PASS system=vda data=vdb` 与 `WSA_B1_RESULT=PASS`。
+
 ## 5. B1：Hyper-V UEFI 到早期用户空间
 
 需要 A2 生成的 `out/host/linux-x86/bin/extract-ikconfig`，以及 Windows 自带的 `C:\Program Files\WSL\tools\kernel`。

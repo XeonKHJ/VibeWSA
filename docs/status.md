@@ -1,8 +1,8 @@
 # 交接记录
 
-**状态：WHP 零拷贝 PoC 1–4 已通过（2026-12-29）；A1、A2 基线沿用；历史 Hyper-V Gen 2 A1–D1 里程碑已归档于 `milestone/hyperv-gen2-d1-pass`。**
+**状态：WHP 零拷贝 PoC 1–4、A3（可复现 WHP 运行时构建）与 B1（WHP 非管理员直启与双盘探测）均已通过（2026-12-29）；A1、A2 基线沿用；历史 Hyper-V Gen 2 A1–D1 里程碑已归档于 `milestone/hyperv-gen2-d1-pass`。**
 
-**下一项：A3 — 可复现的 Windows WHP 宿主运行时构建脚本（`crosvm.exe` + `gfxstream_backend.dll` + `libslirp-0.dll`）。** 原 Hyper-V Gen 2 GPU-P 路线因跨 VM 共享显存导入 ABI 阻塞，经用户确认已切换至 **Windows 11 x64 Hyper-V WHP（`WinHvPlatform.dll`）+ `crosvm` + `virtio-gpu / gfxstream` → 跨进程 Win32 NT Handle + 时间线 Fence 零拷贝 WinUI 3 `SwapChainPanel`** 路线。PoC 1–4 全部在普通用户（Medium Integrity）下实测通过后，已修订 `AGENTS.md` 与 `docs/{architecture,implementation,verification,status}.md`，接下来按修订后的 WHP A3 → B1 → B2 → C1 → C2 → C3 → D1 → E1 顺序执行迁移与全量回归。
+**下一项：B2 — WHP 专用 AOSP 产品（`aosp_whp_x86_64`）与硬件 GPU/APK/持久化基线。** 需建立 `aosp-overlays/wsa_whp_x86_64/`（复用官方 GKI `6.18.32` 内核 + `virtio-gpu`/`minigbm`/`ranchu HWC3`/`vulkan.ranchu`/ANGLE，剥离 Cuttlefish 宿主守护依赖 HAL，保留 `eth0` 自动 DHCP，并通过 `apply-aosp-runtime-patches.sh` 修复 `ResourceTracker.cpp` 的 `mHostDeviceExtensions` 并发竞态），完成普通用户（Medium Integrity）WHP 双盘冷启动、硬件 Vulkan/AHB/GLES、三类 APK 与重启持久化验收。
 
 | 项目 | 当前记录 |
 |---|---|
@@ -13,8 +13,38 @@
 | Windows WHP 宿主 | Windows 11 x64；`HypervisorPlatform=Enabled`（`WHvGetCapability(HypervisorPresent)=1`）；GPU `Intel(R) Arc(TM) 140V GPU (16GB)` 驱动 `32.0.101.8991` / Vulkan `1.4.356`；Rust `1.88.0`、LLVM `23.1.7`（`clang-cl`）、VS 18 Community（MSVC `14.51.36231`）、Vulkan SDK `1.4.370.0`、Windows SDK `10.0.28000.0`、.NET 10 |
 | WHP PoC 1–4 实测 | **全部通过（2026-12-29，普通用户 Medium Integrity）**：冷启动 109.1 s / 暖启动 12.5–16.1 s、SELinux `Enforcing`、真实 Intel Arc 140V Vulkan 1.4 / ANGLE GLES 3.2（零 SwiftShader）、跨进程零拷贝 WinUI 3（60 Hz `60.09 fps / P50 0.36 ms`；120 Hz **`118.51 fps / P50 0.33 ms / P95 0.46 ms`**，零 H.264、零 CPU 拷贝、零 TDR）、`libslirp` HTTP 200/301、非管理员 `AF_VSOCK` / `virtio-console` Named Pipe |
 | 历史 Gen 2 基线 | Git 标签 `milestone/hyperv-gen2-d1-pass`（`a6848e2`）：Gen 2 H.264 C2 `30.9 fps / P95 27.194 ms`，C3 双窗 `29.1–31.0 fps / P95 10.6–45.5 ms`，D1 `user` 无 ADB PASS |
-| 验收进度（WHP 路线） | A1、A2、WHP PoC 1–4 通过；A3、B1、B2、C1、C2、C3、D1、E1 待执行 |
+| 验收进度（WHP 路线） | A1、A2、WHP PoC 1–4、**A3、B1 通过**；B2、C1、C2、C3、D1、E1 待执行 |
 | 已知待解决项 | 1) `WsaNativeProbe` 在同进程后于 ANGLE 创建 `VkInstance` 时未枚举出 `VK_ANDROID_external_memory_android_hardware_buffer`（先于 ANGLE 创建时成功），须在 B2 根治；2) 夜间验收时外接 4K@120Hz 屏（`DELL S3225QC`）处于待机 `Status=Unknown`，因此 60.02/75.03 Hz 为真实 DWM vblank 锁相、120 Hz 为来宾 120 Hz VSync + 无锁零拷贝吞吐，物理 120 Hz DWM 锁相待外接屏唤醒后于 E1 复验 |
+
+### A3（WHP） — 2026-12-29 — 通过
+
+- **环境与源码：** WSL 2 Ubuntu 26.04（只读导出 `~/aosp/src`，`android-17.0.0_r2` manifest `b8f54f6e...`）+ Windows 11 x64 原生编译（Rust `1.88.0`、LLVM `clang-cl 23.1.7`、VS 18 Community `18.10.3` / MSVC `14.51.36231`、Vulkan SDK `1.4.370.0`、`protoc` 21.12 SHA-256 `6edb2a02f51f65b3e2e8086a643aac5254b11d71d7d9f55387b475af696c76e5`）。
+- **固化脚本与补丁：**
+  - [export-whp-host-sources.sh](../tools/whp/export-whp-host-sources.sh)：校验并 `git archive` 只读导出 `external/crosvm` (`bf4364a7e23ef770fa980db2ba75d2fbb813414d`)、`external/minijail` (`df6974cef5359787156993cfd9530fae604f0cc4`)、`hardware/google/gfxstream` (`84e9068946c804d3424dd0ddb4e1e211f7c19183`) 至 `%LOCALAPPDATA%\WsaWhp\src`。
+  - [wsa_zerocopy_sink.h](../tools/whp/gfxstream/wsa_zerocopy_sink.h) / [wsa_zerocopy_sink.cpp](../tools/whp/gfxstream/wsa_zerocopy_sink.cpp)：升级为多 scanout 零拷贝槽位管理器（按 `scanoutId` 独立维护 3-slot 共享 `D3D11_TEXTURE` + 双向 `D3D12_FENCE` 时间线信号量、`slotCount=0` 静默抑制零显存分配、动态 resize 重附着、`gfxstream_wsa_{bind_resource_scanout,unbind_resource,remove_scanout}` C 导出回收显存）。
+  - [apply-whp-host-patches.py](../tools/whp/apply-whp-host-patches.py)：幂等应用 `gfxstream` 补丁（`clang-cl` 警告兼容、Win32 时间线信号量扩展、`DisplayVk::post` 挂钩）与 `crosvm` 补丁（Windows `device_virtio_net` 空 worker 修复、`create_multi_instance_server_pipe`、host→guest `AF_VSOCK` Named Pipe 桥与主机关闭管道发 `OP_SHUTDOWN` 修复、每 scanout 独立 EDID `serial_id`、`virtio_gpu.rs` 资源-scanout 路由与 `WSA_DISPLAY_CTRL_PIPE` JSON-lines 动态增/改/删显示控制）。
+  - [build-whp-runtime.ps1](../tools/whp/build-whp-runtime.ps1) 与 [run-as-medium.py](../tools/whp/run-as-medium.py)：构建并暂存全部运行库至 `%LOCALAPPDATA%\WsaWhp\runtime\`。
+- **实际命令与结果：**
+  - **[WSL]** `bash /mnt/c/Users/redal/source/repos/wsa/tools/whp/export-whp-host-sources.sh` → 退出码 0（26 s）。
+  - **[Windows]** `powershell -NoProfile -ExecutionPolicy Bypass -File tools\whp\build-whp-runtime.ps1` → 退出码 0，生成全部运行库及校验清单：
+    - `crosvm.exe` (9,217,024 B): `1d8e8300d6496093749a83ad248ec0c480d20d3ef521e73f786d7ffdaec39dc3`
+    - `gfxstream_backend.dll` (5,814,784 B): `312cdd90c29726d6ccabdd5731dcb5742b66c203cbf751a6dbacd2d55d70359c`
+    - `libslirp-0.dll` (3,579,230 B): `af8f2ed82fa4d3bd96d5c4aa5ea6aaa16fea5aa0a62ae86f40d912e81c29c91a`
+    - `r8Brain.dll` (213,504 B): `8b9ed42350d36cbaf8f072e147004b4460f0dd4eecc9659d00388e3dba72f2bc`
+    - `ucrtbased.dll` / `vcruntime140d.dll` 同步暂存并写入 `SHA256SUMS.txt`。
+  - **[WSL]** `bash /mnt/c/Users/redal/source/repos/wsa/tools/verify-aosp-tree.sh` → **全部 8 项 PASS**（`AOSP tree is reproducible from this repository.`），未修改 `~/aosp/src`。
+- **证据：** `%LOCALAPPDATA%\WsaWhp\src\SOURCE_MANIFEST.txt`、`%LOCALAPPDATA%\WsaWhp\runtime\SHA256SUMS.txt`、`%LOCALAPPDATA%\WsaWhp\runtime\BUILD_INFO.txt`。
+
+### B1（WHP） — 2026-12-29 — 通过
+
+- **环境：** Windows 11 x64，经 [run-as-medium.py](../tools/whp/run-as-medium.py) 降权为 **Medium Integrity 非管理员令牌**（`integrity_rid=0x2000 (Medium)`，`S-1-16-8192`，`BUILTIN\Administrators` 为 deny-only）；运行时采用 A3 构建的 `%LOCALAPPDATA%\WsaWhp\runtime\crosvm.exe`。
+- **构建与执行命令：**
+  - **[WSL]** `bash tools/build-whp-b1-artifacts.sh /mnt/c/Users/redal/AppData/Local/WsaWhp/b1-artifacts`：使用官方 AOSP 17 GKI `6.18.32-android17-5` 内核与从 `vendor_boot.img` 提取的 5 个 VirtIO 模块（`virtio_pci_legacy_dev.ko`、`virtio_pci_modern_dev.ko`、`virtio_pci.ko`、`virtio_console.ko`、`virtio_blk.ko`），静态编译 [whp-b1-init.c](../tools/whp-b1-init.c) 为 PID 1 打包成 `initramfs.gz`（注：Android GKI 未启用 `CONFIG_DEVTMPFS`，PID 1 直接由 `/sys/class/.../dev` 执行 `mknod` 创建 `/dev/kmsg` 与 `/dev/hvc0`）。
+  - **[Windows 普通用户 Medium Integrity]** `powershell -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-b1.ps1`：以 `crosvm.exe run-mp --hypervisor whpx` 挂载两块独立 16 MiB 稀疏原始磁盘直接引导内核与 initramfs。
+- **实际结果：** `result=PASS`（总耗时 `4.81 s`，`crosvm_exit_code=0`）：
+  - `b1-serial.log` 明确记录 `Linux version 6.18.32-android17-5-g7db742ad9d16-ab16041044`、`Run /init as init process`、`printk: legacy console [hvc0] enabled`；
+  - `b1-hvc0.log` 明确记录 `WSA_B1_PHASE=EARLY_USERSPACE pid=1`、`WSA_B1_VIRTIO=PASS count=9`、`WSA_B1_CONSOLE=PASS device=/dev/hvc0`、`WSA_B1_DISKS=PASS system=vda data=vdb`、`WSA_B1_RESULT=PASS reason=whp_direct_kernel_virtio_two_disks_early_userspace`，随后 ACPI S5 干净关机；临时磁盘已自动清理。
+- **证据：** `%LOCALAPPDATA%\WsaWhp\b1-artifacts\{SHA256SUMS,manifest.txt}`、`%LOCALAPPDATA%\WsaWhp\logs\b1\{b1-summary.txt,b1-serial.log,b1-hvc0.log}`。
 
 ### A1 — 2026-12-23 — 通过
 
