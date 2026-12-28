@@ -12,6 +12,9 @@
 | C2 | Hyper-V + Windows | 在一个 Windows 窗口中启动选定 APK，非默认 `displayId` 的应用画面在目标 HWND 内显示；键盘和鼠标能操作该应用。原生 resize/maximize/restore 必须让 Android display 实际变化并重启对应流，而不是只缩放旧帧。关闭后在来宾确认对应流、显示器和受管 task 已回收。 |
 | C3 | Hyper-V + Windows | 按下方双窗口用例完整执行，且 B2 的持久化用例仍通过。屏幕录制只能作辅助，须有来宾几何、display 和输入证据。 |
 | D1 | Hyper-V + Windows | 用 `user` 镜像重跑 B2 和 C3 的用户可见步骤，确认无开放开发调试入口，未实现的硬件不被错误宣告。替换系统镜像后读取原有应用数据。 |
+| E1 | Hyper-V GPU-P + Android + Windows | 宿主分配真实 GPU-P adapter；来宾 `/dev/dxg`、Nexus Vulkan、ANGLE/GLES、Gralloc `AHardwareBuffer` 和 SurfaceFlinger 必须分别有硬件路径证据。仅出现设备节点或 software renderer 均失败。 |
+| E2 | Hyper-V GPU-P + D3D11/DXGI + Windows | 仅在存在受支持、通用的 guest allocation/fence host import ABI 后实施。资源必须直接进入 D3D11，不能通过像素复制、H.264、MediaCodec 或逐帧 VM socket。 |
+| E3 | Hyper-V GPU-P + Windows | 按下方 E3 用例执行。窗口的显示帧率必须等于所在显示器当前刷新率，画面链路中不能有 AVC/H.264；全动态大窗口如受带宽限制，必须如实记录。 |
 
 ## C2：画面与宿主呈现基线
 
@@ -54,6 +57,57 @@ C3 使用 [probe-hyperv-c3.ps1](../tools/probe-hyperv-c3.ps1) 建立 6-vCPU 临�
 5. 同一 `user` 输出另包冷启动 `probe-hyperv-c1.ps1`（不带 `-ObserveWithAdb`）和 `probe-hyperv-c3.ps1`（不带 `-ObserveWithAdb`）；C1 必须 26/26，C3 双窗口、输入、resize、关闭及性能门槛沿用 C3 原标准。运行全程 ADB 进程为 0。
 
 **2026-12-28 实测通过：** `aosp_hyperv_x86_64-cp4a-user` release audit PASS；真实 Hyper-V 无 ADB 冷启动 `Hello` 报告 `secure=true/debuggable=false/adbTcpPort=-1`，DEX、x86_64 JNI 与 WebView 全部 PASS。系统 VHDX 更新保留 metadata/misc/FRP 分区，DEX marker 从 AMBER 变 GREEN、`run=1 -> 2`；C1 `26/26`、C3 两窗 `31.0/30.8 fps`、0/0 drop、P95 `10.799/10.605 ms` 均 PASS。真实双 DPI monitor、宿主旋转仍沿用 C3 的未验证状态。
+
+## E1：GPU-P Android 硬件渲染
+
+1. `build-hyperv-aosp-kernel.sh` 必须验证 Android 6.18 源 tree、注入锁定的 WSL
+   `dxgkrnl`、构建后恢复源树；`System.map` 同时包含 `dxgk_open` 和既有
+   Hyper-V/SELinux 符号。
+2. `stage-hyperv-gpu-driver.sh` 必须通过 libdxg、DirectX-Headers、Intel CAB 和
+   ODM image 的 SHA-256 清单；`vulkan.nexus.so` 安装到
+   `vendor/lib64/hw`，`ro.hardware.vulkan=nexus`。
+3. `probe-hyperv-e1.ps1` 必须给 Gen 2 VM 添加宿主 `Get-VMHostPartitionableGpu`
+   对应的 adapter。只有 `/dev/dxg` 或 `ro.vendor.wsa.gpu_p=1` 不能代替实际
+   Vulkan 提交。
+4. Native probe 必须选中非 CPU Vulkan physical device、创建 Gralloc
+   `AHardwareBuffer`、通过
+   `VK_ANDROID_external_memory_android_hardware_buffer` 导入并提交 GPU clear；
+   UI 必须看到 Intel vendor 与 `gpu-submit=success`。
+5. 同一 APK 的 GLES 画面必须通过 ANGLE 由非 SwiftShader/llvmpipe/lavapipe
+   renderer 渲染。应用进程与 SurfaceFlinger 都必须加载
+   `vulkan.nexus.so` 和 `libdxg.so`；SELinux graphics AVC 为 0。
+6. E1 仍重跑 D1/C1/C3 的关键回归，不能用 Cuttlefish、软件 encoder 或 C3
+   H.264 结果代替 GPU-P。
+
+**2026-12-28 实测阻塞：** 宿主 virtual PCI `1414:008E`、guest
+`hv_pci`/`dxgkrnl`、3 GiB low / 32 GiB high MMIO、`/dev/dxg` open 和
+D3DKMT adapter/device allocation 已通过；`vkCreateInstance` 和
+SurfaceFlinger ANGLE 初始化不再因 APEX namespace 失败，guest 到达
+boot-completed。随后 Cros/Minigbm AHB fd 被 Nexus 作为 NT handle 传给
+`D3DKMT_QUERYRESOURCEINFOFROMNTHANDLE`，`dxgkrnl` 返回 EINVAL，Nexus 在
+Launcher/Settings/SystemUI/system_server RenderThread SIGSEGV，ADB install
+因 Binder/package service broken pipe 失败。因此 E1 保持 **未验证**，
+不得用 private Vulkan allocation 绕过 AHardwareBuffer/Gralloc/HWC 条件。
+
+## E2：当前共享 Surface 限制
+
+`libdxg` 的 `D3DKMTShareObjectWithHost` 结构只产出保留给 VAIL/host proxy
+的 process NT handle，且当前 Nexus ABI 不引用该入口。Windows
+`D3DKMTShareObjects`/D3D11 公共 API 没有提供把任意 Android guest allocation
+handle、同步 fence 和生命周期导入普通宿主进程的受支持契约。因此 E2
+先保持 `阻塞/未验证`，不得把 private handle、实验性 ioctl 或 H.264 路径
+包装成零拷贝。
+
+## E3：GPU 原始帧直传与显示器刷新率
+
+设计见 [GPU-P 技术方案](gpu-p-design.md#55-e3原始帧直传)。以下用例待执行。前提是 E1 已通过，并在 E1 同一个 GPU-P 镜像上执行。
+
+1. 宿主显示器分别设为 60 Hz 和 120 Hz，各冷启动执行一次 `probe-hyperv-e3.ps1`。`StreamHello` 必须协商为 `raw/rgba8888-tiles`；来宾没有 AVC 编码器实例，宿主没有 H.264 MFT。
+2. 720×1280 全动态测试画面在 10 秒热稳态下，呈现新帧数 / 显示器 vblank 数 ≥ 98%，即 60 Hz 下 ≥ 58.8 fps、120 Hz 下 ≥ 117.6 fps。P95 来宾合成到宿主呈现 ≤ 2 个刷新周期 + 4 ms。同时记录重复帧、丢帧、每秒字节数和双方 CPU 使用率。
+3. 运行中切换显示器刷新率，60→120 Hz 和 120→60 Hz 都要测试。5 秒内 Android 主显示器模式、虚拟显示器的实际帧率和宿主呈现节奏都必须跟随变化，task、`displayId` 和输入不中断。
+4. 静态界面在首个全帧之后，平均带宽 < 1 MB/s。1920×1080 全动态画面在 60/120 Hz 下的结果，按 P0.6 实测带宽记录为“达标”或“带宽受限”。
+5. 重跑 C3 的双窗口、resize、全屏、横竖布局、焦点、输入隔离和关闭回收，以及 B2/C1 回归。SELinux 必须为 Enforcing，graphics AVC 为 0。
+6. 验收机只有一块显示器，因此不同刷新率显示器混合使用和跨显示器拖动标为“未验证”。
 
 ## 证据格式
 

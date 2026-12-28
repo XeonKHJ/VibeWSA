@@ -1,7 +1,14 @@
 cc_library_shared {
     name: "libwsa_native_probe",
     srcs: ["jni/wsa_native.c"],
-    header_libs: ["jni_headers"],
+    header_libs: [
+        "jni_headers",
+        "vulkan_headers",
+    ],
+    shared_libs: [
+        "libnativewindow",
+        "libvulkan",
+    ],
     sdk_version: "current",
     stl: "none",
 }

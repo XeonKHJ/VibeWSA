@@ -1,6 +1,6 @@
 # 复现手册
 
-从空机器复现到当前进度（A1–C2）的操作顺序。结果与证据见 [交接记录](status.md)，验收标准见 [验收手册](verification.md)；这里只写怎么做、按什么顺序做、怎样确认做对了。
+从空机器复现到当前进度（A1–E1）的操作顺序。结果与证据见 [交接记录](status.md)，验收标准见 [验收手册](verification.md)；这里只写怎么做、按什么顺序做、怎样确认做对了。
 
 **维护规则：** 新增或改变构建、打包、部署、验收步骤时，在同一提交中更新本文件；对 AOSP 树的任何改动必须落在 `aosp-overlays/` 或 `tools/apply-aosp-runtime-patches.sh`，并让 `tools/verify-aosp-tree.sh` 通过。不能复现的手工改动不算完成。
 
@@ -15,6 +15,7 @@
 | C2 完整验收（当前仓库状态） | 第 3、6、8 节构建含桥的镜像，独立 4-vCPU VM `WsaHyperVC2` 冷启动，运行 `probe-hyperv-c2.ps1 -ObserveWithAdb -Cleanup` | `result=PASS`（2026-12-26）：非默认 displayId、硬件 D3D11 解码、鼠标/键盘、关闭回收；30.9 fps、0% 丢帧、P95 27.194 ms |
 | Cuttlefish host 包 | 重新下载并校验 | SHA-256 一致，解包内容与 A2 所用相同 |
 | C1 完整验收（当前仓库状态） | 含来宾代理的构建打包到 `C1`，独立 VM `WsaHyperVC1` 冷启动，`probe-hyperv-c1.ps1 -ObserveWithAdb -Cleanup` | 连续两次全新打包冷启动 26/26 PASS（2026-12-25），Socket 阶段无 ADB；同一构建的 B2 回归 PASS。见 [交接记录](status.md#c1--2026-12-25--通过) |
+| E1 GPU-P（当前实现） | 第 11 节构建带 `dxgkrnl`/Nexus 的 `userdebug` 镜像，再运行独立 E1 VM | 未验证：必须由 `probe-hyperv-e1.ps1` 的真实 Hyper-V hardware/AHardwareBuffer/SurfaceFlinger 证据判定 |
 | **未验证** | 在一台全新机器上从头到尾执行全部步骤；在空 `out/` 上直接构建 Hyper-V 产品（B2 是在 A2 的 `out/` 上增量构建的） | 未验证 |
 
 ## 约定
@@ -543,7 +544,85 @@ WSA_PACKAGE_OVERWRITE=1 \
 bash "$WSA_REPO/tools/package-hyperv-aosp.sh"
 ```
 
-## 11. 日常启动与连接
+## 11. E1：GPU-P Android 硬件渲染
+
+E1 需要 Windows 11 完整 Hyper-V、`Get-VMHostPartitionableGpu` 至少返回一个
+可用 partitionable GPU，以及与宿主 driver 版本完全相同的本机
+`dxg_on_android.cab`。脚本校验锁定 SHA-256；不要把其他 WSA/WSL 驱动包
+改名冒充，也不能关闭 SELinux。
+
+先在 **[WSL]** 注入运行时补丁和 GPU-P inputs，再构建内核。内核脚本只在
+构建期间向 AOSP 内核源树注入 WSL `dxgkrnl`，完成或失败时都会恢复 pristine
+源码：
+
+```bash
+export WSA_REPO=/mnt/c/Users/<you>/source/repos/wsa
+export AOSP_SOURCE_ROOT=$HOME/aosp/src
+export WSA_GPU_P=1
+
+bash "$WSA_REPO/tools/stage-aosp-overlays.sh"
+bash "$WSA_REPO/tools/apply-aosp-runtime-patches.sh"
+WSA_KERNEL_CLEAN=1 \
+WSA_KERNEL_OUT=$HOME/aosp/kernel/out-hyperv-e1 \
+bash "$WSA_REPO/tools/build-hyperv-aosp-kernel.sh"
+bash "$WSA_REPO/tools/stage-hyperv-gpu-driver.sh" --verify
+```
+
+随后以同一个环境构建完整 `userdebug` 产品和三个探针：
+
+```bash
+cd ~/aosp/src
+source build/envsetup.sh
+lunch aosp_hyperv_x86_64-cp4a-userdebug
+export GOMEMLIMIT=8GiB GOGC=50 GOMAXPROCS=2 WSA_GPU_P=1
+m installclean
+m -j4
+m libdxg WsaNativeProbe -j4
+bash "$WSA_REPO/tools/verify-aosp-tree.sh"
+```
+
+打包时也必须设置 `WSA_GPU_P=1`。打包脚本会拒绝缺少
+`vendor/lib64/hw/vulkan.nexus.so`、`libdxg`、IGC/GMM、Nexus/ODM manifest 或
+包含 `dxgkrnl` 的 kernel manifest 的输出：
+
+```bash
+OUTPUT_DIRECTORY=/mnt/c/ProgramData/WsaHyperV/E1 \
+WSA_PACKAGE_OVERWRITE=1 \
+WSA_GPU_P=1 \
+bash "$WSA_REPO/tools/package-hyperv-aosp.sh"
+```
+
+**[Windows 管理员]** 从提升权限终端停止 WSL 后运行：
+
+```powershell
+wsl --shutdown
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File tools\probe-hyperv-e1.ps1 `
+  -WorkRoot C:\ProgramData\WsaHyperV\E1 `
+  -Cleanup
+```
+
+脚本从 `Get-VMHostPartitionableGpu` 选择 Intel Arc adapter，给独立 4-vCPU
+Gen 2 VM 设置 3 GiB low / 32 GiB high MMIO、guest-controlled cache，
+写入 Min/Optimal/Max GPU budget 后添加 `VMGpuPartitionAdapter`，并验证
+`/dev/dxg` 的 VMBus driver。
+Native probe 必须把 Gralloc `AHardwareBuffer` 导入 Nexus Vulkan、提交真实
+GPU clear，再通过 ANGLE/GLES 显示画面；应用与 SurfaceFlinger 的 `/proc/*/maps`
+都必须含 `vulkan.nexus.so` 与 `libdxg.so`，且 AVC 为 0。证据位于
+`E1\e1-summary.txt`、`e1-native.png`、两份 process maps、adapter、COM1、dmesg、
+logcat 和 SurfaceFlinger dump。只有这些硬件证据全部满足才可标 E1 通过。
+
+当前 2026-12-28 实测仍停在 Gralloc/AHardwareBuffer 边界：宿主 PCI、guest
+`PCI_HYPERV`、`/dev/dxg`、D3DKMT adapter/device 与 boot-completed 已通过，
+但 Cros/Minigbm native fd 不是 dxg shared-resource fd；`0xc0284741`
+`QueryResourceInfoFromNtHandle` 收到 EINVAL 后 Nexus 在多个 Android
+RenderThread SIGSEGV。诊断只能证明私有 GPU-P 路径，不能把 E1 标为通过。
+
+E2 当前没有受支持的通用宿主 import ABI：`D3DKMTShareObjectWithHost` 是
+VAIL/host proxy 的保留 process-handle 契约，Nexus 不调用它，不能从普通 Windows
+进程打开 guest Surface。它保持阻塞/未验证，不用 C3 的 H.264 路径冒充零拷贝。
+
+## 12. 日常启动与连接
 
 **[Windows 管理员]** 在 Hyper-V 管理器中启动 `WsaHyperVB2`，或执行：
 

@@ -2,6 +2,7 @@
 /dev/dri/card0       0666 system graphics
 /dev/dri/controlD64  0666 system graphics
 /dev/dri/renderD128  0666 system graphics
+/dev/dxg              0666 system graphics
 
 # Hardware-independent media codec buffers.
 /dev/ion             0664 system system

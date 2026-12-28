@@ -12,6 +12,10 @@ TARGET_BOARD_PLATFORM := wsa_hyperv_x86_64
 TARGET_BOOTLOADER_BOARD_NAME := wsa_hyperv
 BOARD_VENDOR_SEPOLICY_DIRS += vendor/wsa/wsa_hyperv_x86_64/sepolicy
 SYSTEM_EXT_PRIVATE_SEPOLICY_DIRS += vendor/wsa/wsa-bridge/sepolicy
+WSA_VULKAN_DRIVER := pastel
+ifneq ($(filter 1 true,$(WSA_GPU_P)),)
+WSA_VULKAN_DRIVER := nexus
+endif
 
 BOARD_VENDOR_RAMDISK_KERNEL_MODULES :=
 BOARD_VENDOR_RAMDISK_KERNEL_MODULES_OPTIONS_FILE :=
@@ -53,7 +57,7 @@ BOARD_BOOTCONFIG += \
     androidboot.hardware.hwcomposer.display_finder_mode=drm \
     androidboot.hardware.hwcomposer.display_framebuffer_format=rgba \
     androidboot.hardware.egl=angle \
-    androidboot.hardware.vulkan=pastel \
+    androidboot.hardware.vulkan=$(WSA_VULKAN_DRIVER) \
     androidboot.opengles.version=196609
 
 BOARD_RECOVERYIMAGE_PARTITION_SIZE :=

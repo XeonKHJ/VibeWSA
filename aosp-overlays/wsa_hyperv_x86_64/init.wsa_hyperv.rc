@@ -18,11 +18,11 @@ on post-fs-data
 on boot
     setprop ro.hardware.audio.primary goldfish
 
+on boot && property:ro.debuggable=1
+    start wsa_hyperv_serial_logging
+
 on property:sys.boot_completed=1
     write /dev/kmsg "WSA_HYPERV_ANDROID_BOOT_COMPLETED"
-
-on property:sys.boot_completed=1 && property:ro.debuggable=1
-    start wsa_hyperv_serial_logging
 
 service wsa_hyperv_serial_logging /system/bin/logcat -b all -v threadtime -f /dev/ttyS0 *:I
     class main

@@ -1,0 +1,112 @@
+license {
+    name: "wsa_libdxg_license",
+    license_kinds: ["SPDX-license-identifier-MIT"],
+    license_text: ["libdxg/LICENSE"],
+}
+
+license {
+    name: "wsa_intel_gpu_driver_license",
+    license_kinds: ["legacy_proprietary"],
+}
+
+cc_library_shared {
+    name: "libdxg",
+    srcs: [
+        "libdxg/src/d3dkmt-wsl.cpp",
+        "libdxg_compat.cpp",
+    ],
+    local_include_dirs: [
+        "libdxg/include",
+        "DirectX-Headers/include",
+        "DirectX-Headers/include/wsl/stubs",
+    ],
+    cpp_std: "c++17",
+    cppflags: [
+        "-fexceptions",
+        "-Wno-non-virtual-dtor",
+        "-Wno-unknown-pragmas",
+    ],
+    stl: "libc++_static",
+    vendor: true,
+    compile_multilib: "64",
+    licenses: ["wsa_libdxg_license"],
+}
+
+cc_prebuilt_library_shared {
+    name: "vulkan.nexus",
+    srcs: ["prebuilts/x86_64/vulkan.nexus.so"],
+    vendor: true,
+    compile_multilib: "64",
+    relative_install_path: "hw",
+    check_elf_files: false,
+    licenses: ["wsa_intel_gpu_driver_license"],
+    shared_libs: [
+        "libc",
+        "libdl",
+        "libdxg",
+        "liblog",
+        "libm",
+        "libnativewindow",
+        "libsync",
+    ],
+}
+
+cc_prebuilt_library_shared {
+    name: "libigc",
+    srcs: ["prebuilts/x86_64/libigc.so"],
+    vendor: true,
+    compile_multilib: "64",
+    check_elf_files: false,
+    licenses: ["wsa_intel_gpu_driver_license"],
+    shared_libs: [
+        "libc",
+        "libdl",
+        "liblog",
+        "libm",
+    ],
+}
+
+cc_prebuilt_library_shared {
+    name: "libigdgmm64",
+    srcs: ["prebuilts/x86_64/libigdgmm64.so"],
+    vendor: true,
+    compile_multilib: "64",
+    check_elf_files: false,
+    licenses: ["wsa_intel_gpu_driver_license"],
+    shared_libs: [
+        "libc",
+        "libdl",
+        "liblog",
+        "libm",
+    ],
+}
+
+cc_prebuilt_library_shared {
+    name: "libigdgmm2A_64",
+    srcs: ["prebuilts/x86_64/libigdgmm2A_64.so"],
+    vendor: true,
+    compile_multilib: "64",
+    check_elf_files: false,
+    licenses: ["wsa_intel_gpu_driver_license"],
+    shared_libs: [
+        "libc",
+        "libdl",
+        "liblog",
+        "libm",
+    ],
+}
+
+cc_prebuilt_library_shared {
+    name: "libigdgmmstagingA_64",
+    srcs: ["prebuilts/x86_64/libigdgmmstagingA_64.so"],
+    vendor: true,
+    compile_multilib: "64",
+    check_elf_files: false,
+    licenses: ["wsa_intel_gpu_driver_license"],
+    shared_libs: [
+        "libc",
+        "libdl",
+        "liblog",
+        "libm",
+    ],
+}

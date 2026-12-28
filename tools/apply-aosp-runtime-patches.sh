@@ -108,6 +108,32 @@ else:
     raise SystemExit("could not uniquely locate CuttlefishService package")
 PY
 
+cuttlefish_graphics_mk="$aosp_root/device/google/cuttlefish/shared/graphics/device_vendor.mk"
+python3 - "$cuttlefish_graphics_mk" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+original = """ifeq ($(TARGET_VULKAN_SUPPORT),true)
+PRODUCT_PACKAGES += com.google.cf.vulkan.pastel
+endif
+"""
+patched = """ifeq ($(TARGET_VULKAN_SUPPORT),true)
+ifeq ($(filter 1 true,$(WSA_GPU_P)),)
+PRODUCT_PACKAGES += com.google.cf.vulkan.pastel
+endif
+endif
+"""
+if patched in text:
+    print("Cuttlefish Vulkan APEX Hyper-V exclusion is already applied")
+elif text.count(original) == 1:
+    path.write_text(text.replace(original, patched))
+    print("excluded the Cuttlefish Vulkan APEX from GPU-P Hyper-V builds")
+else:
+    raise SystemExit("could not uniquely locate the Cuttlefish Vulkan APEX package")
+PY
+
 soong_file="$aosp_root/build/soong/ui/build/soong.go"
 python3 - "$soong_file" <<'PY'
 from pathlib import Path
@@ -333,6 +359,36 @@ runtime_patched = '''        "vold", // base_system
         default: [
             "virtual_camera", // handheld_system // release_package_virtual_camera
         ],
+    }) + select((
+        soong_config_variable("cuttlefish_config", "wsa_release"),
+        release_flag("RELEASE_NATIVE_OMAPI"),
+    ), {
+        (true, default): [],
+        (default, true): [
+            "omapi",
+        ],
+        (default, default): [],
+    }) + select((
+        soong_config_variable("cuttlefish_config", "wsa_release"),
+        release_flag("RELEASE_NATIVE_OMAPI_CUTTLEFISH"),
+    ), {
+        (true, default): [],
+        (default, true): [
+            "omapi",
+        ],
+        (default, default): [],
+    }) + select(release_flag("RELEASE_PLATFORM_VERSION_CODENAME"), {
+'''
+runtime_legacy = '''        "vold", // base_system
+        "vr", // handheld_system
+        "watchdogd", // base_system
+        "wifi.rc", // base_system
+        "wm", // base_system
+    ] + select(soong_config_variable("cuttlefish_config", "wsa_release"), {
+        true: [],
+        default: [
+            "virtual_camera", // handheld_system // release_package_virtual_camera
+        ],
     }) + select(soong_config_variable("cuttlefish_config", "wsa_release"), {
         true: [],
         default: select(release_flag("RELEASE_NATIVE_OMAPI"), {
@@ -351,10 +407,19 @@ runtime_patched = '''        "vold", // base_system
         }),
     }) + select(release_flag("RELEASE_PLATFORM_VERSION_CODENAME"), {
 '''
+runtime_intermediate = runtime_patched.replace(
+    "(default, default): []",
+    "default: []",
+)
 if runtime_patched not in updated:
-    if updated.count(runtime_original) != 1:
+    if runtime_intermediate in updated:
+        updated = updated.replace(runtime_intermediate, runtime_patched, 1)
+    elif runtime_legacy in updated:
+        updated = updated.replace(runtime_legacy, runtime_patched, 1)
+    elif updated.count(runtime_original) == 1:
+        updated = updated.replace(runtime_original, runtime_patched, 1)
+    else:
         raise SystemExit("could not uniquely locate WSA runtime system-image dependencies")
-    updated = updated.replace(runtime_original, runtime_patched, 1)
 
 aiseal_original = '''    }) + select(release_flag("RELEASE_AISEAL_FRAMEWORK"), {
         true: [
@@ -364,7 +429,19 @@ aiseal_original = '''    }) + select(release_flag("RELEASE_AISEAL_FRAMEWORK"), {
         default: [],
     }) + select(release_flag("RELEASE_MEDIAMETRICS_MODULE"), {
 '''
-aiseal_patched = '''    }) + select(soong_config_variable("cuttlefish_config", "wsa_release"), {
+aiseal_patched = '''    }) + select((
+        soong_config_variable("cuttlefish_config", "wsa_release"),
+        release_flag("RELEASE_AISEAL_FRAMEWORK"),
+    ), {
+        (true, default): [],
+        (default, true): [
+            "aisealhostservice", // base_system (RELEASE_AISEAL_FRAMEWORK)
+            "AppSearchAiSealConfig", // base_system (RELEASE_AISEAL_FRAMEWORK)
+        ],
+        (default, default): [],
+    }) + select(release_flag("RELEASE_MEDIAMETRICS_MODULE"), {
+'''
+aiseal_legacy = '''    }) + select(soong_config_variable("cuttlefish_config", "wsa_release"), {
         true: [],
         default: select(release_flag("RELEASE_AISEAL_FRAMEWORK"), {
             true: [
@@ -375,10 +452,19 @@ aiseal_patched = '''    }) + select(soong_config_variable("cuttlefish_config", "
         }),
     }) + select(release_flag("RELEASE_MEDIAMETRICS_MODULE"), {
 '''
+aiseal_intermediate = aiseal_patched.replace(
+    "(default, default): []",
+    "default: []",
+)
 if aiseal_patched not in updated:
-    if updated.count(aiseal_original) != 1:
+    if aiseal_intermediate in updated:
+        updated = updated.replace(aiseal_intermediate, aiseal_patched, 1)
+    elif aiseal_legacy in updated:
+        updated = updated.replace(aiseal_legacy, aiseal_patched, 1)
+    elif updated.count(aiseal_original) == 1:
+        updated = updated.replace(aiseal_original, aiseal_patched, 1)
+    else:
         raise SystemExit("could not uniquely locate WSA AiSeal system-image dependencies")
-    updated = updated.replace(aiseal_original, aiseal_patched, 1)
 
 wsa_app_lines = (
     '                "BluetoothMidiService", // handheld_system\n',
@@ -446,7 +532,20 @@ secure_original = '''            }) + select((
                 ],
             }) + select(release_flag("RELEASE_ONDEVICE_INTELLIGENCE_MODULE"), {
 '''
-secure_patched = '''            }) + select(soong_config_variable("cuttlefish_config", "wsa_release"), {
+secure_patched = '''            }) + select((
+                soong_config_variable("cuttlefish_config", "wsa_release"),
+                release_flag("RELEASE_NATIVE_OMAPI"),
+                release_flag("RELEASE_NATIVE_OMAPI_CUTTLEFISH"),
+            ), {
+                (true, default, default): [],
+                (default, true, default): [],
+                (default, default, true): [],
+                (default, default, default): [
+                    "SecureElement", // handheld_system
+                ],
+            }) + select(release_flag("RELEASE_ONDEVICE_INTELLIGENCE_MODULE"), {
+'''
+secure_legacy = '''            }) + select(soong_config_variable("cuttlefish_config", "wsa_release"), {
                 true: [],
                 default: select((
                     release_flag("RELEASE_NATIVE_OMAPI"),
@@ -460,10 +559,28 @@ secure_patched = '''            }) + select(soong_config_variable("cuttlefish_co
                 }),
             }) + select(release_flag("RELEASE_ONDEVICE_INTELLIGENCE_MODULE"), {
 '''
+secure_intermediate = secure_patched.replace(
+    '''                (default, default, default): [
+                    "SecureElement", // handheld_system
+                ],
+            }) + select(release_flag("RELEASE_ONDEVICE_INTELLIGENCE_MODULE"), {
+''',
+    '''                (default, default, default): [
+                    "SecureElement", // handheld_system
+                ],
+                default: [],
+            }) + select(release_flag("RELEASE_ONDEVICE_INTELLIGENCE_MODULE"), {
+''',
+)
 if secure_patched not in updated:
-    if updated.count(secure_original) != 1:
+    if secure_intermediate in updated:
+        updated = updated.replace(secure_intermediate, secure_patched, 1)
+    elif secure_legacy in updated:
+        updated = updated.replace(secure_legacy, secure_patched, 1)
+    elif updated.count(secure_original) == 1:
+        updated = updated.replace(secure_original, secure_patched, 1)
+    else:
         raise SystemExit("could not uniquely locate WSA SecureElement system-image dependencies")
-    updated = updated.replace(secure_original, secure_patched, 1)
 
 vdm_original = '''            }) + select(release_flag("RELEASE_PACKAGE_COMPUTER_CONTROL"), {
                 true: [
@@ -472,7 +589,18 @@ vdm_original = '''            }) + select(release_flag("RELEASE_PACKAGE_COMPUTER
                 default: [],
             }) + select(release_flag("RELEASE_CROSS_DEVICE_SYNC"), {
 '''
-vdm_patched = '''            }) + select(soong_config_variable("cuttlefish_config", "wsa_release"), {
+vdm_patched = '''            }) + select((
+                soong_config_variable("cuttlefish_config", "wsa_release"),
+                release_flag("RELEASE_PACKAGE_COMPUTER_CONTROL"),
+            ), {
+                (true, default): [],
+                (default, true): [
+                    "VirtualDeviceManager", // media_system (RELEASE_PACKAGE_COMPUTER_CONTROL)
+                ],
+                (default, default): [],
+            }) + select(release_flag("RELEASE_CROSS_DEVICE_SYNC"), {
+'''
+vdm_legacy = '''            }) + select(soong_config_variable("cuttlefish_config", "wsa_release"), {
                 true: [],
                 default: select(release_flag("RELEASE_PACKAGE_COMPUTER_CONTROL"), {
                     true: [
@@ -482,10 +610,19 @@ vdm_patched = '''            }) + select(soong_config_variable("cuttlefish_confi
                 }),
             }) + select(release_flag("RELEASE_CROSS_DEVICE_SYNC"), {
 '''
+vdm_intermediate = vdm_patched.replace(
+    "(default, default): []",
+    "default: []",
+)
 if vdm_patched not in updated:
-    if updated.count(vdm_original) != 1:
+    if vdm_intermediate in updated:
+        updated = updated.replace(vdm_intermediate, vdm_patched, 1)
+    elif vdm_legacy in updated:
+        updated = updated.replace(vdm_legacy, vdm_patched, 1)
+    elif updated.count(vdm_original) == 1:
+        updated = updated.replace(vdm_original, vdm_patched, 1)
+    else:
         raise SystemExit("could not uniquely locate WSA VirtualDeviceManager dependency")
-    updated = updated.replace(vdm_original, vdm_patched, 1)
 
 telephony_provider_original = '''            }) + select(soong_config_variable("ANDROID_MULTIUSER", "PRODUCT_USE_HSUM"), {
                 true: [
@@ -496,7 +633,20 @@ telephony_provider_original = '''            }) + select(soong_config_variable("
                 ],
             }) + select(release_flag("RELEASE_DEPRECATE_RUNTIME_APEX"), {
 '''
-telephony_provider_patched = '''            }) + select(soong_config_variable("cuttlefish_config", "wsa_release"), {
+telephony_provider_patched = '''            }) + select((
+                soong_config_variable("cuttlefish_config", "wsa_release"),
+                soong_config_variable("ANDROID_MULTIUSER", "PRODUCT_USE_HSUM"),
+            ), {
+                (true, default): [],
+                (default, true): [
+                    "TelephonyProviderHsum",
+                ],
+                (default, default): [
+                    "TelephonyProvider", // handheld_system
+                ],
+            }) + select(release_flag("RELEASE_DEPRECATE_RUNTIME_APEX"), {
+'''
+telephony_provider_legacy = '''            }) + select(soong_config_variable("cuttlefish_config", "wsa_release"), {
                 true: [],
                 default: select(soong_config_variable("ANDROID_MULTIUSER", "PRODUCT_USE_HSUM"), {
                     true: [
@@ -509,9 +659,20 @@ telephony_provider_patched = '''            }) + select(soong_config_variable("c
             }) + select(release_flag("RELEASE_DEPRECATE_RUNTIME_APEX"), {
 '''
 if telephony_provider_patched not in updated:
-    if updated.count(telephony_provider_original) != 1:
+    if telephony_provider_legacy in updated:
+        updated = updated.replace(
+            telephony_provider_legacy,
+            telephony_provider_patched,
+            1,
+        )
+    elif updated.count(telephony_provider_original) == 1:
+        updated = updated.replace(
+            telephony_provider_original,
+            telephony_provider_patched,
+            1,
+        )
+    else:
         raise SystemExit("could not uniquely locate WSA TelephonyProvider dependency")
-    updated = updated.replace(telephony_provider_original, telephony_provider_patched, 1)
 
 logpersist_original = '''    deps: [
         // DO NOT update this list. Instead, update the system_image_defaults to

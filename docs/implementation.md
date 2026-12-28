@@ -43,11 +43,17 @@ GPU-P 不属于首版 D1 范围；D1 完成后再独立立项，避免破坏已�
   - Android 的 Gralloc、AHardwareBuffer、HWC、EGL/Vulkan 与 SurfaceFlinger 必须接入 GPU-P allocation，而不只是创建 `/dev/dxg` 节点；
   - E1 仍可保留 C3 的 H.264 通道作兼容与对照，但必须证明真实 APK 的 GLES/Vulkan 渲染和 SurfaceFlinger 合成走宿主硬件 GPU，而不是 SwiftShader/软件合成；
   - 同场景比较 C3 的来宾 CPU、帧率、P95、显存与稳定性，不能因硬件渲染回归输入、resize、窗口隔离或 SELinux。
+  - **2026-12-28 阻塞：** 私有 D3DKMT/Vulkan 路径已启用，但当前 Cros/Minigbm AHB fd 不是 dxg shared-resource fd；若无 DXG-aware Gralloc/mapper 或受支持的 DMA-BUF import ABI，Framework 层无法通过。
+  - **2026-12-29 选定方案 A：** 自研 DXG Gralloc。Allocator 通过 Nexus 导出 Vulkan 显存，Mapper 通过 `D3DKMTLock2` 提供 CPU 访问；同时补全 sync file 适配，并改用 ranchu HWC3 no-op 合成器。设计、阶段划分和退出条件见 [GPU-P 技术方案](gpu-p-design.md)。P0 可行性实验通过前，不写产品代码。
 - [ ] **E2：共享 Surface 零编解码呈现。** 在 E1 成功后，把来宾 GPU framebuffer/Surface 与 Windows D3D11/DXGI 直接桥接，最终从 C2/C3 主链路移除 `MediaCodec` H.264 编码、H.264 MFT 解码和视频帧 socket。依赖：E1。实现范围：
   - 设计可撤销的跨 VM allocation handle、像素格式/stride 映射和 DMA-BUF/Fence 生命周期；宿主只能在来宾 GPU 绘制完成后读取共享资源；
   - Windows 通过共享资源导入 D3D11 纹理并接入现有 SwapChain/HWND，不走 raw 像素整帧复制，也不退化成 CPU `memcpy`；
   - 目标验收必须确认画面链路中没有 AVC/H.264 编码器或解码器、没有逐帧 MediaCodec/VM 视频流，并以同分辨率 C3 场景重跑双窗口、resize、全屏、输入、关闭和 B2/C1 回归。
+- [ ] **E3：GPU 原始帧直传，跟随显示器刷新率。** 在 E2 解除阻塞前执行。每个窗口的虚拟显示器由 SurfaceFlinger 在 GPU 上合成，WsaBridge 原生读取画面，并以 64×64 变化块经 `0x5754` 发送原始 RGBA，取代 H.264；宿主上传到 D3D11 纹理后，按窗口所在显示器的 vblank 呈现。依赖：E1。实现范围见 [GPU-P 技术方案](gpu-p-design.md#55-e3原始帧直传)：
+  - 协议 v1.4 增加 `refreshRateMilliHz`、`StreamHello.codecs`、`RawTiles` 和 `DisplayTiming`；来宾代理、宿主库和协议文档在同一提交中修改，并重跑 C1；
+  - 每个窗口的显示帧率等于所在显示器当前刷新率；窗口跨显示器移动或用户修改刷新率时，帧率随之改变。Android 主显示器刷新率取所有窗口刷新率的整数倍，并在 P5b 中与宿主 vblank 锁相；
+  - 这条链路仍会复制像素，因此不能宣称为 E2 的零拷贝。全动态大窗口受 hv_sock 带宽限制时，必须在验收结论中如实记录。
 
-E1/E2 只在真实 Hyper-V Gen 2 上判定；Cuttlefish 或仅出现 `/dev/dxg` 不能代替 GPU-P、Android Framework 集成或共享 Surface 的目标验证。若宿主闭源 GPU-P/用户态驱动接口无法满足共享资源导出，记录为阻塞，不把 H.264 编解码方案伪装成零拷贝。
+E1/E2/E3 只在真实 Hyper-V Gen 2 上判定；Cuttlefish 或仅出现 `/dev/dxg` 不能代替 GPU-P、Android Framework 集成或共享 Surface 的目标验证。若宿主闭源 GPU-P/用户态驱动接口无法满足共享资源导出，记录为阻塞，不把 H.264 编解码方案伪装成零拷贝。
 
 首版验收后，再单独排期音频、宿主文件选择、剪贴板和外设代理。若 B/C/E 阶段发现设备或窗口约束，先在当前层做最小探针并记录结论，不用增加功能掩盖问题。

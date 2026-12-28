@@ -2,7 +2,7 @@
 
 **状态：A1、A2、B1、B2、C1、C2、C3、D1 已通过。**
 
-**下一项：E1 — GPU-P Android 硬件渲染。** D1 的 `user` 镜像已在真实 Hyper-V Gen 2 上通过无 ADB 冷启动、DEX/JNI/WebView、系统更新后的 userdata 持久化，以及 no-ADB C1/C3 回归。
+**下一项：E1 — GPU-P Android 硬件渲染（方案 A，从 P0 开始）。** D1 的 `user` 镜像已在真实 Hyper-V Gen 2 上通过无 ADB 冷启动、DEX/JNI/WebView、系统更新后的 userdata 持久化，以及 no-ADB C1/C3 回归；E1 已越过宿主 adapter、PCI/VMBus、`/dev/dxg` 和 Nexus Vulkan 初始化，但受限于当前 AHB/Gralloc fd ABI，不能标为通过。2026-12-29 选定自研 DXG Gralloc，后续由 E3 用原始帧直传取代 H.264，并让显示帧率跟随显示器刷新率；下一步执行 [GPU-P 技术方案](gpu-p-design.md#p0可行性验证决定是否继续方案-a) 的 P0.1–P0.8。
 
 | 项目 | 当前记录 |
 |---|---|
@@ -16,7 +16,7 @@
 | C2 宿主呈现 | WinUI 3 Window + C++/WinRT + `SwapChainPanel` + D3D11/DXGI + Media Foundation 硬件 H.264 解码；最终冷启动实测 30.9 fps、0% 丢帧、P95 27.194 ms |
 | 验收结果 | A1、A2、B1、B2、C1、C2、C3、D1 通过 |
 | 复现 | 按 [复现手册](reproduce.md) 执行；源码树由 `tools/verify-aosp-tree.sh` 校验，C1/C2/C3 分别见第 7/8/9 节 |
-| 已知阻塞 | D1 无代码或环境阻塞；E1 依赖可用的 Hyper-V GPU-P / Android 用户态驱动接口。测试 VM 已按需删除 |
+| 已知阻塞 | E1：Cros/Minigbm AHB fd 不是 dxg resource fd；Nexus 对 `D3DKMT_QUERYRESOURCEINFOFROMNTHANDLE` 使用 Android native handle fd，当前 `dxgkrnl` 返回 EINVAL，随后 Nexus/RenderThread SIGSEGV。E2：缺少普通宿主进程可用的 allocation/fence import ABI。测试 VM 已清理 |
 
 ### A1 — 2026-12-23 — 通过
 
@@ -220,5 +220,14 @@
 - **user 回归：** 同一输出分别打包 `D1-C1`、`D1-C3` 并只走 Socket。C1 `26/26 PASS`、ADB `0/0`；C3 为 `displayId=2/3`、geometry `592x896`/`896x592`、两窗 `31.0/30.8 fps`、0/0 drop、P95 `10.799/10.605 ms`、输入/resize/关闭隔离均 PASS。
 - **证据：** `C:\ProgramData\WsaHyperV\D1\d1-summary.txt`、`d1-final-acceptance-r6.log`、初始/替换两份 COM1 日志、DEX AMBER/GREEN、Native BLUE、WebView PURPLE 截图；`D1-C1\c1-summary.txt`、`D1-C3\c3-summary.txt` 和两份 host 日志。干净发行包位于 `C:\ProgramData\WsaHyperV\D1-Release`，WSL 日志位于 `~/aosp/logs/d1-{final-release-build,final-release-audit,final-package,update-final-package,c1-package,c3-package,release-package}.log`。
 - **下一步：** E1。GPU-P 仍需独立验证宿主 adapter、Android allocation/Gralloc/HWC/EGL/Vulkan 和 SurfaceFlinger 真正走宿主 GPU；不能用当前 H.264/D3D11 路径代替。
+
+### E1 — 2026-12-28 — 未验证（AHardwareBuffer/Gralloc ABI 阻塞）
+
+- **已通过的底层：** **[WSL]** 锁定 WSL `dxgkrnl` commit、`libdxg`/DirectX-Headers/Intel CAB/ODM SHA-256，完整 E1 package target build 与 `verify-aosp-tree.sh` 通过；kernel 同时包含 `dxgk_open` 与 `hv_pci_probe`。**[Windows]** `probe-hyperv-e1.ps1` 创建 4-vCPU Gen 2 VM，写入宿主 GPU 的 Min/Optimal/Max VRAM/encode/decode/compute budget、3 GiB low / 32 GiB high MMIO 与 guest-controlled cache。宿主事件确认 virtual PCI `1414:008E`，guest 枚举 `hv_pci` 与 PCI device。
+- **已通过的用户态入口：** GPU-P build 排除 Cuttlefish Pastel APEX，loader 从 `vendor/lib64/hw/vulkan.nexus.so` 实际加载 Nexus。`/dev/dxg` open 成功，D3DKMT adapter/device/allocation ioctls 返回可用结果，ANGLE/SurfaceFlinger 不再在 `vkCreateInstance` 阶段失败，guest 到达 `WSA_HYPERV_ANDROID_BOOT_COMPLETED`，ADB 可连接。
+- **阻塞点：** Cros/Minigbm 为 AHardwareBuffer 生成的 native handle fd 在 `D3DKMT_QUERYRESOURCEINFOFROMNTHANDLE` (`0xc0284741`) 被 `dxgkrnl` 当作 DXG resource fd；kernel 报 `invalid fd`/EINVAL。Nexus 随后在 Launcher、Settings、SystemUI 和 system_server `RenderThread` 中 SIGSEGV（PC 位于 `vulkan.nexus.so`），ADB streamed install 收到 package Binder broken pipe。仅 private Vulkan image 能绕过 AHB，但不能代替 Gralloc/HWC/SurfaceFlinger 验收。
+- **结论：** E1 保持 **未验证/阻塞**。当前可用的 Intel CAB 只有 Vulkan/IGC/GMM，没有将 Android Gralloc native handle 变成 DXG resource fd 的 Gralloc/mapper 或受支持的 DMA-BUF import ABI；不能删 Framework 服务、关闭 SELinux，也不能把 private Vulkan clear 或 H.264 路径伪装为 E1。
+- **证据：** `C:\ProgramData\WsaHyperV\E1\serial.log`、`e1-acceptance-7-mmio.log`、`e1-acceptance-6-pci.log`；WSL 日志为 `~/aosp/logs/e1-{package-targets-build2,package-no-pastel,kernel-pci-script,verify-aosp-tree}.log`。失败 VM 已清理；E1 VHDX 已按冷启动验收要求重新打包，未把已启动镜像标成通过。
+- **下一步：** 取得或实现具有明确 ABI 的 DXG-aware Gralloc/AHardwareBuffer mapper；只有该层把 guest AHB fd 映射为 dxg resource/sync 后，才重跑 `probe-hyperv-e1.ps1`。E2 仍被保留的 `D3DKMTShareObjectWithHost` process-handle 契约阻塞。
 
 后续按任务追加简短记录：`任务 ID — 日期 — 通过/失败/未验证`，并附实际命令、证据位置、阻塞和下一步。不要把计划中的操作写成已执行。

@@ -46,6 +46,23 @@ PRODUCT_VENDOR_PROPERTIES += \
     ro.vendor.wsa.platform=hyperv \
     ro.radio.noril=1
 
+ifneq ($(filter 1 true,$(WSA_GPU_P)),)
+PRODUCT_PACKAGES := $(filter-out com.google.cf.vulkan.pastel,$(PRODUCT_PACKAGES))
+PRODUCT_PACKAGES += \
+    libdxg \
+    vulkan.nexus \
+    libigc \
+    libigdgmm64 \
+    libigdgmm2A_64 \
+    libigdgmmstagingA_64 \
+    android.hardware.vulkan.compute-0.prebuilt.xml \
+    android.hardware.vulkan.level-1.prebuilt.xml \
+    android.hardware.vulkan.version-1_3.prebuilt.xml \
+    android.software.opengles.deqp.level-latest.prebuilt.xml \
+    android.software.vulkan.deqp.level-latest.prebuilt.xml
+PRODUCT_VENDOR_PROPERTIES += ro.vendor.wsa.gpu_p=1
+endif
+
 PRODUCT_PRODUCT_PROPERTIES += \
     ro.lockscreen.disable.default=true
 

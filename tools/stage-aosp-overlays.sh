@@ -7,6 +7,7 @@ if [[ $# -gt 1 || $# -eq 1 && "$1" == "-h" ]]; then
 fi
 
 project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+script_dir="$project_root/tools"
 aosp_root="${AOSP_SOURCE_ROOT:-${1:-/home/$USER/aosp/src}}"
 source_root="$project_root/aosp-overlays"
 target_root="$aosp_root/vendor/wsa"
@@ -44,5 +45,13 @@ rsync -a --checksum --no-times --delete \
     "$microdroid_overlay/" "$microdroid_target_root/"
 mkdir -p "$(dirname "$microdroid_target")"
 cp "$microdroid_source" "$microdroid_target"
+
+gpu_driver_target="$target_root/wsa_hyperv_x86_64/gpu-driver"
+if [[ "${WSA_GPU_P:-0}" == 1 || "${WSA_GPU_P:-0}" == true ]]; then
+  AOSP_SOURCE_ROOT="$aosp_root" \
+    bash "$script_dir/stage-hyperv-gpu-driver.sh"
+else
+  rm -rf -- "$gpu_driver_target"
+fi
 
 echo "staged AOSP overlays at $target_root"

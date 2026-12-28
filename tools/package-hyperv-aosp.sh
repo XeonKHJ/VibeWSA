@@ -22,9 +22,11 @@ Optional environment:
   WSA_PACKAGE_OVERWRITE=1
   WSA_PACKAGE_INCLUDE_DEV_TOOLS=0|1
   WSA_PACKAGE_INCLUDE_TEST_APKS=0|1
+  WSA_GPU_P=1
 
 user builds omit dev tools and test APKs by default. userdebug builds keep them
-for development acceptance unless explicitly disabled.
+for development acceptance unless explicitly disabled. WSA_GPU_P verifies and
+records the Intel GPU-P userspace inputs only when packaging an E1 build.
 EOF
 }
 
@@ -38,6 +40,7 @@ product_out="$aosp_root/out/target/product/wsa_hyperv_x86_64"
 output_dir="${OUTPUT_DIRECTORY:-/mnt/c/ProgramData/WsaHyperV/B2}"
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 fstab_source="$aosp_root/vendor/wsa/wsa_hyperv_x86_64/fstab.wsa_hyperv"
+gpu_driver_manifest="$aosp_root/vendor/wsa/wsa_hyperv_x86_64/gpu-driver/gpu-driver.manifest.txt"
 local_tools="$HOME/.local/share/wsa/hyperv-b2-tools"
 grub_root="${WSA_GRUB_ROOT:-$HOME/.local/share/wsa/hyperv-b1-grub/root}"
 qemu_root="${WSA_QEMU_ROOT:-$HOME/.local/share/wsa/qemu-utils/root}"
@@ -58,6 +61,14 @@ adb_win_api="$aosp_root/out/host/windows-x86/lib/AdbWinApi.dll"
 build_type="$(
   sed -n 's/^ro.build.type=//p' "$product_out/system/build.prop"
 )"
+if [[ "${WSA_GPU_P:-0}" == 1 || "${WSA_GPU_P:-0}" == true ]]; then
+  gpu_p=1
+elif [[ -z "${WSA_GPU_P:-}" || "${WSA_GPU_P:-0}" == 0 || "${WSA_GPU_P:-0}" == false ]]; then
+  gpu_p=0
+else
+  echo "WSA_GPU_P must be 0, 1, false or true" >&2
+  exit 1
+fi
 [[ -n "$build_type" ]] || {
   echo "Cannot determine AOSP build variant from system/build.prop" >&2
   exit 1
@@ -77,6 +88,27 @@ for option in include_dev_tools include_test_apks; do
     exit 1
   }
 done
+
+if [[ "$gpu_p" == 1 ]]; then
+  for required in \
+      "$gpu_driver_manifest" \
+      "$product_out/vendor/lib64/hw/vulkan.nexus.so" \
+      "$product_out/vendor/lib64/libdxg.so" \
+      "$product_out/vendor/lib64/libigc.so" \
+      "$product_out/vendor/lib64/libigdgmm64.so" \
+      "$product_out/vendor/lib64/libigdgmm2A_64.so" \
+      "$product_out/vendor/lib64/libigdgmmstagingA_64.so"; do
+    [[ -f "$required" ]] || {
+      echo "Required E1 GPU-P artifact is missing: $required" >&2
+      exit 1
+    }
+  done
+  grep -qx "dxgkrnl_commit=973583ffa754d182305783311dfd0635c68f53a5" \
+    "$aosp_root/vendor/wsa/wsa_hyperv_x86_64/kernel/manifest.txt" || {
+    echo "The packaged kernel does not contain the pinned dxgkrnl build" >&2
+    exit 1
+  }
+fi
 
 for required in \
     "$product_out/kernel" \
@@ -494,6 +526,10 @@ cp -- "$work_dir/initramfs.cpio" "$output_dir/initramfs.cpio"
 cp -- "$product_out/kernel" "$output_dir/vmlinuz"
 cp -- "$aosp_root/vendor/wsa/wsa_hyperv_x86_64/kernel/manifest.txt" \
   "$output_dir/kernel-manifest.txt"
+rm -f -- "$output_dir/gpu-driver-manifest.txt"
+if [[ "$gpu_p" == 1 ]]; then
+  cp -- "$gpu_driver_manifest" "$output_dir/gpu-driver-manifest.txt"
+fi
 
 {
   echo "product=aosp_hyperv_x86_64-cp4a-$build_type"
@@ -501,6 +537,7 @@ cp -- "$aosp_root/vendor/wsa/wsa_hyperv_x86_64/kernel/manifest.txt" \
   echo "data_vhdx=$data_vhdx"
   echo "include_dev_tools=$include_dev_tools"
   echo "include_test_apks=$include_test_apks"
+  echo "gpu_p=$gpu_p"
   echo "kernel_cmdline=$kernel_cmdline"
   echo "system_sha256=$(sha256sum "$product_out/system.img" | cut -d' ' -f1)"
   echo "vendor_sha256=$(sha256sum "$product_out/vendor.img" | cut -d' ' -f1)"
@@ -530,6 +567,9 @@ cp -- "$aosp_root/vendor/wsa/wsa_hyperv_x86_64/kernel/manifest.txt" \
       apks/WsaNativeProbe.apk
       apks/WsaWebViewProbe.apk
     )
+  fi
+  if [[ "$gpu_p" == 1 ]]; then
+    sha_inputs+=(gpu-driver-manifest.txt kernel-manifest.txt)
   fi
   sha256sum "${sha_inputs[@]}" >SHA256SUMS
 )
