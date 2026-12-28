@@ -1,59 +1,60 @@
-# 实施计划
+# 实施计划（WHP + crosvm + gfxstream 跨进程零拷贝路线）
 
-按依赖顺序执行。任务框仅在 [对应验收](verification.md) 已通过、证据已写入 [交接记录](status.md) 后勾选。
+按依赖顺序执行。任务框仅在 [对应验收](verification.md) 已于真实目标平台通过、证据已写入 [交接记录](status.md) 后勾选。
 
-## A. 可重复构建与 Android 对照
+> **架构演进说明（2026-12-29）：** 早期 Hyper-V Gen 2（H.264 软编 + 硬件解码）路线已完成 A1–D1 全部验收，里程碑归档在 Git 标签 `milestone/hyperv-gen2-d1-pass`（`a6848e2`），作为后续性能与兼容性对照基线。因 Hyper-V GPU-P 缺少普通宿主进程可用的跨 VM 共享显存导入 ABI（原 E1/E2 阻塞），经用户确认，项目于 PoC 1–4 全部实测通过后全面切换为 **Windows 11 x64 Hyper-V WHP（`WinHvPlatform.dll`）+ `crosvm` + `virtio-gpu / gfxstream` → 跨进程 Win32 NT Handle + Fence 零拷贝 WinUI 3 `SwapChainPanel`** 路线，终点为下方 **新 E1**。
 
-- [x] **A1：准备环境、固定源码。** WSL、KVM、Hyper-V、`android-17.0.0_r2` 同步及 revision manifest 已通过；构建选择为 `aosp_cf_x86_64_only_phone-cp4a-userdebug`。证据见 [交接记录](status.md#a1--2026-12-23--通过)。
-- [x] **A2：自编 Cuttlefish 和窗口行为探针。** `aosp_cf_x86_64_only_phone-cp4a-userdebug` 严格构建、Cuttlefish 启动、双显示器独立 task、真实配置回调、输入隔离、锁竖屏、纯 DEX、x86_64 JNI 与 WebView 均已通过；官方 host package 混合启动流程由仓库脚本固化。证据见 [交接记录](status.md#a2--2026-12-24--通过)。
+## 历史基线归档（Hyper-V Gen 2，只读对照）
 
-A2 已提供 [测试夹具](../aosp-overlays/wsa-tests/README.md)。未裁剪的全量 AOSP 模块图在 30 GiB WSL 中无法完成分析，因此 A2 与 B2 的已验证构建都先运行 `tools/prune-aosp-for-runtime.sh`，添加可逆的 `.find-ignore`，排除 CTS、平台测试、测试目录和汽车专用构建配置；Android 运行时、Framework 与虚拟设备生产代码保持不变。执行脚本的 `--unprune` 可恢复全量扫描。
+| 阶段 | 状态 | 说明与对照指标 |
+|---|---|---|
+| Gen2 A1–D1 | 已归档（`milestone/hyperv-gen2-d1-pass`） | Hyper-V Gen 2 + H.264 + 管理员 `AF_HYPERV`；C2 基线 30.9 fps / P95 27.194 ms，C3 双窗 29.1–31.0 fps / P95 10.6–45.5 ms，D1 `user` 无 ADB 通过。详见 [交接记录](status.md)。 |
+| WHP PoC 1–4 | **通过（2026-12-29）** | 普通用户（Medium Integrity）启动 Android 17（暖启动 12.5–16.1 s）、SELinux `Enforcing`、真实 Intel Arc 140V Vulkan 1.4 / ANGLE GLES 3.2（零 SwiftShader）、跨进程零拷贝 WinUI 3 `SwapChainPanel`（60 Hz 60.09 fps / P50 0.36 ms；120 Hz 118.51 fps / P50 0.33 ms / P95 0.46 ms，零 H.264、零 CPU 拷贝、零 TDR）、`libslirp` NAT HTTP 200/301、非管理员 `AF_VSOCK` / `virtio-console` Named Pipe。 |
 
-### 环境准备
+---
 
-宿主前提、依赖安装、源码同步、源码树准备及各任务的构建与验收命令，按顺序写在 [复现手册](reproduce.md)。新环境从该手册第 0 节开始；完成第 3 节后，`tools/verify-aosp-tree.sh` 必须全部通过。
+## A. 可重复构建、Android 对照与 WHP 宿主运行时
 
-仓库只维护项目自己的产品配置、AOSP 补丁脚本、镜像工具、宿主代码和测试夹具；AOSP 源码在独立构建目录同步，并以 [锁定 manifest](../manifests/android-17.0.0_r2.lock.xml) 核对。
+- [x] **A1：准备环境、固定源码。** WSL、KVM、Windows Hyper-V/WHP、`android-17.0.0_r2` 同步及 revision manifest 已通过；直接沿用。证据见 [交接记录](status.md#a1--2026-12-23--通过)。
+- [x] **A2：自编 Cuttlefish 和窗口行为探针。** `aosp_cf_x86_64_only_phone-cp4a-userdebug` 严格构建、Cuttlefish 对照与三类探针 APK 已通过；直接沿用。证据见 [交接记录](status.md#a2--2026-12-24--通过)。
+- [ ] **A3：可复现的 Windows WHP 宿主运行时构建（`crosvm.exe` + `gfxstream_backend.dll` + `libslirp-0.dll`）。** 在仓库 `tools/` 中固化从 AOSP 17 锁定 commit（`external/crosvm`、`external/minijail`、`hardware/google/gfxstream`）导出源码、应用最小补丁并构建 Windows x64 原生二进制的脚本：
+  - 固化补丁：`crosvm` Windows `device_virtio_net` vhost-user `workers[idx]` 空队列修复、多 scanout 路由辅助；`gfxstream` Windows `clang-cl` 编译兼容、Win32 外部时间线信号量扩展启用与 `WsaZeroCopySink`（按 `displayId` 导出跨进程 D3D11 NT Handle + `D3D12_FENCE` 时间线同步，环境变量门控）；
+  - 锁定工具链与第三方校验（`protoc`、`libslirp-0.dll` SHA-256），产物输出到仓库外目录并生成 `SHA256SUMS`，确保不污染 `~/aosp/src`（`verify-aosp-tree.sh` 必须通过）。依赖：A1。验收：A3。
 
-## B. Hyper-V 启动与 APK 基线
+A2 已提供 [测试夹具](../aosp-overlays/wsa-tests/README.md)。未裁剪的全量 AOSP 模块图在 30 GiB WSL 中无法完成分析，因此构建前均运行 `tools/prune-aosp-for-runtime.sh` 添加可逆的 `.find-ignore`，`--unprune` 可恢复全量扫描。
 
-- [x] **B1：UEFI 到早期用户空间。** 专用 `WsaHyperVB1` Gen 2 VM、COM1 串口、GRUB UEFI、Hyper-V 内核、VMBus、静态 PID 1 和 system/data 双 VHDX 已通过；仅该开发 VM 关闭 Secure Boot，宿主安全配置未修改。证据见 [交接记录](status.md#b1--2026-12-24--通过)。
-- [x] **B2：启动自编 AOSP。** 定义产品及镜像打包流程；接通 system、vendor 和独立 userdata，完成必要 HAL、VINTF、init、SELinux 和虚拟网卡配置。达到 `sys.boot_completed=1` 后，用开发通道安装并运行测试 APK；重启并验证数据。依赖：A2、B1。验收：B2。
-  - 结果：Hyper-V Gen 2、双 VHDX、UEFI、AOSP Hyper-V 内核、系统分区、SELinux Enforcing、ADB、DEX HTTP、x86_64 JNI、WebView 和 reboot 后数据增长已实际通过；最终摘要为 `result=PASS`。
-  - 必须保留的产品决策：独立 metadata/misc/FRP 分区、system DMA-BUF heap、VKMS `card0` 的 Hyper-V 专用 `gpu_device` 标签、CuttlefishService/Cuttlefish Bluetooth 排除。详细根因与命令见 [交接记录](status.md#b2--2026-12-25--通过)。
-  - 网络验收端点必须随主机路由变化；HNS 禁止 guest 直接连宿主地址，默认探针改走宿主物理默认网关下一跳，`probe-hyperv-b2.ps1 -NetworkProbeUrl` 可显式覆盖。
+## B. WHP 启动、硬件 GPU 与 APK 基线
 
-## C. 宿主桥与独立窗口
+- [ ] **B1：WHP 直接内核引导到早期用户空间与双盘探测。** 不依赖 U-Boot/GRUB 或管理员权限，在 Windows 11 x64 以 **Medium Integrity 普通用户令牌**启动 `crosvm --hypervisor whpx`，验证直接内核 + initramfs 启动到早期用户空间、`virtio-console` 诊断、以及独立 `system` + `userdata` 双 VirtIO 原始稀疏 GPT 盘识别。依赖：A3。验收：B1。
+- [ ] **B2：WHP 专用 AOSP 产品（`aosp_whp_x86_64`）与硬件 GPU 基线。** 在 `aosp-overlays/wsa_whp_x86_64/` 定义干净的 WHP 产品（保留 Cuttlefish 原样，通过 `verify-aosp-tree.sh`）：
+  - 复用官方 AOSP 17 GKI `6.18.32` 内核与 VirtIO/minigbm/ranchu HWC3/vulkan.ranchu/ANGLE 硬件图形栈，彻底剥离 Cuttlefish 宿主守护依赖 HAL（`CuttlefishService`、`lights-cuttlefish`、`oemlock`、`sensors-multihal`、`threadnetwork`、`bt_hci`、`rild` 等），配置 `eth0` 自动适配 `libslirp` DHCP/NAT 与 `ro.lockscreen.disable.default=true`；
+  - 排查并修复 `WsaNativeProbe` 在同进程先初始化 ANGLE 后查询 `VK_ANDROID_external_memory_android_hardware_buffer` 的扩展暴露问题，确保 Direct Vulkan + AHB + GLES ANGLE 均走 Intel Arc 140V 硬件路径且零 SwiftShader；
+  - 以**非管理员**运行双盘（`os.img` + 独立 `userdata.img`），验收 `sys.boot_completed=1`、SELinux `Enforcing`、`slirp` HTTP 200、DEX/x86_64 JNI/WebView、真实硬件 Vulkan/GLES 与关机重启数据持久化（`1 -> 2`）。依赖：A2、B1。验收：B2。
 
-- [x] **C1：控制通道。** Hyper-V Socket 传输（无需注册表登记、仅管理员、无人监听时超时、EOF 语义）已实测；平台签名的来宾代理 `WsaBridge` 与宿主 `wsa-hostctl` 按 [宿主桥协议](protocol.md) 实现握手、安装、启动、关闭、会话接管和请求校验。冷启动验收 26/26 通过，Socket 阶段没有 ADB；B2 在新镜像上回归通过。证据见 [交接记录](status.md#c1--2026-12-25--通过)。
-  - 必须保留的产品决策：`wsa_bridge_app` 只带 `unconstrained_vsock_violators`（不授予 `connect`）；`ro.lockscreen.disable.default=true`；宿主连接需要管理员。
-- [x] **C2：单应用窗口。** 来宾在 `displayId=2` 创建私有可信虚拟显示器与 `MediaCodec` H.264 Surface；Windows 在 WinUI 3 `HWND` 中用 **C++/WinRT + `SwapChainPanel` + D3D11/DXGI + Media Foundation 硬件解码** 呈现。画面使用独立 `0x5754` 流，`SetFocus` 与按 display/UID 限定的键鼠输入已通过；单窗口还协商 v1.2，支持原生 resize/maximize/restore 和真实 Android geometry 代际。原固定尺寸 Hyper-V 验收为 30.9 fps、0% 丢帧、P95 27.194 ms，C1/B2 回归通过。证据见 [交接记录](status.md#c2--2026-12-26--通过)。
-  - 性能基线决定保留当前宿主呈现栈；没有证据要求改为 D3D12 或纯 Win32。首个 C2 验收 VM 使用 4 vCPU，软件编码器与硬件解码器的职责记录在 [架构](architecture.md)。
-- [x] **C3：双窗口与窗口生命周期。** v1.2、双 `WindowRuntime`、guest encoder/display 代际替换、真实 resize/DPI、最大化、无边框全屏、横竖布局、焦点和资源回收已在真实 Hyper-V 通过；6-vCPU 双窗热稳态为 29.1/29.6 fps、0 丢帧、P95 19.524/45.477 ms，同源码 B2/C1/C2 回归通过。依赖：C2。证据见 [交接记录](status.md#c3--2026-12-26--通过)。
+## C. 非管理员宿主桥与跨进程零拷贝多窗口
 
-## D. 发行前收敛
+- [ ] **C1：非管理员本地控制通道（协议 v2.0 / v1.4）。** 将 `WsaBridge`、`Wsa.Host.Bridge`、`wsa-hostctl` 与 [宿主桥协议](protocol.md) 同步迁移至 WHP 非管理员本地传输（来宾主动连接 `AF_VSOCK` `VMADDR_CID_HOST=2` 映射宿主 Named Pipe `\\.\pipe\<host-guid>\vsock-22355`，或独立命名管道方案），在**普通用户（Medium Integrity）**下跑通全部 26/26 无 ADB 控制验收（握手、安装、启动、关闭、会话接管、错误拒绝、重连）且 Bridge AVC 拒绝为 0，重跑 B2 回归。依赖：B2。验收：C1。
+- [ ] **C2：单应用窗口跨进程零拷贝 WinUI 3 呈现。** 重构 `host/src/wsa-c2-window` 与 `WsaBridge`：
+  - 彻底移除来宾 `MediaCodec` H.264 编码器、视频流 `0x5754` socket 和宿主 Media Foundation H.264 MFT；
+  - 改由 `crosvm` + `gfxstream` `WsaZeroCopySink` 通过 Win32 共享纹理 NT Handle + 双向 `ID3D11Fence` 时间线信号量直接将独立硬件显示器的 GPU 帧零拷贝同步到 WinUI 3 `SwapChainPanel`；
+  - 保留 PMv2 高 DPI、`CompositionScale` 逆矩阵、原生 resize/maximize/restore（真实改变 Android 显示几何与共享纹理代际，非拉伸像素）、按 `displayId`/UID 路由的键鼠输入、窗口关闭回收，以及 60/120 Hz 刷新率跟随。依赖：C1。验收：C2。
+- [ ] **C3：双窗口跨进程零拷贝与完整窗口生命周期。** 在同一 WHP VM 中为每个 WinUI 3 `WindowRuntime` 分配独立 `virtio-gpu` scanout / Android `displayId` 与独立共享纹理 NT Handle 环：
+  - 验证响应式窗口 + 锁竖屏窗口双窗并行，原生 resize、最大化、无边框全屏、最小化/恢复、横竖布局切换（锁竖屏不拉伸）、焦点与双窗输入严格隔离、单窗关闭不影响存活窗口、零资源泄漏；
+  - 同源码重跑 C1 与 B2 回归。依赖：C2。验收：C3。
 
-- [x] **D1：产品裁剪与发行检查。** Hyper-V 产品从 Cuttlefish phone 继承中显式移除未提供的 camera/fingerprint/NPU/传感器/Wi-Fi/telephony/虚拟设备等 HAL 与预装应用，并覆盖错误 hardware feature。发行 lunch 为 `aosp_hyperv_x86_64-cp4a-user`；`user` 包默认不含 host ADB 或 probe APK。真实 Hyper-V 已通过 no-ADB DEX/JNI/WebView、保留加密 userdata 的系统更新、C1 `26/26` 与双窗 C3；最终 clean release 包和 evidence 已生成。依赖：C3。验收：D1。
+## D. WHP 发行收敛
 
-## E. 后续图形加速
+- [ ] **D1：`aosp_whp_x86_64-cp4a-user` 发行构建与无 ADB 验收。** 发行目标 `user` 构建通过 release audit（`ro.debuggable=0`、无 `adbd` APEX / TCP 5555、`wsa_excluded_hardware.xml` 撤销未实现硬件 feature），在**普通用户（Medium Integrity）**下完成：
+  - 全程零 ADB 冷启动、DEX/x86_64 JNI/WebView、真实硬件 GPU 检查；
+  - 仅替换 OS 镜像分区（保留 `metadata` 与加密 `userdata`）后重启，验证 `run=1 -> 2` 与视觉 marker 切换；
+  - 同一 `user` 构建重跑无 ADB C1（26/26）与 C3 双窗口零拷贝全量回归。依赖：C3。验收：D1。
 
-GPU-P 不属于首版 D1 范围；D1 完成后再独立立项，避免破坏已经通过的 C3 兼容路径。
+## E. 高刷压测与端到端零拷贝审计（首版终点）
 
-- [ ] **E1：GPU-P Android 硬件渲染。** 为 Android 6.18 内核移植并审计 Microsoft WSL `dxgkrnl`/VMBus 依赖；由 Hyper-V 宿主分配 GPU-P adapter，并让对应 Mesa/Dozen 或厂商用户态驱动通过 `/dev/dxg` 使用 Windows GPU。依赖：D1。实现范围：
-  - Android 的 Gralloc、AHardwareBuffer、HWC、EGL/Vulkan 与 SurfaceFlinger 必须接入 GPU-P allocation，而不只是创建 `/dev/dxg` 节点；
-  - E1 仍可保留 C3 的 H.264 通道作兼容与对照，但必须证明真实 APK 的 GLES/Vulkan 渲染和 SurfaceFlinger 合成走宿主硬件 GPU，而不是 SwiftShader/软件合成；
-  - 同场景比较 C3 的来宾 CPU、帧率、P95、显存与稳定性，不能因硬件渲染回归输入、resize、窗口隔离或 SELinux。
-  - **2026-12-28 阻塞：** 私有 D3DKMT/Vulkan 路径已启用，但当前 Cros/Minigbm AHB fd 不是 dxg shared-resource fd；若无 DXG-aware Gralloc/mapper 或受支持的 DMA-BUF import ABI，Framework 层无法通过。
-  - **2026-12-29 选定方案 A：** 自研 DXG Gralloc。Allocator 通过 Nexus 导出 Vulkan 显存，Mapper 通过 `D3DKMTLock2` 提供 CPU 访问；同时补全 sync file 适配，并改用 ranchu HWC3 no-op 合成器。设计、阶段划分和退出条件见 [GPU-P 技术方案](gpu-p-design.md)。P0 可行性实验通过前，不写产品代码。
-- [ ] **E2：共享 Surface 零编解码呈现。** 在 E1 成功后，把来宾 GPU framebuffer/Surface 与 Windows D3D11/DXGI 直接桥接，最终从 C2/C3 主链路移除 `MediaCodec` H.264 编码、H.264 MFT 解码和视频帧 socket。依赖：E1。实现范围：
-  - 设计可撤销的跨 VM allocation handle、像素格式/stride 映射和 DMA-BUF/Fence 生命周期；宿主只能在来宾 GPU 绘制完成后读取共享资源；
-  - Windows 通过共享资源导入 D3D11 纹理并接入现有 SwapChain/HWND，不走 raw 像素整帧复制，也不退化成 CPU `memcpy`；
-  - 目标验收必须确认画面链路中没有 AVC/H.264 编码器或解码器、没有逐帧 MediaCodec/VM 视频流，并以同分辨率 C3 场景重跑双窗口、resize、全屏、输入、关闭和 B2/C1 回归。
-- [ ] **E3：GPU 原始帧直传，跟随显示器刷新率。** 在 E2 解除阻塞前执行。每个窗口的虚拟显示器由 SurfaceFlinger 在 GPU 上合成，WsaBridge 原生读取画面，并以 64×64 变化块经 `0x5754` 发送原始 RGBA，取代 H.264；宿主上传到 D3D11 纹理后，按窗口所在显示器的 vblank 呈现。依赖：E1。实现范围见 [GPU-P 技术方案](gpu-p-design.md#55-e3原始帧直传)：
-  - 协议 v1.4 增加 `refreshRateMilliHz`、`StreamHello.codecs`、`RawTiles` 和 `DisplayTiming`；来宾代理、宿主库和协议文档在同一提交中修改，并重跑 C1；
-  - 每个窗口的显示帧率等于所在显示器当前刷新率；窗口跨显示器移动或用户修改刷新率时，帧率随之改变。Android 主显示器刷新率取所有窗口刷新率的整数倍，并在 P5b 中与宿主 vblank 锁相；
-  - 这条链路仍会复制像素，因此不能宣称为 E2 的零拷贝。全动态大窗口受 hv_sock 带宽限制时，必须在验收结论中如实记录。
+- [ ] **E1：60/120 Hz 高刷与重度 3D 负载稳定性及零拷贝终审。** 在 `aosp_whp_x86_64`（开发与发行态）上执行最终性能、稳定性与安全审计：
+  - **高刷节奏与延迟**：60 Hz 与 120 Hz 全动态/3D 负载 10 秒热稳态测试（呈现新帧率 ≥ 98% 目标刷新率、GPU 交接 P95 延迟显著优于原 Gen 2 H.264 基线）；如实记录物理显示器刷新率状态（外接高刷屏待机时标注已测项与未测项）；
+  - **重度 3D 与多窗并发稳定**：持续 3D Vulkan/GLES 渲染 + 双窗高频并发 resize / 打开 / 关闭稳定性压测，验证显存无泄漏（VRAM 回归稳态）、零 TDR（`GetDeviceRemovedReason()==S_OK`）、零 RenderThread/gfxstream/crosvm 崩溃；
+  - **端到端零拷贝与安全审计**：进程模块与运行期审计确认零 AVC/H.264 编解码器（无 `mfplat`/`msmpeg2vdec`/`MediaCodec` AVC）、渲染主路径零 CPU 像素拷贝/回读、全程非管理员（Medium Integrity）、SELinux `Enforcing` 且 0 AVC 拒绝；
+  - 产出与历史 Hyper-V Gen 2 C3 基线（`milestone/hyperv-gen2-d1-pass`）的量化对比表，清理所有临时 VM 与磁盘镜像。依赖：D1。验收：E1。
 
-E1/E2/E3 只在真实 Hyper-V Gen 2 上判定；Cuttlefish 或仅出现 `/dev/dxg` 不能代替 GPU-P、Android Framework 集成或共享 Surface 的目标验证。若宿主闭源 GPU-P/用户态驱动接口无法满足共享资源导出，记录为阻塞，不把 H.264 编解码方案伪装成零拷贝。
-
-首版验收后，再单独排期音频、宿主文件选择、剪贴板和外设代理。若 B/C/E 阶段发现设备或窗口约束，先在当前层做最小探针并记录结论，不用增加功能掩盖问题。
+音频、剪贴板、宿主文件共享、ARM 转译、GMS 与蓝牙外设代理保持在首版 E1 范围之外。

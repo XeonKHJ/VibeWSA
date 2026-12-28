@@ -1,22 +1,20 @@
 # 交接记录
 
-**状态：A1、A2、B1、B2、C1、C2、C3、D1 已通过。**
+**状态：WHP 零拷贝 PoC 1–4 已通过（2026-12-29）；A1、A2 基线沿用；历史 Hyper-V Gen 2 A1–D1 里程碑已归档于 `milestone/hyperv-gen2-d1-pass`。**
 
-**下一项：E1 — GPU-P Android 硬件渲染（方案 A，从 P0 开始）。** D1 的 `user` 镜像已在真实 Hyper-V Gen 2 上通过无 ADB 冷启动、DEX/JNI/WebView、系统更新后的 userdata 持久化，以及 no-ADB C1/C3 回归；E1 已越过宿主 adapter、PCI/VMBus、`/dev/dxg` 和 Nexus Vulkan 初始化，但受限于当前 AHB/Gralloc fd ABI，不能标为通过。2026-12-29 选定自研 DXG Gralloc，后续由 E3 用原始帧直传取代 H.264，并让显示帧率跟随显示器刷新率；下一步执行 [GPU-P 技术方案](gpu-p-design.md#p0可行性验证决定是否继续方案-a) 的 P0.1–P0.8。
+**下一项：A3 — 可复现的 Windows WHP 宿主运行时构建脚本（`crosvm.exe` + `gfxstream_backend.dll` + `libslirp-0.dll`）。** 原 Hyper-V Gen 2 GPU-P 路线因跨 VM 共享显存导入 ABI 阻塞，经用户确认已切换至 **Windows 11 x64 Hyper-V WHP（`WinHvPlatform.dll`）+ `crosvm` + `virtio-gpu / gfxstream` → 跨进程 Win32 NT Handle + 时间线 Fence 零拷贝 WinUI 3 `SwapChainPanel`** 路线。PoC 1–4 全部在普通用户（Medium Integrity）下实测通过后，已修订 `AGENTS.md` 与 `docs/{architecture,implementation,verification,status}.md`，接下来按修订后的 WHP A3 → B1 → B2 → C1 → C2 → C3 → D1 → E1 顺序执行迁移与全量回归。
 
 | 项目 | 当前记录 |
 |---|---|
-| AOSP 源码 | WSL 的 `~/aosp/src`；`android-17.0.0_r2`；1,086 个项目；约 177 GiB |
+| AOSP 源码 | WSL 的 `~/aosp/src`；`android-17.0.0_r2`；1,086 个项目；约 177 GiB（未手工修改） |
 | 锁定 manifest | [android-17.0.0_r2.lock.xml](../manifests/android-17.0.0_r2.lock.xml)；SHA-256 `b8f54f6ecc2b72bbff2cc0a1295c6fd3763ea64aa267d46ffb926f32aaf09fee` |
-| Cuttlefish 构建选择 | `aosp_cf_x86_64_only_phone-cp4a-userdebug`；平台 17；Build ID `CP4A.261205.010`；安全补丁 `2026-12-05` |
+| Cuttlefish 对照 | `aosp_cf_x86_64_only_phone-cp4a-userdebug`；平台 17；Build ID `CP4A.261205.010`；安全补丁 `2026-12-05` |
 | WSL 2 构建环境 | Ubuntu 26.04 LTS x86_64；WSL 30 GiB RAM / 20 GiB swap；源码和输出均在 ext4；必需工具检查通过 |
-| Linux/KVM 对照环境 | 普通用户已加入 `kvm`；`/dev/kvm` 可读写 |
-| Windows 代理 | WSL 镜像网络；`http://localhost:1080` 能访问 AOSP 源码 |
-| Windows Hyper-V 宿主 | 已提升权限；`vmms` 运行。历史 `WsaHyperVB1`、`WsaHyperVB2` 和手动体验用 `WsaHyperVC1`/C2 VM 已清理；验收时从独立目录重新创建临时 VM |
-| C2 宿主呈现 | WinUI 3 Window + C++/WinRT + `SwapChainPanel` + D3D11/DXGI + Media Foundation 硬件 H.264 解码；最终冷启动实测 30.9 fps、0% 丢帧、P95 27.194 ms |
-| 验收结果 | A1、A2、B1、B2、C1、C2、C3、D1 通过 |
-| 复现 | 按 [复现手册](reproduce.md) 执行；源码树由 `tools/verify-aosp-tree.sh` 校验，C1/C2/C3 分别见第 7/8/9 节 |
-| 已知阻塞 | E1：Cros/Minigbm AHB fd 不是 dxg resource fd；Nexus 对 `D3DKMT_QUERYRESOURCEINFOFROMNTHANDLE` 使用 Android native handle fd，当前 `dxgkrnl` 返回 EINVAL，随后 Nexus/RenderThread SIGSEGV。E2：缺少普通宿主进程可用的 allocation/fence import ABI。测试 VM 已清理 |
+| Windows WHP 宿主 | Windows 11 x64；`HypervisorPlatform=Enabled`（`WHvGetCapability(HypervisorPresent)=1`）；GPU `Intel(R) Arc(TM) 140V GPU (16GB)` 驱动 `32.0.101.8991` / Vulkan `1.4.356`；Rust `1.88.0`、LLVM `23.1.7`（`clang-cl`）、VS 18 Community（MSVC `14.51.36231`）、Vulkan SDK `1.4.370.0`、Windows SDK `10.0.28000.0`、.NET 10 |
+| WHP PoC 1–4 实测 | **全部通过（2026-12-29，普通用户 Medium Integrity）**：冷启动 109.1 s / 暖启动 12.5–16.1 s、SELinux `Enforcing`、真实 Intel Arc 140V Vulkan 1.4 / ANGLE GLES 3.2（零 SwiftShader）、跨进程零拷贝 WinUI 3（60 Hz `60.09 fps / P50 0.36 ms`；120 Hz **`118.51 fps / P50 0.33 ms / P95 0.46 ms`**，零 H.264、零 CPU 拷贝、零 TDR）、`libslirp` HTTP 200/301、非管理员 `AF_VSOCK` / `virtio-console` Named Pipe |
+| 历史 Gen 2 基线 | Git 标签 `milestone/hyperv-gen2-d1-pass`（`a6848e2`）：Gen 2 H.264 C2 `30.9 fps / P95 27.194 ms`，C3 双窗 `29.1–31.0 fps / P95 10.6–45.5 ms`，D1 `user` 无 ADB PASS |
+| 验收进度（WHP 路线） | A1、A2、WHP PoC 1–4 通过；A3、B1、B2、C1、C2、C3、D1、E1 待执行 |
+| 已知待解决项 | 1) `WsaNativeProbe` 在同进程后于 ANGLE 创建 `VkInstance` 时未枚举出 `VK_ANDROID_external_memory_android_hardware_buffer`（先于 ANGLE 创建时成功），须在 B2 根治；2) 夜间验收时外接 4K@120Hz 屏（`DELL S3225QC`）处于待机 `Status=Unknown`，因此 60.02/75.03 Hz 为真实 DWM vblank 锁相、120 Hz 为来宾 120 Hz VSync + 无锁零拷贝吞吐，物理 120 Hz DWM 锁相待外接屏唤醒后于 E1 复验 |
 
 ### A1 — 2026-12-23 — 通过
 
@@ -228,6 +226,41 @@
 - **阻塞点：** Cros/Minigbm 为 AHardwareBuffer 生成的 native handle fd 在 `D3DKMT_QUERYRESOURCEINFOFROMNTHANDLE` (`0xc0284741`) 被 `dxgkrnl` 当作 DXG resource fd；kernel 报 `invalid fd`/EINVAL。Nexus 随后在 Launcher、Settings、SystemUI 和 system_server `RenderThread` 中 SIGSEGV（PC 位于 `vulkan.nexus.so`），ADB streamed install 收到 package Binder broken pipe。仅 private Vulkan image 能绕过 AHB，但不能代替 Gralloc/HWC/SurfaceFlinger 验收。
 - **结论：** E1 保持 **未验证/阻塞**。当前可用的 Intel CAB 只有 Vulkan/IGC/GMM，没有将 Android Gralloc native handle 变成 DXG resource fd 的 Gralloc/mapper 或受支持的 DMA-BUF import ABI；不能删 Framework 服务、关闭 SELinux，也不能把 private Vulkan clear 或 H.264 路径伪装为 E1。
 - **证据：** `C:\ProgramData\WsaHyperV\E1\serial.log`、`e1-acceptance-7-mmio.log`、`e1-acceptance-6-pci.log`；WSL 日志为 `~/aosp/logs/e1-{package-targets-build2,package-no-pastel,kernel-pci-script,verify-aosp-tree}.log`。失败 VM 已清理；E1 VHDX 已按冷启动验收要求重新打包，未把已启动镜像标成通过。
-- **下一步：** 取得或实现具有明确 ABI 的 DXG-aware Gralloc/AHardwareBuffer mapper；只有该层把 guest AHB fd 映射为 dxg resource/sync 后，才重跑 `probe-hyperv-e1.ps1`。E2 仍被保留的 `D3DKMTShareObjectWithHost` process-handle 契约阻塞。
+- **下一步：** 取得或实现具有明确 ABI 的 DXG-aware Gralloc/AHardwareBuffer mapper；只有该层把 guest AHB fd 映射为 dxg resource/sync 后，才重跑 `probe-hyperv-e1.ps1`。E2 仍被保留的 `D3DKMTShareObjectWithHost` process-handle 契约阻塞。（注：2026-12-29 经用户批准放弃 GPU-P 路线，转为下方 WHP + `crosvm` + `gfxstream` 跨进程零拷贝路线。）
+
+### WHP 零拷贝 PoC 1–4 — 2026-12-29 — 通过
+
+目标：在不改动仓库源码或 `~/aosp/src` 的前提下，于外部目录 `C:\wsa-whp-poc` 验证 Windows 11 x64 WHP（`crosvm --hypervisor whpx`）+ `gfxstream` + 跨进程零拷贝 WinUI 3 `SwapChainPanel` + 非管理员网络/控制通道 4 项核心风险，作为修订项目文档与重订 A–E1 计划的门控。
+
+- **宿主与构建环境（Windows 11 x64 原生）：**
+  - WHP 探针确认 `HypervisorPlatform=Enabled`、`WinHvPlatform.dll!WHvGetCapability(HypervisorPresent) hr=0x00000000, present=1`。
+  - GPU：`Intel(R) Arc(TM) 140V GPU (16GB)`，驱动 `32.0.101.8991`，Vulkan `1.4.356`，支持 `VK_KHR_external_memory_win32`、`VK_KHR_external_semaphore_win32`、`VK_KHR_timeline_semaphore`。
+  - 工具链：Rust `1.88.0`（`x86_64-pc-windows-msvc`）、LLVM `23.1.7`（`clang-cl`）、VS 18 Community（MSVC `14.51.36231`、CMake/Ninja）、Vulkan SDK `1.4.370.0`、`protoc 3.21.12`（SHA-256 `71852A30CF62975358EDFCBBFF93086E8857A079C8E4D6904881AA968D65C7F9`）。
+  - 从 AOSP 17 锁定仓库 `git archive` 导出 `external/crosvm`（`bf4364a7e`）、`external/minijail` 与 `hardware/google/gfxstream`（`84e90689`），独立构建出 Windows 原生 `gfxstream_backend.dll`（5.78 MB）、`crosvm.exe`（9.2 MB，特性 `all-msvc64,whpx,gfxstream,gfxstream_display`）与 `libslirp-0.dll`（3.58 MB）。
+  - 关键上游修复：1) 修复 Windows `crosvm` `devices/device_virtio_net/src/vhost_user/sys/windows.rs:165` 对 `[Option<...>; 3]` 仅判 `.is_some()` 导致空队列崩溃（`0xe0000097`），改为 `.and_then(|w| w.as_ref()).is_some()`；2) `gfxstream` 开启 Win32 外部时间线信号量扩展并新增环境变量门控的 `WsaZeroCopySink`（`display_vk.cpp` / `wsa_zerocopy_sink.{h,cpp}`）。
+- **PoC-1（非管理员 WHP 启动 + SELinux Enforcing）— 通过：**
+  - **[Windows 普通用户]** 通过 `run_as_medium.py`（`SaferComputeTokenFromLevel(SAFER_LEVELID_NORMALUSER)` + `TokenIntegrityLevel = S-1-16-8192`）将宿主管理器、`poc3-winui3.exe` 与 `crosvm.exe` 全部降至 **Medium Integrity**（`whoami /groups` 确认 `Mandatory Label\Medium Mandatory Level`、`BUILTIN\Administrators = Group used for deny only`）。
+  - `crosvm.exe run-mp --hypervisor whpx` 直接引导 AOSP 17 GKI `6.18.32-android17-5` 内核 + 附带 `#BOOTCONFIG\n` 的 `initrd.img`（跳过 U-Boot），固定 VirtIO-blk PCI 地址（`00:01.0`/`00:02.0`）。
+  - 首次冷启动 109.1 s、关机后暖启动 **12.5–16.1 s** 到达 `sys.boot_completed=1`（`BC=1`），`getenforce=Enforcing`，`sync; reboot -p` 干净关机（`rc=0`），加密 FBE `userdata`（AES-256-XTS/HCTR2 + `keymint.rust_nonsecure`）跨重启持久化通过。
+- **PoC-2（真实宿主硬件 GPU 渲染，零 SwiftShader）— 通过：**
+  - 宿主 `gfxstream_backend.dll`：`GuestVulkanOnly: enabled`、`useVulkanComposition: true`、`Graphics Adapter Intel(R) Arc(TM) 140V GPU (16GB)`、`Vulkan 1.4.370, 101.8991`。
+  - 来宾 `dumpsys SurfaceFlinger`：`GLES: Google Inc. (Intel), ANGLE (Intel, Vulkan 1.4.356 (Virtio-GPU GFXStream (Intel(R) Arc(TM) 140V GPU (16GB)) (0x000064A0)), gfxstream (Intel Corporation)-26.2.99), OpenGL ES 3.2`，`ranchu HWC3`，60/75/120 Hz 均报 `HWC missed frame count: 0`。
+  - `/proc/$(pidof surfaceflinger)/maps` 与 `/proc/$(pidof org.wsa.probe.nativeprobe)/maps` 均仅加载 `vulkan.ranchu.so`、`libEGL_angle.so`、`libGLESv2_angle.so`、`mapper.minigbm.so`、`libminigbm_gralloc.so`，**零 SwiftShader / llvmpipe / pastel**。
+  - `WsaNativeProbe` 在硬件 GPU 上冷启动（551–660 ms）并实测渲染蓝色 `GLSurfaceView` 与 `egl-ok renderer=ANGLE (Intel, Vulkan 1.4.356 (Virtio-GPU GFXStream (Intel(R) Arc(TM) 140V GPU (16GB)) ...)) OpenGL ES 3.2`。
+  - *发现待解问题*：`WsaNativeProbe` 若在同进程中早于 ANGLE 创建 `VkInstance`，`main_stdout.log` 显示 `VkDevice` 创建成功；若晚于 ANGLE 创建，则 `vkEnumerateDeviceExtensionProperties` 未返回 `VK_ANDROID_external_memory_android_hardware_buffer`（`supported=0`）。已列为 B2 必解项。
+- **PoC-3（跨进程真零拷贝进入独立 WinUI 3 `SwapChainPanel`）— 通过：**
+  - 微探针 `poc3_interop_probe.exe` 开启 `VK_LAYER_KHRONOS_validation` 零报错验证 Intel Arc 140V 原生支持 `VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT`（`B8G8R8A8_UNORM`）与 `VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT` 双向时间线信号量（像素校验 `EXACT_MATCH`）。
+  - 独立 WinUI 3 进程 `poc3-winui3.exe`（Medium Integrity，不链接 `mfplat`/`mfcore`）为 `crosvm.exe` 进程通过 `DuplicateHandle` 交付 3 块共享 `ID3D11Texture2D` 与 2 个共享 `ID3D11Fence` 的私有未命名 NT Handle（`nt_handles=3+2`）；修复了邮箱跳帧导致的跨 GPU 时间线信号量死锁（跳帧时在等待 `vkDoneFence` 前单调递增释放 `d3dDoneFence`）。
+  - 实测结果（`crosvm` 原生窗口 `hidden=true`，仅独立 WinUI 3 `SwapChainPanel` 呈现，实拍验证锁屏、Settings、壁纸与 `WsaNativeProbe` 清晰画面）：
+    - **60 Hz**（`SurfaceFlinger 60.00 Hz`）：`received=128 presented=128`（0% 丢帧），`present_fps=60.09`，**P50 = 0.36 ms**，`non_black=777600/777600`。
+    - **120 Hz**（`SurfaceFlinger 120.00 Hz`，Settings 持续滚动）：`received=1396 presented=1392`（99.71% 送达），**`present_fps=118.51`（98.8% of 120 Hz）**，**P50 = 0.33 ms / P95 = 0.46 ms**，`non_black=777315/777600`。
+    - **零拷贝与无编解码审计**：所有运行均报 `mf_codec_loaded=false`、`zero_copy_nt_handle=true`、`cpu_pixel_copy_bytes=0`、`device_removed_hr=0x00000000`（零 TDR）。
+    - *物理屏刷新率诚实披露*：外接 4K@120Hz 显示器（`DELL S3225QC`）测试时处于待机/未连接（`Status=Unknown`），Windows 活动回退模式仅支持至 `1280x1024@75Hz`；因此 60.02 Hz 与 75.03 Hz 验证了真实 DWM vblank 切换与锁相，120 Hz 验证了 Android 120.00 Hz VSync → `gfxstream` → 独立 WinUI 3 `SwapChainPanel` 的全链路 118.51 FPS 零拷贝吞吐（`Present(0,0)`）；物理 120 Hz DWM vblank 锁相将在 E1 外接屏唤醒时复验或如实标注。
+- **PoC-4（`slirp` 用户态网络 + 非管理员本地控制通道）— 通过：**
+  - `libslirp` NAT（Medium Integrity）：来宾真实 `virtio_net` 接口配置 `10.0.2.15/24` 经网关 `10.0.2.2` 访问局域网路由器 `192.168.50.1:80` 返回 **`HTTP/1.0 200 OK`**，访问公网 `1.1.1.1:80` 返回 **`HTTP/1.1 301 Moved Permanently`（Cloudflare）**。
+  - `virtio-console` Named Pipe（`/dev/hvc20` ↔ `\\.\pipe\WsaPocCtrlChannel`）：双向收发 `GUEST_PING_WSA` ↔ `HOST_PONG:GUEST_PING_WSA` 通过。
+  - **`AF_VSOCK` 映射 Windows Named Pipe**（`crosvm --host-guid <GUID> --vsock cid=3`，来宾主动拨 `VMADDR_CID_HOST=2` 端口 `22355` ↔ 宿主 `\\.\pipe\<GUID>\vsock-22355`）：普通用户令牌下成功连通并收到 `b'GUEST_VSOCK_PING'`，无需管理员权限。
+- **证据位置（仓库外 `C:\wsa-whp-poc\`，不提交仓库）：** `logs\60hz\`、`logs\final\60hz\`、`logs\poc23_final\scroll_120hz\{winui3.log,poc3_scroll_120hz.png}`、`logs\poc2_native_shot\{winui3.log,main_stdout.log,poc2_native_probe_winui3.png}`。
+- **下一步：** A3 — 将 `crosvm.exe`、`gfxstream_backend.dll`（含 `WsaZeroCopySink`）和 `libslirp-0.dll` 的 Windows 原生构建与补丁沉淀为仓库内可复现脚本。
 
 后续按任务追加简短记录：`任务 ID — 日期 — 通过/失败/未验证`，并附实际命令、证据位置、阻塞和下一步。不要把计划中的操作写成已执行。
