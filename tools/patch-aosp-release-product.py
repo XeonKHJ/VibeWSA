@@ -27,7 +27,7 @@ def replace(relative: str, original: str, patched: str) -> None:
 replace(
     "device/google/cuttlefish/vsoc_x86_64_only/phone/aosp_cf.mk",
     "$(call inherit-product, $(SRC_TARGET_DIR)/product/telephony_system_ext.mk)\n",
-    """ifneq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+    """ifeq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
 $(call inherit-product, $(SRC_TARGET_DIR)/product/telephony_system_ext.mk)
 endif
 """,
@@ -40,7 +40,7 @@ $(call inherit-product, packages/modules/Virtualization/apex/product_packages.mk
 # AiSeal feature
 $(call inherit-product, device/google/cuttlefish/shared/aiseal/device_vendor.mk)
 """,
-    """ifneq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+    """ifeq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
 # Nested virtualization support
 $(call inherit-product, packages/modules/Virtualization/apex/product_packages.mk)
 
@@ -52,7 +52,7 @@ endif
 replace(
     "build/make/target/product/generic_system.mk",
     "$(call inherit-product, $(SRC_TARGET_DIR)/product/telephony_system.mk)\n",
-    """ifneq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+    """ifeq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
 $(call inherit-product, $(SRC_TARGET_DIR)/product/telephony_system.mk)
 endif
 """,
@@ -72,7 +72,7 @@ PRODUCT_PACKAGES += \\
     Tag \\
 """,
     """# Shared java libs
-ifneq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+ifeq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
 PRODUCT_PACKAGES += \\
     com.android.nfc_extras
 endif
@@ -83,7 +83,7 @@ PRODUCT_PACKAGES += \\
     PartnerBookmarksProvider \\
     preinstalled-packages-platform-generic-system.xml
 
-ifneq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+ifeq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
 PRODUCT_PACKAGES += \\
     Stk \\
     Tag
@@ -93,7 +93,7 @@ endif
 replace(
     "build/make/target/product/aosp_product.mk",
     "$(call inherit-product, $(SRC_TARGET_DIR)/product/telephony_product.mk)\n",
-    """ifneq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+    """ifeq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
 $(call inherit-product, $(SRC_TARGET_DIR)/product/telephony_product.mk)
 endif
 """,
@@ -107,7 +107,7 @@ PRODUCT_COPY_FILES += \\
 """,
     """# Telephony:
 #   Provide a APN configuration to GSI product
-ifneq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+ifeq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
 PRODUCT_COPY_FILES += \\
     device/sample/etc/apns-full-conf.xml:$(TARGET_COPY_OUT_PRODUCT)/etc/apns-conf.xml
 endif
@@ -119,7 +119,7 @@ replace(
     """    SettingsIntelligence \\
     frameworks-base-overlays
 
-ifeq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+ifneq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
 PRODUCT_PACKAGES := $(filter-out Camera2,$(PRODUCT_PACKAGES))
 endif
 
@@ -133,12 +133,12 @@ replace(
 endif
 """,
     """ifeq ($(RELEASE_PACKAGE_COMPUTER_CONTROL),true)
-  ifneq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+  ifeq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
   PRODUCT_PACKAGES += VirtualDeviceManager
   endif
 endif
 
-ifeq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+ifneq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
 PRODUCT_PACKAGES := $(filter-out CompanionDeviceManager,$(PRODUCT_PACKAGES))
 endif
 """,
@@ -151,7 +151,7 @@ replace(
 """,
     """PRODUCT_PACKAGES += framework-audio_effects.xml
 
-ifeq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+ifneq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
 PRODUCT_PACKAGES := $(filter-out \\
     BluetoothMidiService \\
     CameraExtensionsProxy \\
@@ -191,7 +191,7 @@ replace(
 """,
     """    preinstalled-packages-base-product.xml \\
 
-ifeq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+ifneq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
 PRODUCT_PACKAGES := $(filter-out \
     com.android.hardware.biometrics.fingerprint.virtual, \
     $(PRODUCT_PACKAGES))
@@ -216,7 +216,7 @@ ifeq ($(RELEASE_CROSS_DEVICE_SYNC),true)
     wifi.rc \\
     wm \\
 
-ifeq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+ifneq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
 ifeq ($(TARGET_BUILD_VARIANT),user)
 PRODUCT_PACKAGES := $(filter-out \\
     CtsShimPrebuilt \\
@@ -244,7 +244,7 @@ endif
     PRODUCT_PACKAGES += \\
         omapi
 else
-    ifneq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+    ifeq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
     PRODUCT_PACKAGES += \\
         SecureElement
     endif
@@ -260,7 +260,7 @@ replace(
 endif
 """,
     """ifneq (,$(RELEASE_AISEAL_FRAMEWORK))
-ifneq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+ifeq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
     PRODUCT_PACKAGES += \\
         aisealhostservice \\
         AppSearchAiSealConfig
@@ -273,7 +273,7 @@ replace(
     "    watchdogd.recovery \\\n",
     """    watchdogd.recovery \\
 
-ifeq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+ifneq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
 ifeq ($(TARGET_BUILD_VARIANT),user)
 PRODUCT_PACKAGES := $(filter-out adbd.recovery,$(PRODUCT_PACKAGES))
 endif
@@ -296,7 +296,7 @@ $(call inherit-product, device/google/cuttlefish/shared/swiftshader/device_vendo
 $(call inherit-product, device/google/cuttlefish/shared/telephony/device_vendor.mk)
 $(call inherit-product, device/google/cuttlefish/shared/sensors/device_vendor.mk)
 """,
-    """ifneq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+    """ifeq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
 $(call inherit-product, device/google/cuttlefish/shared/biometrics_face/device_vendor.mk)
 $(call inherit-product, device/google/cuttlefish/shared/biometrics_fingerprint/device_vendor.mk)
 $(call inherit-product, device/google/cuttlefish/shared/bluetooth/device_vendor.mk)
@@ -310,7 +310,9 @@ $(call inherit-product, device/google/cuttlefish/shared/telephony/device_vendor.
 $(call inherit-product, device/google/cuttlefish/shared/sensors/device_vendor.mk)
 endif
 $(call inherit-product, device/google/cuttlefish/shared/graphics/device_vendor.mk)
+ifneq ($(TARGET_PRODUCT),aosp_whp_x86_64)
 $(call inherit-product, device/google/cuttlefish/shared/swiftshader/device_vendor.mk)
+endif
 """,
 )
 replace(
@@ -320,7 +322,7 @@ $(call inherit-product, device/google/cuttlefish/shared/camera/device_vendor.mk)
 $(call inherit-product, device/google/cuttlefish/shared/camera/config/standard.mk)
 """,
     """# Loads the camera HAL and which set of cameras is required.
-ifneq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+ifeq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
 $(call inherit-product, device/google/cuttlefish/shared/camera/device_vendor.mk)
 $(call inherit-product, device/google/cuttlefish/shared/camera/config/standard.mk)
 endif
@@ -336,7 +338,7 @@ PRODUCT_PACKAGES += \\
 PRODUCT_PACKAGES += \\
     com.android.hardware.nfc
 """,
-    """ifneq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+    """ifeq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
 # MotionContext HAL
 PRODUCT_PACKAGES += \\
     android.hardware.motioncontext-service.default
@@ -353,7 +355,7 @@ replace(
 PRODUCT_BUILD_PVMFW_IMAGE := true
 """,
     """# Enable pvmfw partition for Cuttlefish phone targets
-ifneq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+ifeq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
 PRODUCT_BUILD_PVMFW_IMAGE := true
 endif
 """,
@@ -368,7 +370,7 @@ replace(
     """PRODUCT_PRODUCT_PROPERTIES += \\
     persist.sys.fuse.passthrough.enable=true
 
-ifneq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+ifeq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
 PRODUCT_PRODUCT_PROPERTIES += \\
     persist.adb.tcp.port=5555 \\
     ro.com.google.locationfeatures=1
@@ -902,7 +904,7 @@ LOCAL_CONTEXTHUB_PRODUCT_PACKAGE ?= \\
     com.android.hardware.contexthub
 PRODUCT_PACKAGES += $(LOCAL_CONTEXTHUB_PRODUCT_PACKAGE)
 """,
-    """ifneq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+    """ifeq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
 # Contexthub HAL
 LOCAL_CONTEXTHUB_PRODUCT_PACKAGE ?= \\
     com.android.hardware.contexthub
@@ -919,7 +921,7 @@ PRODUCT_PACKAGES += \\
   com.android.hardware.gatekeeper.nonsecure \\
 """,
     """# Gatekeeper
-ifneq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+ifeq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
 PRODUCT_PACKAGES += com.android.hardware.gatekeeper.cf_remote
 endif
 PRODUCT_PACKAGES += com.android.hardware.gatekeeper.nonsecure
@@ -933,7 +935,7 @@ replace(
 \tcom.android.hardware.keymint.rust_cf_guest_trusty_nonsecure \\
 """,
     """PRODUCT_PACKAGES += com.android.hardware.keymint.rust_nonsecure
-ifneq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+ifeq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
 PRODUCT_PACKAGES += \\
 \tcom.android.hardware.keymint.rust_cf_remote \\
 \tcom.android.hardware.keymint.rust_cf_guest_trusty_nonsecure
@@ -947,7 +949,7 @@ replace(
 PRODUCT_PACKAGES += \\
     com.android.hardware.tetheroffload
 """,
-    """ifneq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+    """ifeq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
 # Tetheroffload HAL
 PRODUCT_PACKAGES += \\
     com.android.hardware.tetheroffload
@@ -976,7 +978,7 @@ endif
     """# Cuttlefish user builds intentionally open adbd for emulator diagnostics.
 # Hyper-V release builds use the host bridge and keep this path closed.
 ifeq ($(TARGET_BUILD_VARIANT),user)
-ifneq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+ifeq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
 PRODUCT_PRODUCT_PROPERTIES += \\
     ro.adb.secure=0
 
@@ -1021,7 +1023,7 @@ PRODUCT_VENDOR_PROPERTIES += \\
     wlan.driver.status=ok
 """,
     """# Below is a list of properties we probably should get rid of.
-ifneq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+ifeq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
 PRODUCT_VENDOR_PROPERTIES += \\
     wlan.driver.status=ok
 endif
@@ -1049,7 +1051,7 @@ replace(
     frameworks/native/data/etc/android.software.ipsec_tunnels.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.software.ipsec_tunnels.xml \\
     frameworks/native/data/etc/android.software.verified_boot.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.software.verified_boot.xml
 
-ifneq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+ifeq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
 PRODUCT_COPY_FILES += \\
     frameworks/native/data/etc/android.hardware.usb.host.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.usb.host.xml \\
     frameworks/native/data/etc/android.hardware.wifi.direct.xml:$(TARGET_COPY_OUT_VENDOR)/etc/permissions/android.hardware.wifi.direct.xml \\
@@ -1073,7 +1075,7 @@ PRODUCT_COPY_FILES += \\
 PRODUCT_PACKAGES += \\
     com.android.hardware.usb
 """,
-    """ifneq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+    """ifeq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
 # NPU HAL
 #
 PRODUCT_PACKAGES += \\
@@ -1102,7 +1104,7 @@ PRODUCT_PACKAGES += wifi-regulatory-fw \\
     wifi-regulatory-fw.vendor_ramdisk
 """,
     """# wifi
-ifneq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+ifeq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
 # Add com.android.hardware.wifi for android.hardware.wifi-service
 PRODUCT_PACKAGES += com.android.hardware.wifi
 # Add com.google.cf.wifi and com.google.cf.wpa_supplicant for hostapd and wpa_supplicant
@@ -1135,7 +1137,7 @@ replace(
 PRODUCT_VENDOR_PROPERTIES += ro.vendor.fingerprint_virtual_hal_start=true
 """,
     """# Start fingerprint virtual HAL process
-ifneq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+ifeq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
 PRODUCT_VENDOR_PROPERTIES += ro.vendor.fingerprint_virtual_hal_start=true
 endif
 """,
@@ -1152,7 +1154,7 @@ PRODUCT_PACKAGES += \\
     v4l2-ctl \\
     v4l2-compliance
 """,
-    """ifneq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+    """ifeq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
 # Enable adb debugging
 PRODUCT_PACKAGES += set_adb
 

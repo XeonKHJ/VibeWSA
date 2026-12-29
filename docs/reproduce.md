@@ -215,6 +215,34 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-b1.ps1
 
 预期 `%LOCALAPPDATA%\WsaWhp\logs\b1\b1-summary.txt` 输出 `result=PASS`、`crosvm_exit_code=0`，`b1-hvc0.log` 包含 `WSA_B1_PHASE=EARLY_USERSPACE pid=1`、`WSA_B1_CONSOLE=PASS device=/dev/hvc0`、`WSA_B1_DISKS=PASS system=vda data=vdb` 与 `WSA_B1_RESULT=PASS`。
 
+## 4.7 B2（WHP）：自编 `aosp_whp_x86_64` 产品与硬件 GPU / APK / 持久化验收
+
+**[WSL]** 暂存 overlay、应用幂等补丁、校验 AOSP 树后编译 `aosp_whp_x86_64-cp4a-userdebug` 并打包直启双盘：
+
+```bash
+export AOSP_SOURCE_ROOT=~/aosp/src
+bash "$WSA_REPO/tools/stage-aosp-overlays.sh"
+bash "$WSA_REPO/tools/apply-aosp-runtime-patches.sh"
+bash "$WSA_REPO/tools/verify-aosp-tree.sh"
+
+cd ~/aosp/src
+source build/envsetup.sh
+lunch aosp_whp_x86_64-cp4a-userdebug
+GOMEMLIMIT=8GiB GOGC=50 GOMAXPROCS=2 m -j4 WsaDexProbe WsaNativeProbe WsaWebViewProbe WsaBridge droid
+
+OUTPUT_DIRECTORY=/mnt/c/Users/<you>/AppData/Local/WsaWhp/images/b2 \
+  WSA_PACKAGE_OVERWRITE=1 bash "$WSA_REPO/tools/package-whp-aosp.sh"
+```
+
+**[Windows 普通用户 Medium Integrity，零 ADB]** 关闭 WSL 释放内存后运行 B2 验收（脚本自动校验 `SHA256SUMS`、复制 NTFS 稀疏工作盘、验证 Medium Integrity 令牌、冷启动、SELinux `Enforcing`、Intel 硬件 Vulkan/AHB/GLES 与零 SwiftShader、自动 `eth0` DHCP、三类 APK、干净关机及暖重启 `run=1 -> 2` 持久化）：
+
+```powershell
+wsl --shutdown
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-b2.ps1
+```
+
+预期 `%LOCALAPPDATA%\WsaWhp\logs\b2\b2-summary.txt` 输出 `result=PASS`、`sf_hardware_gpu=True`、`native_vulkan_ahb_angle_3x=PASS`、`dex_run2_persistence=PASS`、`shutdown1_rc=0`、`shutdown2_rc=0`。
+
 ## 5. B1：Hyper-V UEFI 到早期用户空间
 
 需要 A2 生成的 `out/host/linux-x86/bin/extract-ikconfig`，以及 Windows 自带的 `C:\Program Files\WSL\tools\kernel`。

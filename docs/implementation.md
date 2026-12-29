@@ -26,10 +26,10 @@ A2 已提供 [测试夹具](../aosp-overlays/wsa-tests/README.md)。未裁剪的
 ## B. WHP 启动、硬件 GPU 与 APK 基线
 
 - [x] **B1：WHP 直接内核引导到早期用户空间与双盘探测。** 不依赖 U-Boot/GRUB 或管理员权限，在 Windows 11 x64 以 **Medium Integrity 普通用户令牌**（`S-1-16-8192`, `Administrators=deny-only`）启动 `crosvm --hypervisor whpx`，验证直接引导官方 AOSP 17 GKI `6.18.32` 内核 + 最小 initramfs 到 PID 1 早期用户空间、`/dev/hvc0` `virtio-console` 诊断、9 个 VirtIO 总线设备与 `vda`/`vdb` 双 VirtIO 原始稀疏磁盘识别，并由 S5 干净关机（`crosvm_exit_code=0`, 4.81 s）。证据见 [交接记录](status.md#b1whp--2026-12-29--通过)。依赖：A3。验收：B1。
-- [ ] **B2：WHP 专用 AOSP 产品（`aosp_whp_x86_64`）与硬件 GPU 基线。** 在 `aosp-overlays/wsa_whp_x86_64/` 定义干净的 WHP 产品（保留 Cuttlefish 原样，通过 `verify-aosp-tree.sh`）：
-  - 复用官方 AOSP 17 GKI `6.18.32` 内核与 VirtIO/minigbm/ranchu HWC3/vulkan.ranchu/ANGLE 硬件图形栈，彻底剥离 Cuttlefish 宿主守护依赖 HAL（`CuttlefishService`、`lights-cuttlefish`、`oemlock`、`sensors-multihal`、`threadnetwork`、`bt_hci`、`rild` 等），配置 `eth0` 自动适配 `libslirp` DHCP/NAT 与 `ro.lockscreen.disable.default=true`；
-  - 排查并修复 `WsaNativeProbe` 在同进程先初始化 ANGLE 后查询 `VK_ANDROID_external_memory_android_hardware_buffer` 的扩展暴露问题，确保 Direct Vulkan + AHB + GLES ANGLE 均走 Intel Arc 140V 硬件路径且零 SwiftShader；
-  - 以**非管理员**运行双盘（`os.img` + 独立 `userdata.img`），验收 `sys.boot_completed=1`、SELinux `Enforcing`、`slirp` HTTP 200、DEX/x86_64 JNI/WebView、真实硬件 Vulkan/GLES 与关机重启数据持久化（`1 -> 2`）。依赖：A2、B1。验收：B2。
+- [x] **B2：WHP 专用 AOSP 产品（`aosp_whp_x86_64`）与硬件 GPU 基线。** 在 `aosp-overlays/wsa_whp_x86_64/` 定义干净的 WHP 产品（保留 Cuttlefish 原样，通过 `verify-aosp-tree.sh`）：
+  - 复用官方 AOSP 17 GKI `6.18.32` 内核与 VirtIO/minigbm/ranchu HWC3/vulkan.ranchu/ANGLE 硬件图形栈，彻底剥离 Cuttlefish 宿主守护依赖 HAL（`CuttlefishService`、`lights-cuttlefish`、`oemlock`、`sensors-multihal`、`threadnetwork`、`bt_hci`、`rild` 等）与 SwiftShader（APEX 仅含 `vulkan.ranchu.so`），配置 `eth0` 自动适配 `libslirp` DHCP/NAT 与 `ro.lockscreen.disable.default=true`；
+  - 根治 `external/mesa3d/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp` 中 `mHostDeviceExtensions` 的多线程竞态，使 `WsaNativeProbe` 连续 3 次冷启动均 100% 通过 Direct Vulkan + `AHardwareBuffer` 导入 + GPU 队列提交 + ANGLE Intel Arc 140V GLES 3.2（零 SwiftShader）；
+  - 以**普通用户（Medium Integrity）**无 ADB 运行双盘（`os.img` + 独立 `userdata.img`），验收 `sys.boot_completed=1`（冷启 19.8 s / 暖启 11.9 s）、SELinux `Enforcing`（0 AVC 拒绝）、自动 `eth0` DHCP `10.0.2.4/24` + `slirp` LAN HTTP 200、`featureAudit=PASS`、DEX/x86_64 JNI/WebView、真实硬件 Vulkan/GLES 与关机重启加密数据持久化（`run=1 -> 2`）。证据见 [交接记录](status.md#b2whp--2026-12-29--通过)。依赖：A2、B1。验收：B2。
 
 ## C. 非管理员宿主桥与跨进程零拷贝多窗口
 

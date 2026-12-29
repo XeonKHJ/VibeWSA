@@ -1,0 +1,17 @@
+# virtio-gpu
+/dev/dri/card0       0666 system graphics
+/dev/dri/controlD64  0666 system graphics
+/dev/dri/renderD128  0666 system graphics
+
+# media.codec2
+/dev/ion             0664 system system
+
+# hwcomposer
+/dev/block/pmem0     0770 system system
+/dev/block/pmem1     0770 system system
+
+# seriallogging
+/dev/hvc2            0660 system logd
+
+# Factory reset protection data
+/dev/block/by-name/frp 0660 system system

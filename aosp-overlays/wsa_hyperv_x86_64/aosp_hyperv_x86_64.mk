@@ -12,6 +12,8 @@ TARGET_USES_CF_RILD := false
 
 $(call inherit-product, device/google/cuttlefish/vsoc_x86_64_only/phone/aosp_cf.mk)
 $(call soong_config_set_bool,cuttlefish_config,use_general_files,false)
+$(call soong_config_set_bool,cuttlefish_config,wsa_trimmed,true)
+$(call soong_config_set_bool,wsa_platform,hyperv,true)
 
 PRODUCT_NAME := aosp_hyperv_x86_64
 PRODUCT_DEVICE := wsa_hyperv_x86_64

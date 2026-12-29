@@ -1,8 +1,8 @@
 # 交接记录
 
-**状态：WHP 零拷贝 PoC 1–4、A3（可复现 WHP 运行时构建）与 B1（WHP 非管理员直启与双盘探测）均已通过（2026-12-29）；A1、A2 基线沿用；历史 Hyper-V Gen 2 A1–D1 里程碑已归档于 `milestone/hyperv-gen2-d1-pass`。**
+**状态：WHP 零拷贝 PoC 1–4、A3（可复现 WHP 运行时构建）、B1（WHP 非管理员直启与双盘探测）与 B2（`aosp_whp_x86_64` 产品构建、硬件 GPU 零 SwiftShader、自动 DHCP、三类 APK 与持久化）均已通过（2026-12-29）；A1、A2 基线沿用；历史 Hyper-V Gen 2 A1–D1 里程碑已归档于 `milestone/hyperv-gen2-d1-pass`。**
 
-**下一项：B2 — WHP 专用 AOSP 产品（`aosp_whp_x86_64`）与硬件 GPU/APK/持久化基线。** 需建立 `aosp-overlays/wsa_whp_x86_64/`（复用官方 GKI `6.18.32` 内核 + `virtio-gpu`/`minigbm`/`ranchu HWC3`/`vulkan.ranchu`/ANGLE，剥离 Cuttlefish 宿主守护依赖 HAL，保留 `eth0` 自动 DHCP，并通过 `apply-aosp-runtime-patches.sh` 修复 `ResourceTracker.cpp` 的 `mHostDeviceExtensions` 并发竞态），完成普通用户（Medium Integrity）WHP 双盘冷启动、硬件 Vulkan/AHB/GLES、三类 APK 与重启持久化验收。
+**下一项：C1 — 非管理员本地控制通道（`Wsa.Host.Bridge` + `wsa-hostctl` + `docs/protocol.md`）。** 复用 A3 已内置到 `crosvm.exe` 的 `WSA_VSOCK_HOST_PORTS=22355` Named Pipe ↔ 来宾 `AF_VSOCK` `0x5753` 桥接，在 `Wsa.Host.Bridge` 与 `wsa-hostctl` 中增加非管理员 Named Pipe 传输支持，在 **Medium Integrity 普通用户令牌**下无 ADB 跑通全部 26/26 C1 验收与 B2 回归。
 
 | 项目 | 当前记录 |
 |---|---|
@@ -13,8 +13,31 @@
 | Windows WHP 宿主 | Windows 11 x64；`HypervisorPlatform=Enabled`（`WHvGetCapability(HypervisorPresent)=1`）；GPU `Intel(R) Arc(TM) 140V GPU (16GB)` 驱动 `32.0.101.8991` / Vulkan `1.4.356`；Rust `1.88.0`、LLVM `23.1.7`（`clang-cl`）、VS 18 Community（MSVC `14.51.36231`）、Vulkan SDK `1.4.370.0`、Windows SDK `10.0.28000.0`、.NET 10 |
 | WHP PoC 1–4 实测 | **全部通过（2026-12-29，普通用户 Medium Integrity）**：冷启动 109.1 s / 暖启动 12.5–16.1 s、SELinux `Enforcing`、真实 Intel Arc 140V Vulkan 1.4 / ANGLE GLES 3.2（零 SwiftShader）、跨进程零拷贝 WinUI 3（60 Hz `60.09 fps / P50 0.36 ms`；120 Hz **`118.51 fps / P50 0.33 ms / P95 0.46 ms`**，零 H.264、零 CPU 拷贝、零 TDR）、`libslirp` HTTP 200/301、非管理员 `AF_VSOCK` / `virtio-console` Named Pipe |
 | 历史 Gen 2 基线 | Git 标签 `milestone/hyperv-gen2-d1-pass`（`a6848e2`）：Gen 2 H.264 C2 `30.9 fps / P95 27.194 ms`，C3 双窗 `29.1–31.0 fps / P95 10.6–45.5 ms`，D1 `user` 无 ADB PASS |
-| 验收进度（WHP 路线） | A1、A2、WHP PoC 1–4、**A3、B1 通过**；B2、C1、C2、C3、D1、E1 待执行 |
-| 已知待解决项 | 1) `WsaNativeProbe` 在同进程后于 ANGLE 创建 `VkInstance` 时未枚举出 `VK_ANDROID_external_memory_android_hardware_buffer`（先于 ANGLE 创建时成功），须在 B2 根治；2) 夜间验收时外接 4K@120Hz 屏（`DELL S3225QC`）处于待机 `Status=Unknown`，因此 60.02/75.03 Hz 为真实 DWM vblank 锁相、120 Hz 为来宾 120 Hz VSync + 无锁零拷贝吞吐，物理 120 Hz DWM 锁相待外接屏唤醒后于 E1 复验 |
+| 验收进度（WHP 路线） | A1、A2、WHP PoC 1–4、**A3、B1、B2 通过**；C1、C2、C3、D1、E1 待执行 |
+| 已知待解决项 | 夜间验收时外接 4K@120Hz 屏（`DELL S3225QC`）处于待机 `Status=Unknown`，因此 60.02/75.03 Hz 为真实 DWM vblank 锁相、120 Hz 为来宾 120 Hz VSync + 无锁零拷贝吞吐，物理 120 Hz DWM 锁相待外接屏唤醒后于 E1 复验（原 B2 `WsaNativeProbe` AHB 竞态已通过 `ResourceTracker.cpp` 互斥锁根治并通过 3/3 验收） |
+
+### B2（WHP） — 2026-12-29 — 通过
+
+- **环境：**
+  - **[WSL 2 Ubuntu 26.04]** 源码 `~/aosp/src`（`android-17.0.0_r2`，manifest `b8f54f6e...`，`verify-aosp-tree.sh` 8/8 PASS），30 GiB RAM / 20 GiB swap。
+  - **[Windows 11 x64 原生普通用户 Medium Integrity]** `S-1-16-8192`，`BUILTIN\Administrators = deny-only`；WHP 运行时 `%LOCALAPPDATA%\WsaWhp\runtime\crosvm.exe`（SHA-256 `cfb53f9158d59d89e8d70e2008a76718cd512df19c5c9a2491ce44d4d0335ee6`，含本次新增的 Windows `devices::virtio::input` 断连 `wait_ctx.delete` 补丁，消除 1.3 GB 级日志刷屏与 CPU 空转，`main_syslog.log` 仅 15 KB）+ `gfxstream_backend.dll` + `libslirp-0.dll`。
+- **产品定义与关键修复：**
+  - 新增干净 WHP 产品 [aosp-overlays/wsa_whp_x86_64/](../aosp-overlays/wsa_whp_x86_64/)（`aosp_whp_x86_64`，`userdebug` / `user`），复用官方 GKI `6.18.32` 内核与 `virtio-gpu` / `minigbm` / `ranchu HWC3` / `vulkan.ranchu` / ANGLE 栈，禁用 `cvd.use_vulkan_pastel` 并条件排除 `shared/swiftshader/device_vendor.mk`（`deapexer` 证实 `/vendor/apex/com.google.cf.vulkan.pastel.apex` 仅 6.1 MB 且只含 `vulkan.ranchu.so`，无 `vulkan.pastel.so` / SwiftShader），设置 `ro.vendor.disable_rename_eth0=1` 保留 `eth0` 自动 DHCP。
+  - 修复 AOSP `wsa_hyperv_x86_64` 与 `wsa_whp_x86_64` 的 `vendor/etc/ueventd.rc` Soong 安装路径冲突（`soong_config_variable("wsa_platform", ...)`），以及 `build/make/target/product/generic/Android.bp` 的 `cuttlefish_config.wsa_trimmed` 通用裁剪与 `wsa_release`（仅 `user` 裁剪 `adbd`/`logpersist`）分离，使 `userdebug` 与 `user` 的 `system_filelist_diff` 与 `check_vintf_compatible` 均通过。
+  - 在 [apply-aosp-runtime-patches.sh](../tools/apply-aosp-runtime-patches.sh) 中固化三项补丁：1) `external/mesa3d/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp` `mHostDeviceExtensions` 并发初始化互斥锁 + 局部 vector 填充后移动（根治同进程 ANGLE + Direct Vulkan 竞态导致 `VK_ANDROID_external_memory_android_hardware_buffer` 偶发不可见）；2) `device/generic/goldfish/hals/hwc3/{DrmDisplay.cpp,ComposerClient.cpp}` 原地热插拔尺寸变更（保留 `displayId` 与 `Task`，供 C2/C3 使用）。
+  - 新增 [package-whp-aosp.sh](../tools/package-whp-aosp.sh)（生成直接引导 `kernel`、`initrd.img`（自动去重 `#BOOTCONFIG\n` 避免 `Value is redefined`）、`kernel-cmdline.txt`、NTFS 稀疏双盘 `os.img` + `userdata.img`、`apks/`、`manifest.txt`、`SHA256SUMS`）、[audit-whp-release.sh](../tools/audit-whp-release.sh)、[whp_b2_runner.py](../tools/whp/whp_b2_runner.py) 与 [probe-whp-b2.ps1](../tools/probe-whp-b2.ps1)。
+- **构建与打包命令：**
+  - **[WSL]** `lunch aosp_whp_x86_64-cp4a-userdebug && GOMEMLIMIT=8GiB GOGC=50 GOMAXPROCS=2 m -j4 WsaDexProbe WsaNativeProbe WsaWebViewProbe WsaBridge droid` → 退出码 0（全量增量 25,076 + 1,129 steps，`check_vintf_compatible`、`sepolicy_dev_type_test`、`system_filelist_diff` 全 PASS）。
+  - **[WSL]** `OUTPUT_DIRECTORY=/mnt/c/Users/redal/AppData/Local/WsaWhp/images/b2 WSA_PACKAGE_OVERWRITE=1 bash tools/package-whp-aosp.sh` → 退出码 0（`initrd.img` bootconfig=2000B）。
+- **实际验收命令与结果：**
+  - **[Windows 普通用户 Medium Integrity，零 ADB]** `powershell -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-b2.ps1` → 退出码 0，`result=PASS`：
+    - 令牌校验：`Medium Integrity (S-1-16-8192, Administrators=deny-only)`；8/8 产物 `SHA256SUMS` 校验通过，使用稀疏工作副本保持黄金镜像只读不可变。
+    - 冷启动：`sys.boot_completed=1` 用时 **19.8 s**；`getenforce=Enforcing`；`ro.product.name=aosp_whp_x86_64`、`ro.hardware=wsa_whp`、`ro.vendor.wsa.platform=whp`。
+    - 自动网络：`eth0` 自动 DHCP 获取 `10.0.2.4/24`（`ConnectivityService` `Active default network: 100 ETHERNET CONNECTED`，路由 `0.0.0.0/0 -> 10.0.2.2`）；`WsaDexProbe` 访问 LAN `http://192.168.50.1/` 返回 `network-ok code=200` 且 `featureAudit=PASS`。
+    - 硬件 GPU 与零 SwiftShader：SurfaceFlinger 报告 `GLES: Google Inc. (Intel), ANGLE (Intel, Vulkan 1.4.356 (Virtio-GPU GFXStream (Intel(R) Arc(TM) 140V GPU (16GB)) (0x000064A0)), ...), OpenGL ES 3.2`，映射仅含 `/apex/com.google.cf.vulkan/lib64/hw/vulkan.ranchu.so`、`libEGL_angle.so`、`minigbm`，零 SwiftShader / `vulkan.pastel`。
+    - 三类 APK：`WsaDexProbe`（`run=1`、`featureAudit=PASS`、`network-ok code=200`）；`WsaNativeProbe` 连续 **3/3 次冷启动全部 PASS**（`native-ok abi=x86_64`、`vulkan-ok device=Virtio-GPU GFXStream (Intel(R) Arc(TM) 140V GPU (16GB)) vendor=0x8086 type=3 ahardwarebuffer=allocated format=37 memory-type=0 gpu-submit=success stage=wait`、`egl-ok renderer=ANGLE (Intel, Vulkan 1.4.356 ...)`，零 SwiftShader）；`WsaWebViewProbe`（`webview-ok`）。
+    - 关机与暖重启持久化：首次干净关机 `shutdown1_rc=0`；复用同一 `os.img` + `userdata.img` 暖启动用时 **11.9 s**，`getenforce=Enforcing`，`WsaDexProbe` 计数从 `run=1` 递增至 **`run=2`** 且 `network-ok code=200`，二次干净关机 `shutdown2_rc=0`。两次启动内核日志 `avc: denied` 均为 **0**。
+- **证据：** `%LOCALAPPDATA%\WsaWhp\images\b2\{manifest.txt,SHA256SUMS}`、`%LOCALAPPDATA%\WsaWhp\logs\b2\b2-summary.txt`、`boot1\{surfaceflinger_gpu.txt,dex_ui1.txt,native_ui.xml,native_maps.txt,webview_ui.xml,kernel_hvc0.log}`、`boot2\{dex_ui2.txt,kernel_hvc0.log}`。
 
 ### A3（WHP） — 2026-12-29 — 通过
 

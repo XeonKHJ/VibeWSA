@@ -21,7 +21,7 @@ import sys
 path = Path(sys.argv[1])
 text = path.read_text()
 original = "$(call soong_config_set_bool,cuttlefish_config,use_general_files,true)\n"
-patched = """ifneq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+patched = """ifeq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
 $(call soong_config_set_bool,cuttlefish_config,use_general_files,true)
 endif
 """
@@ -43,7 +43,7 @@ path = Path(sys.argv[1])
 text = path.read_text()
 original = "ifeq ($(BOARD_HAVE_BLUETOOTH), true)\n"
 patched = """BOARD_HAVE_BLUETOOTH_EFFECTIVE := $(BOARD_HAVE_BLUETOOTH)
-ifeq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+ifneq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
 BOARD_HAVE_BLUETOOTH_EFFECTIVE := false
 endif
 ifeq ($(BOARD_HAVE_BLUETOOTH_EFFECTIVE), true)
@@ -67,7 +67,7 @@ text = path.read_text()
 original = """PRODUCT_VENDOR_PROPERTIES += \\
     ro.frp.pst=/dev/block/by-name/frp
 """
-patched = """ifneq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+patched = """ifeq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
 PRODUCT_VENDOR_PROPERTIES += \\
     ro.frp.pst=/dev/block/by-name/frp
 endif
@@ -92,7 +92,7 @@ original = """PRODUCT_PACKAGES += \\
     CuttlefishService \\
     socket_vsock_proxy \\
 """
-patched = """ifneq ($(TARGET_PRODUCT),aosp_hyperv_x86_64)
+patched = """ifeq ($(filter aosp_hyperv_x86_64 aosp_whp_x86_64,$(TARGET_PRODUCT)),)
 PRODUCT_PACKAGES += CuttlefishService
 endif
 
@@ -354,13 +354,13 @@ runtime_patched = '''        "vold", // base_system
         "watchdogd", // base_system
         "wifi.rc", // base_system
         "wm", // base_system
-    ] + select(soong_config_variable("cuttlefish_config", "wsa_release"), {
+    ] + select(soong_config_variable("cuttlefish_config", "wsa_trimmed"), {
         true: [],
         default: [
             "virtual_camera", // handheld_system // release_package_virtual_camera
         ],
     }) + select((
-        soong_config_variable("cuttlefish_config", "wsa_release"),
+        soong_config_variable("cuttlefish_config", "wsa_trimmed"),
         release_flag("RELEASE_NATIVE_OMAPI"),
     ), {
         (true, default): [],
@@ -369,7 +369,7 @@ runtime_patched = '''        "vold", // base_system
         ],
         (default, default): [],
     }) + select((
-        soong_config_variable("cuttlefish_config", "wsa_release"),
+        soong_config_variable("cuttlefish_config", "wsa_trimmed"),
         release_flag("RELEASE_NATIVE_OMAPI_CUTTLEFISH"),
     ), {
         (true, default): [],
@@ -379,6 +379,7 @@ runtime_patched = '''        "vold", // base_system
         (default, default): [],
     }) + select(release_flag("RELEASE_PLATFORM_VERSION_CODENAME"), {
 '''
+runtime_prev = runtime_patched.replace('"wsa_trimmed"', '"wsa_release"')
 runtime_legacy = '''        "vold", // base_system
         "vr", // handheld_system
         "watchdogd", // base_system
@@ -407,12 +408,14 @@ runtime_legacy = '''        "vold", // base_system
         }),
     }) + select(release_flag("RELEASE_PLATFORM_VERSION_CODENAME"), {
 '''
-runtime_intermediate = runtime_patched.replace(
+runtime_intermediate = runtime_prev.replace(
     "(default, default): []",
     "default: []",
 )
 if runtime_patched not in updated:
-    if runtime_intermediate in updated:
+    if runtime_prev in updated:
+        updated = updated.replace(runtime_prev, runtime_patched, 1)
+    elif runtime_intermediate in updated:
         updated = updated.replace(runtime_intermediate, runtime_patched, 1)
     elif runtime_legacy in updated:
         updated = updated.replace(runtime_legacy, runtime_patched, 1)
@@ -430,7 +433,7 @@ aiseal_original = '''    }) + select(release_flag("RELEASE_AISEAL_FRAMEWORK"), {
     }) + select(release_flag("RELEASE_MEDIAMETRICS_MODULE"), {
 '''
 aiseal_patched = '''    }) + select((
-        soong_config_variable("cuttlefish_config", "wsa_release"),
+        soong_config_variable("cuttlefish_config", "wsa_trimmed"),
         release_flag("RELEASE_AISEAL_FRAMEWORK"),
     ), {
         (true, default): [],
@@ -441,6 +444,7 @@ aiseal_patched = '''    }) + select((
         (default, default): [],
     }) + select(release_flag("RELEASE_MEDIAMETRICS_MODULE"), {
 '''
+aiseal_prev = aiseal_patched.replace('"wsa_trimmed"', '"wsa_release"')
 aiseal_legacy = '''    }) + select(soong_config_variable("cuttlefish_config", "wsa_release"), {
         true: [],
         default: select(release_flag("RELEASE_AISEAL_FRAMEWORK"), {
@@ -452,12 +456,14 @@ aiseal_legacy = '''    }) + select(soong_config_variable("cuttlefish_config", "w
         }),
     }) + select(release_flag("RELEASE_MEDIAMETRICS_MODULE"), {
 '''
-aiseal_intermediate = aiseal_patched.replace(
+aiseal_intermediate = aiseal_prev.replace(
     "(default, default): []",
     "default: []",
 )
 if aiseal_patched not in updated:
-    if aiseal_intermediate in updated:
+    if aiseal_prev in updated:
+        updated = updated.replace(aiseal_prev, aiseal_patched, 1)
+    elif aiseal_intermediate in updated:
         updated = updated.replace(aiseal_intermediate, aiseal_patched, 1)
     elif aiseal_legacy in updated:
         updated = updated.replace(aiseal_legacy, aiseal_patched, 1)
@@ -488,7 +494,7 @@ wsa_app_lines = (
 app_select_marker = '''            ] + select((
                 release_flag("RELEASE_NATIVE_OMAPI"),
 '''
-app_select_patched = '''            ] + select(soong_config_variable("cuttlefish_config", "wsa_release"), {
+app_select_prev = '''            ] + select(soong_config_variable("cuttlefish_config", "wsa_release"), {
                 true: [],
                 default: [
                     "BluetoothMidiService",
@@ -510,16 +516,49 @@ app_select_patched = '''            ] + select(soong_config_variable("cuttlefish
                     "com.android.nfc_extras",
                 ],
             }) + select((
-                release_flag("RELEASE_NATIVE_OMAPI"),
+'''
+app_select_patched = '''            ] + select(soong_config_variable("cuttlefish_config", "wsa_trimmed"), {
+                true: [],
+                default: [
+                    "BluetoothMidiService",
+                    "CallLogBackup",
+                    "CameraExtensionsProxy",
+                    "CarrierDefaultApp",
+                    "CellBroadcastLegacyApp",
+                    "CompanionDeviceManager",
+                    "DeviceAsWebcam",
+                    "MmsService",
+                    "ONS",
+                    "SimAppDialog",
+                    "Stk",
+                    "Tag",
+                    "TeleService",
+                    "Traceur",
+                    "com.android.cellbroadcast",
+                    "com.android.nfc_extras",
+                ],
+            }) + select(soong_config_variable("cuttlefish_config", "wsa_release"), {
+                true: [],
+                default: [
+                    "adbd_system_api",
+                ],
+            }) + select((
 '''
 app_select_present = app_select_patched.split(' + select((', 1)[0]
 if app_select_present not in updated:
-    for entry in wsa_app_lines:
-        if entry in updated:
-            updated = updated.replace(entry, "", 1)
-    if updated.count(app_select_marker) != 1:
-        raise SystemExit("could not uniquely locate WSA app system-image dependencies")
-    updated = updated.replace(app_select_marker, app_select_patched, 1)
+    if app_select_prev in updated:
+        updated = updated.replace(app_select_prev, app_select_patched, 1)
+    else:
+        for entry in wsa_app_lines:
+            if entry in updated:
+                updated = updated.replace(entry, "", 1)
+        if updated.count(app_select_marker) != 1:
+            raise SystemExit("could not uniquely locate WSA app system-image dependencies")
+        updated = updated.replace(
+            app_select_marker,
+            app_select_patched + '                release_flag("RELEASE_NATIVE_OMAPI"),\n',
+            1,
+        )
 
 secure_original = '''            }) + select((
                 release_flag("RELEASE_NATIVE_OMAPI"),
@@ -533,7 +572,7 @@ secure_original = '''            }) + select((
             }) + select(release_flag("RELEASE_ONDEVICE_INTELLIGENCE_MODULE"), {
 '''
 secure_patched = '''            }) + select((
-                soong_config_variable("cuttlefish_config", "wsa_release"),
+                soong_config_variable("cuttlefish_config", "wsa_trimmed"),
                 release_flag("RELEASE_NATIVE_OMAPI"),
                 release_flag("RELEASE_NATIVE_OMAPI_CUTTLEFISH"),
             ), {
@@ -545,6 +584,7 @@ secure_patched = '''            }) + select((
                 ],
             }) + select(release_flag("RELEASE_ONDEVICE_INTELLIGENCE_MODULE"), {
 '''
+secure_prev = secure_patched.replace('"wsa_trimmed"', '"wsa_release"')
 secure_legacy = '''            }) + select(soong_config_variable("cuttlefish_config", "wsa_release"), {
                 true: [],
                 default: select((
@@ -559,7 +599,7 @@ secure_legacy = '''            }) + select(soong_config_variable("cuttlefish_con
                 }),
             }) + select(release_flag("RELEASE_ONDEVICE_INTELLIGENCE_MODULE"), {
 '''
-secure_intermediate = secure_patched.replace(
+secure_intermediate = secure_prev.replace(
     '''                (default, default, default): [
                     "SecureElement", // handheld_system
                 ],
@@ -573,7 +613,9 @@ secure_intermediate = secure_patched.replace(
 ''',
 )
 if secure_patched not in updated:
-    if secure_intermediate in updated:
+    if secure_prev in updated:
+        updated = updated.replace(secure_prev, secure_patched, 1)
+    elif secure_intermediate in updated:
         updated = updated.replace(secure_intermediate, secure_patched, 1)
     elif secure_legacy in updated:
         updated = updated.replace(secure_legacy, secure_patched, 1)
@@ -590,7 +632,7 @@ vdm_original = '''            }) + select(release_flag("RELEASE_PACKAGE_COMPUTER
             }) + select(release_flag("RELEASE_CROSS_DEVICE_SYNC"), {
 '''
 vdm_patched = '''            }) + select((
-                soong_config_variable("cuttlefish_config", "wsa_release"),
+                soong_config_variable("cuttlefish_config", "wsa_trimmed"),
                 release_flag("RELEASE_PACKAGE_COMPUTER_CONTROL"),
             ), {
                 (true, default): [],
@@ -600,6 +642,7 @@ vdm_patched = '''            }) + select((
                 (default, default): [],
             }) + select(release_flag("RELEASE_CROSS_DEVICE_SYNC"), {
 '''
+vdm_prev = vdm_patched.replace('"wsa_trimmed"', '"wsa_release"')
 vdm_legacy = '''            }) + select(soong_config_variable("cuttlefish_config", "wsa_release"), {
                 true: [],
                 default: select(release_flag("RELEASE_PACKAGE_COMPUTER_CONTROL"), {
@@ -610,12 +653,14 @@ vdm_legacy = '''            }) + select(soong_config_variable("cuttlefish_config
                 }),
             }) + select(release_flag("RELEASE_CROSS_DEVICE_SYNC"), {
 '''
-vdm_intermediate = vdm_patched.replace(
+vdm_intermediate = vdm_prev.replace(
     "(default, default): []",
     "default: []",
 )
 if vdm_patched not in updated:
-    if vdm_intermediate in updated:
+    if vdm_prev in updated:
+        updated = updated.replace(vdm_prev, vdm_patched, 1)
+    elif vdm_intermediate in updated:
         updated = updated.replace(vdm_intermediate, vdm_patched, 1)
     elif vdm_legacy in updated:
         updated = updated.replace(vdm_legacy, vdm_patched, 1)
@@ -634,7 +679,7 @@ telephony_provider_original = '''            }) + select(soong_config_variable("
             }) + select(release_flag("RELEASE_DEPRECATE_RUNTIME_APEX"), {
 '''
 telephony_provider_patched = '''            }) + select((
-                soong_config_variable("cuttlefish_config", "wsa_release"),
+                soong_config_variable("cuttlefish_config", "wsa_trimmed"),
                 soong_config_variable("ANDROID_MULTIUSER", "PRODUCT_USE_HSUM"),
             ), {
                 (true, default): [],
@@ -646,6 +691,7 @@ telephony_provider_patched = '''            }) + select((
                 ],
             }) + select(release_flag("RELEASE_DEPRECATE_RUNTIME_APEX"), {
 '''
+telephony_provider_prev = telephony_provider_patched.replace('"wsa_trimmed"', '"wsa_release"')
 telephony_provider_legacy = '''            }) + select(soong_config_variable("cuttlefish_config", "wsa_release"), {
                 true: [],
                 default: select(soong_config_variable("ANDROID_MULTIUSER", "PRODUCT_USE_HSUM"), {
@@ -659,7 +705,13 @@ telephony_provider_legacy = '''            }) + select(soong_config_variable("cu
             }) + select(release_flag("RELEASE_DEPRECATE_RUNTIME_APEX"), {
 '''
 if telephony_provider_patched not in updated:
-    if telephony_provider_legacy in updated:
+    if telephony_provider_prev in updated:
+        updated = updated.replace(
+            telephony_provider_prev,
+            telephony_provider_patched,
+            1,
+        )
+    elif telephony_provider_legacy in updated:
         updated = updated.replace(
             telephony_provider_legacy,
             telephony_provider_patched,
@@ -1918,3 +1970,159 @@ if updated != text:
 else:
     print("Hyper-V SCSI by-name device patch is already applied")
 PY
+
+gfxstream_rt_file="$aosp_root/external/mesa3d/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp"
+if [[ -f "$gfxstream_rt_file" ]]; then
+python3 - "$gfxstream_rt_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+
+inc_orig = "#include <random>\n"
+inc_patched = "#include <mutex>\n#include <random>\n"
+if inc_patched not in text:
+    if text.count(inc_orig) != 1:
+        raise SystemExit("could not locate #include <random> in ResourceTracker.cpp")
+    text = text.replace(inc_orig, inc_patched, 1)
+
+orig = """    if (mHostDeviceExtensions.empty()) {
+        uint32_t hostPropCount = 0;
+        enc->vkEnumerateDeviceExtensionProperties(physdev, nullptr, &hostPropCount, nullptr,
+                                                  true /* do lock */);
+        mHostDeviceExtensions.resize(hostPropCount);
+
+        VkResult hostRes = enc->vkEnumerateDeviceExtensionProperties(
+            physdev, nullptr, &hostPropCount, mHostDeviceExtensions.data(), true /* do lock */);
+
+        if (hostRes != VK_SUCCESS) {
+            return hostRes;
+        }
+    }"""
+
+patched = """    {
+        static std::mutex sHostDeviceExtMutex;
+        std::lock_guard<std::mutex> hostExtLock(sHostDeviceExtMutex);
+        if (mHostDeviceExtensions.empty()) {
+            uint32_t hostPropCount = 0;
+            VkResult countRes = enc->vkEnumerateDeviceExtensionProperties(
+                physdev, nullptr, &hostPropCount, nullptr, true /* do lock */);
+            if (countRes != VK_SUCCESS) {
+                return countRes;
+            }
+            std::vector<VkExtensionProperties> hostExts(hostPropCount);
+
+            VkResult hostRes = enc->vkEnumerateDeviceExtensionProperties(
+                physdev, nullptr, &hostPropCount, hostExts.data(), true /* do lock */);
+
+            if (hostRes != VK_SUCCESS && hostRes != VK_INCOMPLETE) {
+                return hostRes;
+            }
+            hostExts.resize(hostPropCount);
+            mHostDeviceExtensions = std::move(hostExts);
+        }
+    }"""
+
+if patched in text:
+    print("gfxstream ResourceTracker mHostDeviceExtensions race fix is already applied")
+elif text.count(orig) == 1:
+    path.write_text(text.replace(orig, patched, 1))
+    print("applied gfxstream ResourceTracker mHostDeviceExtensions race fix")
+else:
+    raise SystemExit("could not uniquely locate mHostDeviceExtensions init in ResourceTracker.cpp")
+PY
+fi
+
+hwc3_drm_display="$aosp_root/device/generic/goldfish/hals/hwc3/DrmDisplay.cpp"
+if [[ -f "$hwc3_drm_display" ]]; then
+python3 - "$hwc3_drm_display" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+orig = """    const bool oldConnected = mConnector->isConnected();
+    mConnector->update(drmFd);
+    const bool newConnected = mConnector->isConnected();
+
+    // Likely a modification from the host:
+    if (oldConnected && newConnected) {
+        if (!onDisconnect(drmFd)) {
+            ALOGE("%s: display:%" PRIu32 " failed to disconnect.", __FUNCTION__, mId);
+        }
+        if (!onConnect(drmFd)) {
+            ALOGE("%s: display:%" PRIu32 " failed to connect.", __FUNCTION__, mId);
+        }
+        return DrmHotplugChange::kNoChange;
+    }"""
+
+patched = """    const bool oldConnected = mConnector->isConnected();
+    const uint32_t oldW = oldConnected ? mConnector->getWidth() : 0;
+    const uint32_t oldH = oldConnected ? mConnector->getHeight() : 0;
+    const uint32_t oldDpiX = oldConnected ? mConnector->getDpiX() : 0;
+    const uint32_t oldDpiY = oldConnected ? mConnector->getDpiY() : 0;
+    const uint32_t oldRr = oldConnected ? mConnector->getRefreshRateUint() : 0;
+    mConnector->update(drmFd);
+    const bool newConnected = mConnector->isConnected();
+
+    // Likely a modification from the host (resize / DPI / refresh-rate change):
+    if (oldConnected && newConnected) {
+        const bool modeChanged =
+            (oldW != mConnector->getWidth()) || (oldH != mConnector->getHeight()) ||
+            (oldDpiX != mConnector->getDpiX()) || (oldDpiY != mConnector->getDpiY()) ||
+            (oldRr != mConnector->getRefreshRateUint());
+        if (!modeChanged) {
+            return DrmHotplugChange::kNoChange;
+        }
+        if (!onDisconnect(drmFd)) {
+            ALOGE("%s: display:%" PRIu32 " failed to disconnect.", __FUNCTION__, mId);
+        }
+        if (!onConnect(drmFd)) {
+            ALOGE("%s: display:%" PRIu32 " failed to connect.", __FUNCTION__, mId);
+        }
+        return DrmHotplugChange::kConnected;
+    }"""
+
+if patched in text:
+    print("ranchu HWC3 DrmDisplay in-place resize hotplug patch is already applied")
+elif text.count(orig) == 1:
+    path.write_text(text.replace(orig, patched, 1))
+    print("applied ranchu HWC3 DrmDisplay in-place resize hotplug patch")
+else:
+    raise SystemExit("could not uniquely locate checkAndHandleHotplug in DrmDisplay.cpp")
+PY
+fi
+
+hwc3_composer_client="$aosp_root/device/generic/goldfish/hals/hwc3/ComposerClient.cpp"
+if [[ -f "$hwc3_composer_client" ]]; then
+python3 - "$hwc3_composer_client" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+orig = """        {
+            std::lock_guard<std::mutex> lock(mDisplaysMutex);
+            createDisplayLocked(displayId, configId, configs);
+        }"""
+
+patched = """        {
+            std::lock_guard<std::mutex> lock(mDisplaysMutex);
+            auto it = mDisplays.find(displayId);
+            if (it != mDisplays.end()) {
+                it->second->updateParameters(width, height, dpiX, dpiY, refreshRateHz, std::nullopt);
+            } else {
+                createDisplayLocked(displayId, configId, configs);
+            }
+        }"""
+
+if patched in text:
+    print("ranchu HWC3 ComposerClient reconnect resize patch is already applied")
+elif text.count(orig) == 1:
+    path.write_text(text.replace(orig, patched, 1))
+    print("applied ranchu HWC3 ComposerClient reconnect resize patch")
+else:
+    raise SystemExit("could not uniquely locate createDisplayLocked in ComposerClient.cpp")
+PY
+fi

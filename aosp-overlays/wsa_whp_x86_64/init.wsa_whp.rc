@@ -1,0 +1,80 @@
+on early-init
+    setprop ro.hw_timeout_multiplier ${ro.boot.hw_timeout_multiplier}
+    setprop ro.setupwizard.mode ${ro.boot.setupwizard_mode}
+    setprop hypervisor.memory_reclaim.supported ${ro.boot.hypervisor.vm.supported}
+
+    start vendor.dlkm_loader
+    start modprobe_zram
+    wait /dev/dri/card0
+
+on early-init && property:ro.boot.enable_bootanimation=0
+    setprop debug.sf.nobootanimation 1
+
+on post-early-init
+    wait_for_prop init.svc.modprobe_zram "stopped"
+
+on init
+    write /sys/block/zram0/comp_algorithm lz4
+
+    mkdir /dev/cpuctl/foreground
+    mkdir /dev/cpuctl/background
+    mkdir /dev/cpuctl/top-app
+    mkdir /dev/cpuctl/rt
+    chown system system /dev/cpuctl
+    chown system system /dev/cpuctl/foreground
+    chown system system /dev/cpuctl/background
+    chown system system /dev/cpuctl/top-app
+    chown system system /dev/cpuctl/rt
+    chown system system /dev/cpuctl/tasks
+    chown system system /dev/cpuctl/foreground/tasks
+    chown system system /dev/cpuctl/background/tasks
+    chown system system /dev/cpuctl/top-app/tasks
+    chown system system /dev/cpuctl/rt/tasks
+    chmod 0664 /dev/cpuctl/tasks
+    chmod 0664 /dev/cpuctl/foreground/tasks
+    chmod 0664 /dev/cpuctl/background/tasks
+    chmod 0664 /dev/cpuctl/top-app/tasks
+    chmod 0664 /dev/cpuctl/rt/tasks
+
+on fs
+    mount_all --early
+    chmod 0622 /dev/kmsg
+
+on late-fs
+    mount_all --late
+    write /dev/kmsg "WSA_WHP_GUEST_BUILD_FINGERPRINT: ${ro.build.fingerprint}"
+    write /dev/kmsg "WSA_WHP_BUILD_TYPE=${ro.build.type}"
+
+on post-fs-data
+    mkdir /data/vendor/modem_dump 0777 system system
+    mkdir /data/vendor/radio 0777 system system
+
+on boot
+    chmod 0770 /dev/cpuctl
+    setprop ro.hardware.audio.primary goldfish
+
+on property:sys.boot_completed=1
+    trigger sys-boot-completed-set
+    write /dev/kmsg "WSA_WHP_ANDROID_BOOT_COMPLETED"
+
+on sys-boot-completed-set && property:persist.sys.zram_enabled=1
+    swapon_all
+
+service modprobe_zram /system/bin/modprobe -a -d /system/lib/modules zram.ko
+    user root
+    group root
+    oneshot
+    disabled
+    seclabel u:r:modprobe:s0
+
+service vendor.dlkm_loader /vendor/bin/dlkm_loader
+    class main
+    user root
+    group root system
+    disabled
+    oneshot
+
+service suspend_blocker /vendor/bin/suspend_blocker
+    class early_hal
+    group system
+    user root

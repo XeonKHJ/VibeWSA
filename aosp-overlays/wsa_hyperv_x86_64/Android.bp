@@ -15,6 +15,10 @@ prebuilt_etc {
     src: "ueventd.wsa_hyperv.rc",
     filename: "ueventd.rc",
     vendor: true,
+    enabled: select(soong_config_variable("wsa_platform", "hyperv"), {
+        true: true,
+        default: false,
+    }),
 }
 
 prebuilt_etc {

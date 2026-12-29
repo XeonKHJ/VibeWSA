@@ -1,0 +1,35 @@
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+prebuilt_etc {
+    name: "wsa_whp_init_vendor_rc",
+    src: "init.wsa_whp.rc",
+    filename: "init.wsa_whp.rc",
+    vendor: true,
+    relative_install_path: "init",
+}
+
+prebuilt_etc {
+    name: "wsa_whp_ueventd_rc",
+    src: "ueventd.wsa_whp.rc",
+    filename: "ueventd.rc",
+    vendor: true,
+    enabled: select(soong_config_variable("wsa_platform", "whp"), {
+        true: true,
+        default: false,
+    }),
+}
+
+prebuilt_etc {
+    name: "fstab.wsa_whp",
+    src: "fstab.wsa_whp",
+    vendor: true,
+}
+
+prebuilt_etc {
+    name: "fstab.wsa_whp.vendor_ramdisk",
+    src: "fstab.wsa_whp",
+    filename: "fstab.wsa_whp",
+    vendor_ramdisk: true,
+}

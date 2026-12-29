@@ -1159,6 +1159,24 @@ struct WsaDisplayCtrlReq {
         "crosvm gpu/mod.rs handle WsaDisplayCtrl events",
     )
 
+    # 7. Prevent Windows virtio-input busy loop & GB-scale log spam when a hidden/closed pipe returns ERROR_NO_DATA/BROKEN_PIPE
+    input_mod = crosvm_root / "devices" / "src" / "virtio" / "input" / "mod.rs"
+    replace_once(
+        input_mod,
+        """                    Token::InputEventsAvailable => match self.event_source.receive_events() {
+                        Err(e) => error!("error receiving events: {}", e),
+                        Ok(_cnt) => eventq_needs_interrupt |= self.send_events(),
+                    },""",
+        """                    Token::InputEventsAvailable => match self.event_source.receive_events() {
+                        Err(e) => {
+                            warn!("input event source for '{}' disconnected ({}); detaching", self.name, e);
+                            let _ = wait_ctx.delete(&self.event_source);
+                        }
+                        Ok(_cnt) => eventq_needs_interrupt |= self.send_events(),
+                    },""",
+        "crosvm virtio-input detach disconnected event source on Windows",
+    )
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
