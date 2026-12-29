@@ -15,6 +15,7 @@
 #include <future>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <mutex>
 #include <numeric>
 #include <optional>
@@ -38,6 +39,8 @@
 #include <ws2tcpip.h>
 #include <hvsocket.h>
 #include <windows.h>
+#include <dwmapi.h>
+#include <psapi.h>
 #include <wincodec.h>
 #include <shellapi.h>
 #include <shellscalingapi.h>
@@ -48,13 +51,6 @@
 #include <d3d11_4.h>
 #include <d3d11.h>
 #include <dxgi1_6.h>
-#include <mfapi.h>
-#include <mferror.h>
-#include <mfidl.h>
-#include <mfobjects.h>
-#include <mftransform.h>
-#include <codecapi.h>
-#include <icodecapi.h>
 
 #include <winrt/base.h>
 #include <winrt/Windows.Data.Json.h>

@@ -40,6 +40,7 @@ PRODUCT_PACKAGES += \
     fstab.wsa_whp.vendor_ramdisk \
     wsa_whp_init_vendor_rc \
     wsa_whp_ueventd_rc \
+    wsa_whp_overlay_frameworks_base_core \
     WsaBridge
 
 PRODUCT_COPY_FILES += \

@@ -8,46 +8,33 @@ using winrt::Windows::Data::Json::JsonValue;
 DisplaySize FitDisplaySize(int32_t width, int32_t height)
 {
     constexpr uint32_t minimum = 64;
-    constexpr uint32_t maximum = 2560;
-    constexpr uint64_t maximumPixels = 4ULL * 1024 * 1024;
+    // Match crosvm Windows WinDisplayMode soft limits (1920x1080) and gfxstream 8-pixel width alignment.
+    constexpr uint32_t maximumWidth = 1920;
+    constexpr uint32_t maximumHeight = 1080;
     width = std::max<int32_t>(width, static_cast<int32_t>(minimum));
     height = std::max<int32_t>(height, static_cast<int32_t>(minimum));
     const double scale = std::min({
         1.0,
-        static_cast<double>(maximum) / width,
-        static_cast<double>(maximum) / height,
-        std::sqrt(
-            static_cast<double>(maximumPixels)
-            / static_cast<double>(static_cast<uint64_t>(width) * height)) });
+        static_cast<double>(maximumWidth) / width,
+        static_cast<double>(maximumHeight) / height });
     auto alignedWidth = static_cast<uint32_t>(
-        std::floor(static_cast<double>(width) * scale / 16.0) * 16.0);
+        std::floor(static_cast<double>(width) * scale / 8.0) * 8.0);
     auto alignedHeight = static_cast<uint32_t>(
-        std::floor(static_cast<double>(height) * scale / 16.0) * 16.0);
-    alignedWidth = std::clamp(alignedWidth, minimum, maximum);
-    alignedHeight = std::clamp(alignedHeight, minimum, maximum);
-    while (static_cast<uint64_t>(alignedWidth) * alignedHeight > maximumPixels)
-    {
-        if (alignedWidth >= alignedHeight && alignedWidth > minimum)
-        {
-            alignedWidth -= 16;
-        }
-        else
-        {
-            alignedHeight -= 16;
-        }
-    }
+        std::floor(static_cast<double>(height) * scale / 2.0) * 2.0);
+    alignedWidth = std::clamp(alignedWidth, minimum, maximumWidth);
+    alignedHeight = std::clamp(alignedHeight, minimum, maximumHeight);
     return DisplaySize{alignedWidth, alignedHeight};
 }
 
 namespace
 {
-std::wstring ErrorText(int error)
+std::wstring Win32ErrorText(DWORD error)
 {
     wchar_t* buffer = nullptr;
     const auto count = FormatMessageW(
         FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
         nullptr,
-        static_cast<DWORD>(error),
+        error,
         0,
         reinterpret_cast<wchar_t*>(&buffer),
         0,
@@ -62,12 +49,6 @@ std::wstring ErrorText(int error)
         text.pop_back();
     }
     return text;
-}
-
-[[noreturn]] void ThrowSocket(const char* operation)
-{
-    const int error = WSAGetLastError();
-    throw std::runtime_error(std::string(operation) + " failed (" + std::to_string(error) + "): " + Narrow(ErrorText(error)));
 }
 
 void WriteLittleEndian(std::span<uint8_t> target, uint32_t value)
@@ -99,24 +80,6 @@ uint32_t ReadUInt32(std::span<const uint8_t> source)
     return value;
 }
 
-std::string GuidText(const GUID& value)
-{
-    wchar_t text[40]{};
-    StringFromGUID2(value, text, static_cast<int>(std::size(text)));
-    return Narrow(text);
-}
-
-GUID ServiceGuid(uint32_t port)
-{
-    std::wstringstream stream;
-    stream << L'{'
-           << std::hex << std::setw(8) << std::setfill(L'0') << port
-           << L"-facb-11e6-bd58-64006a7986d3}";
-    GUID result{};
-    winrt::check_hresult(IIDFromString(stream.str().c_str(), &result));
-    return result;
-}
-
 std::vector<uint8_t> DigestFile(const std::filesystem::path& path)
 {
     BCRYPT_ALG_HANDLE algorithm{};
@@ -127,7 +90,9 @@ std::vector<uint8_t> DigestFile(const std::filesystem::path& path)
     }
     DWORD objectLength = 0;
     DWORD resultLength = 0;
-    if (BCryptGetProperty(algorithm, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&objectLength), sizeof(objectLength), &resultLength, 0) < 0 ||
+    if (BCryptGetProperty(
+            algorithm, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&objectLength),
+            sizeof(objectLength), &resultLength, 0) < 0 ||
         BCryptCreateHash(algorithm, &hash, nullptr, 0, nullptr, 0, 0) < 0)
     {
         BCryptCloseAlgorithmProvider(algorithm, 0);
@@ -147,6 +112,8 @@ std::vector<uint8_t> DigestFile(const std::filesystem::path& path)
         const auto count = static_cast<ULONG>(input.gcount());
         if (count && BCryptHashData(hash, block.data(), count, 0) < 0)
         {
+            BCryptDestroyHash(hash);
+            BCryptCloseAlgorithmProvider(algorithm, 0);
             throw std::runtime_error("BCryptHashData failed");
         }
     }
@@ -160,92 +127,79 @@ std::vector<uint8_t> DigestFile(const std::filesystem::path& path)
     }
     return digest;
 }
-}
+}  // namespace
 
-HyperVStream::HyperVStream(SOCKET socket) : m_socket(socket) {}
+BridgePipeStream::BridgePipeStream(HANDLE handle) : m_handle(handle) {}
 
-HyperVStream::~HyperVStream()
+BridgePipeStream::~BridgePipeStream()
 {
     Close();
 }
 
-HyperVStream::HyperVStream(HyperVStream&& other) noexcept
-    : m_socket(other.m_socket.exchange(INVALID_SOCKET))
+BridgePipeStream::BridgePipeStream(BridgePipeStream&& other) noexcept
+    : m_handle(other.m_handle.exchange(INVALID_HANDLE_VALUE))
 {
 }
 
-HyperVStream& HyperVStream::operator=(HyperVStream&& other) noexcept
+BridgePipeStream& BridgePipeStream::operator=(BridgePipeStream&& other) noexcept
 {
     if (this != &other)
     {
         Close();
-        m_socket.store(other.m_socket.exchange(INVALID_SOCKET));
+        m_handle.store(other.m_handle.exchange(INVALID_HANDLE_VALUE));
     }
     return *this;
 }
 
-HyperVStream HyperVStream::Connect(const GUID& vmId, uint32_t port, std::chrono::milliseconds timeout)
+BridgePipeStream BridgePipeStream::Connect(
+    const std::wstring& pipePath, std::chrono::milliseconds timeout)
 {
-    SOCKET socket = ::socket(AF_HYPERV, SOCK_STREAM, HV_PROTOCOL_RAW);
-    if (socket == INVALID_SOCKET)
-    {
-        ThrowSocket("Hyper-V socket creation");
-    }
-    const ULONG milliseconds = static_cast<ULONG>(std::min<int64_t>(timeout.count(), HVSOCKET_CONNECT_TIMEOUT_MAX));
-    if (setsockopt(socket, SOL_SOCKET, HVSOCKET_CONNECT_TIMEOUT, reinterpret_cast<const char*>(&milliseconds), sizeof(milliseconds)) == SOCKET_ERROR)
-    {
-        closesocket(socket);
-        ThrowSocket("setsockopt(HVSOCKET_CONNECT_TIMEOUT)");
-    }
-    SOCKADDR_HV address{};
-    address.Family = AF_HYPERV;
-    address.VmId = vmId;
-    address.ServiceId = ServiceGuid(port);
-    if (connect(socket, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == SOCKET_ERROR)
-    {
-        const int error = WSAGetLastError();
-        closesocket(socket);
-        WSASetLastError(error);
-        ThrowSocket("Hyper-V socket connect");
-    }
-    std::cout << "hvsock connected vm=" << GuidText(vmId) << " port=0x" << std::hex << port << std::dec << '\n';
-    return HyperVStream(socket);
-}
-
-HyperVStream HyperVStream::ConnectWithRetry(const GUID& vmId, uint32_t port, std::chrono::seconds total)
-{
-    const auto deadline = std::chrono::steady_clock::now() + total;
-    size_t attempts = 0;
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
     for (;;)
     {
-        ++attempts;
-        try
+        HANDLE h = ::CreateFileW(
+            pipePath.c_str(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            nullptr);
+        if (h != INVALID_HANDLE_VALUE)
         {
-            return Connect(vmId, port, std::chrono::seconds(3));
+            return BridgePipeStream(h);
         }
-        catch (const std::exception& error)
+        const DWORD err = ::GetLastError();
+        if (err == ERROR_ACCESS_DENIED)
         {
-            if (std::chrono::steady_clock::now() >= deadline)
-            {
-                throw std::runtime_error("timed out connecting to port 0x" + std::to_string(port) + " after " +
-                    std::to_string(attempts) + " attempts: " + error.what());
-            }
-            std::this_thread::sleep_for(std::chrono::seconds(1));
+            throw std::runtime_error(
+                "access denied opening pipe " + Narrow(pipePath) + ": " + Narrow(Win32ErrorText(err)));
+        }
+        if (std::chrono::steady_clock::now() >= deadline)
+        {
+            throw BridgeTimeoutException(
+                "timed out opening pipe " + Narrow(pipePath) + " (err=" + std::to_string(err) + ")");
+        }
+        if (err == ERROR_PIPE_BUSY)
+        {
+            ::WaitNamedPipeW(pipePath.c_str(), 100);
+        }
+        else
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     }
 }
 
-void HyperVStream::SendFrame(uint16_t type, uint32_t requestId, std::span<const uint8_t> payload)
+void BridgePipeStream::SendFrame(
+    uint16_t type, uint32_t requestId, std::span<const uint8_t> payload)
 {
-    if (m_socket.load() == INVALID_SOCKET)
-    {
-        throw std::runtime_error("socket is closed");
-    }
     std::array<uint8_t, 16> header{};
     WriteLittleEndian(std::span<uint8_t>(header).first<4>(), kWsabMagic);
     WriteLittleEndian(std::span<uint8_t>(header).subspan<4, 2>(), type);
     WriteLittleEndian(std::span<uint8_t>(header).subspan<8, 4>(), requestId);
-    WriteLittleEndian(std::span<uint8_t>(header).subspan<12, 4>(), static_cast<uint32_t>(payload.size()));
+    WriteLittleEndian(
+        std::span<uint8_t>(header).subspan<12, 4>(), static_cast<uint32_t>(payload.size()));
     SendAll(header);
     if (!payload.empty())
     {
@@ -253,11 +207,12 @@ void HyperVStream::SendFrame(uint16_t type, uint32_t requestId, std::span<const 
     }
 }
 
-WireFrame HyperVStream::ReceiveFrame(std::chrono::milliseconds timeout, uint32_t maximumPayload)
+WireFrame BridgePipeStream::ReceiveFrame(
+    std::chrono::milliseconds timeout, uint32_t maximumPayload)
 {
-    SetReceiveTimeout(timeout);
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
     std::array<uint8_t, 16> header{};
-    ReceiveExactly(header);
+    ReceiveExactly(header, deadline);
     if (ReadUInt32(std::span<const uint8_t>(header).first<4>()) != kWsabMagic)
     {
         throw std::runtime_error("guest sent bad WSAB magic");
@@ -272,98 +227,349 @@ WireFrame HyperVStream::ReceiveFrame(std::chrono::milliseconds timeout, uint32_t
     const uint32_t length = ReadUInt32(std::span<const uint8_t>(header).subspan<12, 4>());
     if (length > maximumPayload)
     {
-        throw std::runtime_error("guest frame payload exceeds " + std::to_string(maximumPayload) + " bytes");
+        throw std::runtime_error(
+            "guest frame payload exceeds " + std::to_string(maximumPayload) + " bytes");
     }
     result.payload.resize(length);
     if (length)
     {
-        ReceiveExactly(result.payload);
+        ReceiveExactly(result.payload, deadline);
     }
     return result;
 }
 
-void HyperVStream::SetReceiveTimeout(std::chrono::milliseconds timeout)
+void BridgePipeStream::SendAll(std::span<const uint8_t> bytes)
 {
-    const DWORD milliseconds = static_cast<DWORD>(std::min<int64_t>(timeout.count(), 0x7fffffff));
-    if (setsockopt(
-            m_socket.load(), SOL_SOCKET, SO_RCVTIMEO,
-            reinterpret_cast<const char*>(&milliseconds), sizeof(milliseconds)) == SOCKET_ERROR)
+    const HANDLE h = m_handle.load(std::memory_order_acquire);
+    if (h == INVALID_HANDLE_VALUE)
     {
-        ThrowSocket("setsockopt(SO_RCVTIMEO)");
+        throw BridgeClosedException("pipe is closed");
     }
-}
-
-void HyperVStream::SendAll(std::span<const uint8_t> bytes)
-{
-    const SOCKET socket = m_socket.load();
-    if (socket == INVALID_SOCKET)
+    HANDLE evt = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!evt)
     {
-        throw std::runtime_error("socket is closed");
+        throw std::runtime_error("CreateEventW failed");
     }
+    auto cleanup = [&] { ::CloseHandle(evt); };
     size_t offset = 0;
     while (offset < bytes.size())
     {
-        const auto count = send(socket, reinterpret_cast<const char*>(bytes.data() + offset),
-            static_cast<int>(std::min<size_t>(bytes.size() - offset, INT_MAX)), 0);
-        if (count == SOCKET_ERROR || count == 0)
+        ::ResetEvent(evt);
+        OVERLAPPED ov{};
+        ov.hEvent = evt;
+        DWORD written = 0;
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(bytes.size() - offset, 64 * 1024));
+        const BOOL ok = ::WriteFile(h, bytes.data() + offset, chunk, &written, &ov);
+        if (!ok)
         {
-            ThrowSocket("send");
-        }
-        offset += static_cast<size_t>(count);
-    }
-}
-
-void HyperVStream::ReceiveExactly(std::span<uint8_t> bytes)
-{
-    const SOCKET socket = m_socket.load();
-    if (socket == INVALID_SOCKET)
-    {
-        throw std::runtime_error("socket is closed");
-    }
-    size_t offset = 0;
-    while (offset < bytes.size())
-    {
-        const auto count = recv(socket, reinterpret_cast<char*>(bytes.data() + offset),
-            static_cast<int>(std::min<size_t>(bytes.size() - offset, INT_MAX)), 0);
-        if (count == SOCKET_ERROR)
-        {
-            if (WSAGetLastError() == WSAETIMEDOUT && offset == 0)
+            const DWORD err = ::GetLastError();
+            if (err == ERROR_IO_PENDING)
             {
-                throw SocketTimeoutException("timed out waiting for the next Hyper-V frame");
+                const DWORD waitRes = ::WaitForSingleObject(evt, 30000);
+                if (waitRes != WAIT_OBJECT_0)
+                {
+                    ::CancelIoEx(h, &ov);
+                    cleanup();
+                    throw BridgeTimeoutException("timed out writing to control pipe");
+                }
+                if (!::GetOverlappedResult(h, &ov, &written, FALSE))
+                {
+                    const DWORD ovErr = ::GetLastError();
+                    cleanup();
+                    throw BridgeClosedException(
+                        "control pipe write closed (err=" + std::to_string(ovErr) + ")");
+                }
             }
-            ThrowSocket("recv");
+            else
+            {
+                cleanup();
+                throw BridgeClosedException(
+                    "control pipe write failed (err=" + std::to_string(err) + ")");
+            }
         }
-        if (count == 0)
+        if (written == 0)
         {
-            throw std::runtime_error("Hyper-V socket closed by guest");
+            cleanup();
+            throw BridgeClosedException("control pipe wrote 0 bytes");
         }
-        offset += static_cast<size_t>(count);
+        offset += written;
     }
+    cleanup();
 }
 
-void HyperVStream::Close() noexcept
+void BridgePipeStream::ReceiveExactly(
+    std::span<uint8_t> bytes, std::chrono::steady_clock::time_point deadline)
 {
-    const SOCKET socket = m_socket.exchange(INVALID_SOCKET);
-    if (socket != INVALID_SOCKET)
+    const HANDLE h = m_handle.load(std::memory_order_acquire);
+    if (h == INVALID_HANDLE_VALUE)
     {
-        shutdown(socket, SD_BOTH);
-        closesocket(socket);
+        throw BridgeClosedException("pipe is closed");
+    }
+    HANDLE evt = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!evt)
+    {
+        throw std::runtime_error("CreateEventW failed");
+    }
+    auto cleanup = [&] { ::CloseHandle(evt); };
+    size_t offset = 0;
+    while (offset < bytes.size())
+    {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline)
+        {
+            cleanup();
+            throw BridgeTimeoutException("timed out reading from control pipe");
+        }
+        const DWORD remainMs = static_cast<DWORD>(std::clamp<int64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count(),
+            1,
+            0x7fffffff));
+        ::ResetEvent(evt);
+        OVERLAPPED ov{};
+        ov.hEvent = evt;
+        DWORD got = 0;
+        const DWORD want = static_cast<DWORD>(std::min<size_t>(bytes.size() - offset, 64 * 1024));
+        const BOOL ok = ::ReadFile(h, bytes.data() + offset, want, &got, &ov);
+        if (!ok)
+        {
+            const DWORD err = ::GetLastError();
+            if (err == ERROR_IO_PENDING)
+            {
+                const DWORD waitRes = ::WaitForSingleObject(evt, remainMs);
+                if (waitRes != WAIT_OBJECT_0)
+                {
+                    ::CancelIoEx(h, &ov);
+                    ::GetOverlappedResult(h, &ov, &got, TRUE);
+                    cleanup();
+                    throw BridgeTimeoutException("timed out waiting for guest control frame");
+                }
+                if (!::GetOverlappedResult(h, &ov, &got, FALSE))
+                {
+                    const DWORD ovErr = ::GetLastError();
+                    cleanup();
+                    throw BridgeClosedException(
+                        "control pipe closed by guest (err=" + std::to_string(ovErr) + ")");
+                }
+            }
+            else
+            {
+                cleanup();
+                throw BridgeClosedException(
+                    "control pipe read failed (err=" + std::to_string(err) + ")");
+            }
+        }
+        if (got == 0)
+        {
+            cleanup();
+            throw BridgeClosedException("control pipe EOF");
+        }
+        offset += got;
+    }
+    cleanup();
+}
+
+void BridgePipeStream::Close() noexcept
+{
+    const HANDLE h = m_handle.exchange(INVALID_HANDLE_VALUE, std::memory_order_acq_rel);
+    if (h != INVALID_HANDLE_VALUE)
+    {
+        ::CancelIoEx(h, nullptr);
+        ::CloseHandle(h);
     }
 }
 
-void HyperVStream::CancelReceive() noexcept
+DisplayControlClient::DisplayControlClient(std::wstring pipePath)
+    : m_pipePath(std::move(pipePath))
 {
-    Close();
 }
 
-ControlClient::ControlClient(HyperVStream stream) : m_stream(std::move(stream)) {}
+void DisplayControlClient::WaitReady(std::chrono::seconds timeout)
+{
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;)
+    {
+        try
+        {
+            JsonObject cmd;
+            cmd.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"list"));
+            const auto resp = SendCommand(cmd, std::chrono::seconds(3));
+            if (resp.GetNamedBoolean(L"ok"))
+            {
+                return;
+            }
+        }
+        catch (...)
+        {
+        }
+        if (std::chrono::steady_clock::now() >= deadline)
+        {
+            throw std::runtime_error(
+                "timed out waiting for crosvm WSA_DISPLAY_CTRL_PIPE: " + Narrow(m_pipePath));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+}
+
+uint32_t DisplayControlClient::AddDisplay(
+    uint32_t width, uint32_t height, uint32_t dpi, uint32_t refreshRate)
+{
+    JsonObject cmd;
+    cmd.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"add"));
+    cmd.SetNamedValue(L"width", JsonValue::CreateNumberValue(width));
+    cmd.SetNamedValue(L"height", JsonValue::CreateNumberValue(height));
+    cmd.SetNamedValue(L"dpi", JsonValue::CreateNumberValue(dpi));
+    cmd.SetNamedValue(L"refresh_rate", JsonValue::CreateNumberValue(refreshRate));
+    const auto resp = SendCommand(cmd);
+    if (!resp.GetNamedBoolean(L"ok"))
+    {
+        throw std::runtime_error(
+            "crosvm display add failed: " + ToUtf8(resp.Stringify().c_str()));
+    }
+    const auto scanoutId = static_cast<uint32_t>(resp.GetNamedNumber(L"scanout_id"));
+    std::cout << "crosvm_display_add scanout_id=" << scanoutId
+              << " size=" << width << "x" << height
+              << " dpi=" << dpi << " rr=" << refreshRate << '\n';
+    return scanoutId;
+}
+
+void DisplayControlClient::ResizeDisplay(
+    uint32_t scanoutId, uint32_t width, uint32_t height, uint32_t dpi, uint32_t refreshRate)
+{
+    JsonObject cmd;
+    cmd.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"resize"));
+    cmd.SetNamedValue(L"scanout_id", JsonValue::CreateNumberValue(scanoutId));
+    cmd.SetNamedValue(L"width", JsonValue::CreateNumberValue(width));
+    cmd.SetNamedValue(L"height", JsonValue::CreateNumberValue(height));
+    cmd.SetNamedValue(L"dpi", JsonValue::CreateNumberValue(dpi));
+    cmd.SetNamedValue(L"refresh_rate", JsonValue::CreateNumberValue(refreshRate));
+    const auto resp = SendCommand(cmd);
+    if (!resp.GetNamedBoolean(L"ok"))
+    {
+        throw std::runtime_error(
+            "crosvm display resize failed: " + ToUtf8(resp.Stringify().c_str()));
+    }
+    std::cout << "crosvm_display_resize scanout_id=" << scanoutId
+              << " size=" << width << "x" << height
+              << " dpi=" << dpi << " rr=" << refreshRate << '\n';
+}
+
+void DisplayControlClient::RemoveDisplay(uint32_t scanoutId)
+{
+    JsonObject cmd;
+    cmd.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"remove"));
+    cmd.SetNamedValue(L"scanout_id", JsonValue::CreateNumberValue(scanoutId));
+    const auto resp = SendCommand(cmd);
+    if (!resp.GetNamedBoolean(L"ok"))
+    {
+        throw std::runtime_error(
+            "crosvm display remove failed: " + ToUtf8(resp.Stringify().c_str()));
+    }
+    std::cout << "crosvm_display_remove scanout_id=" << scanoutId << '\n';
+}
+
+JsonObject DisplayControlClient::SendCommand(
+    const JsonObject& command, std::chrono::milliseconds timeout)
+{
+    std::lock_guard lock(m_mutex);
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    for (;;)
+    {
+        pipe = ::CreateFileW(
+            m_pipePath.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (pipe != INVALID_HANDLE_VALUE)
+        {
+            break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline)
+        {
+            throw std::runtime_error(
+                "cannot connect to WSA_DISPLAY_CTRL_PIPE (err="
+                + std::to_string(::GetLastError()) + ")");
+        }
+        ::WaitNamedPipeW(m_pipePath.c_str(), 100);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    auto line = ToUtf8(command.Stringify().c_str()) + "\n";
+    DWORD written = 0;
+    const BOOL wok = ::WriteFile(
+        pipe, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+    if (!wok || written != line.size())
+    {
+        const DWORD err = ::GetLastError();
+        ::CloseHandle(pipe);
+        throw std::runtime_error("WSA_DISPLAY_CTRL_PIPE write failed (err=" + std::to_string(err) + ")");
+    }
+    std::string response;
+    char buf[1024];
+    for (;;)
+    {
+        DWORD got = 0;
+        if (!::ReadFile(pipe, buf, sizeof(buf), &got, nullptr) || got == 0)
+        {
+            break;
+        }
+        response.append(buf, got);
+        if (response.find('\n') != std::string::npos)
+        {
+            break;
+        }
+    }
+    ::CloseHandle(pipe);
+    const auto nl = response.find('\n');
+    if (nl != std::string::npos)
+    {
+        response.resize(nl);
+    }
+    if (response.empty())
+    {
+        throw std::runtime_error("empty response from WSA_DISPLAY_CTRL_PIPE");
+    }
+    return JsonObject::Parse(winrt::to_hstring(response));
+}
+
+ControlClient::ControlClient(BridgePipeStream stream) : m_stream(std::move(stream)) {}
+
+std::unique_ptr<ControlClient> ControlClient::ConnectAndHelloWithRetry(
+    const std::wstring& pipePath,
+    std::chrono::seconds totalWait,
+    uint32_t requiredMinor)
+{
+    const auto deadline = std::chrono::steady_clock::now() + totalWait;
+    size_t attempts = 0;
+    std::string lastError;
+    for (;;)
+    {
+        ++attempts;
+        try
+        {
+            auto stream = BridgePipeStream::Connect(pipePath, std::chrono::seconds(3));
+            auto client = std::make_unique<ControlClient>(std::move(stream));
+            client->Hello(requiredMinor);
+            std::cout << "bridge_pipe_connected attempts=" << attempts
+                      << " session_id=" << client->SessionId() << '\n';
+            return client;
+        }
+        catch (const std::exception& error)
+        {
+            lastError = error.what();
+            if (std::chrono::steady_clock::now() >= deadline)
+            {
+                throw std::runtime_error(
+                    "timed out connecting to WHP bridge pipe after " + std::to_string(attempts)
+                    + " attempts: " + lastError);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+    }
+}
 
 std::string ControlClient::Hello(uint32_t requiredMinor)
 {
     JsonObject payload;
     payload.SetNamedValue(L"major", JsonValue::CreateNumberValue(1));
     payload.SetNamedValue(L"minor", JsonValue::CreateNumberValue(requiredMinor));
-    payload.SetNamedValue(L"client", JsonValue::CreateStringValue(L"wsa-c2-window"));
+    payload.SetNamedValue(L"client", JsonValue::CreateStringValue(L"wsa-c2-window-whp"));
     const auto response = Request(kHello, payload);
     if (static_cast<uint32_t>(response.GetNamedNumber(L"major")) != 1 ||
         static_cast<uint32_t>(response.GetNamedNumber(L"minor")) < requiredMinor)
@@ -411,18 +617,17 @@ void ControlClient::Install(const std::filesystem::path& apkPath, std::string_vi
     begin.SetNamedValue(L"sha256", JsonValue::CreateStringValue(winrt::to_hstring(Sha256(apkPath))));
     m_stream.SendFrame(kInstallBegin, requestId, Bytes(begin));
     auto frame = m_stream.ReceiveFrame(std::chrono::seconds(30), kMaxJson);
-    if (frame.type == kError || frame.type != (kResponse | kInstallBegin) || frame.requestId != requestId)
+    if (frame.type == kError)
     {
-        if (frame.type == kError)
-        {
-            ThrowGuestError(frame);
-        }
+        ThrowGuestError(frame);
+    }
+    if (frame.type != (kResponse | kInstallBegin) || frame.requestId != requestId)
+    {
         throw std::runtime_error("InstallBegin response did not match request");
     }
     std::ifstream input(apkPath, std::ios::binary);
     std::vector<uint8_t> chunk(kMaxData);
     uint64_t sent = 0;
-    uint64_t nextProgress = 16ULL << 20;
     while (input)
     {
         input.read(reinterpret_cast<char*>(chunk.data()), static_cast<std::streamsize>(chunk.size()));
@@ -431,11 +636,6 @@ void ControlClient::Install(const std::filesystem::path& apkPath, std::string_vi
         {
             m_stream.SendFrame(kInstallData, requestId, std::span<const uint8_t>(chunk.data(), count));
             sent += count;
-            if (sent >= nextProgress)
-            {
-                std::cout << "install_streamed_bytes=" << sent << '\n';
-                nextProgress += 16ULL << 20;
-            }
         }
     }
     if (sent != size)
@@ -460,9 +660,15 @@ void ControlClient::Install(const std::filesystem::path& apkPath, std::string_vi
 }
 
 JsonObject ControlClient::OpenApp(
-    uint32_t windowId, std::string_view packageName, std::string_view activity,
-    uint32_t width, uint32_t height, uint32_t densityDpi, uint32_t fps, bool lowLatency,
-    std::string_view networkUrl)
+    uint32_t windowId,
+    std::string_view packageName,
+    std::string_view activity,
+    uint32_t scanoutId,
+    uint32_t width,
+    uint32_t height,
+    uint32_t densityDpi,
+    uint32_t fps,
+    const std::map<std::string, std::string>& stringExtras)
 {
     JsonObject payload;
     payload.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(windowId));
@@ -471,23 +677,23 @@ JsonObject ControlClient::OpenApp(
     {
         payload.SetNamedValue(L"activity", JsonValue::CreateStringValue(winrt::to_hstring(activity)));
     }
+    payload.SetNamedValue(L"scanoutId", JsonValue::CreateNumberValue(scanoutId));
     payload.SetNamedValue(L"width", JsonValue::CreateNumberValue(width));
     payload.SetNamedValue(L"height", JsonValue::CreateNumberValue(height));
     payload.SetNamedValue(L"densityDpi", JsonValue::CreateNumberValue(densityDpi));
     payload.SetNamedValue(L"fps", JsonValue::CreateNumberValue(fps));
-    if (lowLatency)
+    if (!stringExtras.empty())
     {
-        payload.SetNamedValue(L"lowLatency", JsonValue::CreateBooleanValue(true));
+        JsonObject extras;
+        for (const auto& [k, v] : stringExtras)
+        {
+            extras.SetNamedValue(
+                winrt::to_hstring(k),
+                JsonValue::CreateStringValue(winrt::to_hstring(v)));
+        }
+        payload.SetNamedValue(L"stringExtras", extras);
     }
-    if (!networkUrl.empty())
-    {
-        JsonObject stringExtras;
-        stringExtras.SetNamedValue(
-            L"network_url",
-            JsonValue::CreateStringValue(winrt::to_hstring(networkUrl)));
-        payload.SetNamedValue(L"stringExtras", stringExtras);
-    }
-    return Request(kOpenApp, payload);
+    return Request(kOpenApp, payload, std::chrono::seconds(45));
 }
 
 JsonObject ControlClient::CloseWindow(uint32_t windowId)
@@ -502,8 +708,7 @@ JsonObject ControlClient::UpdateGeometry(
     uint32_t width,
     uint32_t height,
     uint32_t densityDpi,
-    uint32_t expectedGeometryVersion,
-    bool lowLatency)
+    uint32_t expectedGeometryVersion)
 {
     JsonObject payload;
     payload.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(windowId));
@@ -511,12 +716,8 @@ JsonObject ControlClient::UpdateGeometry(
     payload.SetNamedValue(L"height", JsonValue::CreateNumberValue(height));
     payload.SetNamedValue(L"densityDpi", JsonValue::CreateNumberValue(densityDpi));
     payload.SetNamedValue(
-        L"expectedGeometryVersion",
-        JsonValue::CreateNumberValue(expectedGeometryVersion));
-    payload.SetNamedValue(
-        L"lowLatency",
-        JsonValue::CreateBooleanValue(lowLatency));
-    return Request(kUpdateGeometry, payload);
+        L"expectedGeometryVersion", JsonValue::CreateNumberValue(expectedGeometryVersion));
+    return Request(kUpdateGeometry, payload, std::chrono::seconds(30));
 }
 
 JsonObject ControlClient::SetFocus(uint32_t windowId, bool focused)
@@ -532,7 +733,8 @@ JsonObject ControlClient::Input(const JsonObject& payload)
     return Request(kInput, payload);
 }
 
-JsonObject ControlClient::Request(uint16_t type, const JsonObject& payload, std::chrono::seconds timeout)
+JsonObject ControlClient::Request(
+    uint16_t type, const JsonObject& payload, std::chrono::seconds timeout)
 {
     std::lock_guard lock(m_requestMutex);
     const auto requestId = m_nextRequestId++;
@@ -543,7 +745,7 @@ JsonObject ControlClient::Request(uint16_t type, const JsonObject& payload, std:
         const auto now = std::chrono::steady_clock::now();
         if (now >= deadline)
         {
-            throw std::runtime_error("control request timed out");
+            throw BridgeTimeoutException("control request timed out");
         }
         auto frame = m_stream.ReceiveFrame(
             std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now),
@@ -590,12 +792,6 @@ JsonObject ControlClient::Parse(const std::vector<uint8_t>& payload)
     return JsonObject::Parse(winrt::to_hstring(text));
 }
 
-std::string JsonString(std::string_view value)
-{
-    JsonValue string = JsonValue::CreateStringValue(winrt::to_hstring(value));
-    return ToUtf8(string.Stringify().c_str());
-}
-
 std::string ToUtf8(const std::wstring& value)
 {
     return Narrow(value);
@@ -618,6 +814,18 @@ uint64_t QueryPerformanceNow()
     LARGE_INTEGER value{};
     QueryPerformanceCounter(&value);
     return static_cast<uint64_t>(value.QuadPart);
+}
+
+uint64_t QueryQpcUs()
+{
+    static LARGE_INTEGER freq = [] {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return f;
+    }();
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    return static_cast<uint64_t>((now.QuadPart * 1000000LL) / (freq.QuadPart ? freq.QuadPart : 1));
 }
 
 double QueryPerformanceMilliseconds(uint64_t ticks)

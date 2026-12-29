@@ -34,13 +34,13 @@ A2 已提供 [测试夹具](../aosp-overlays/wsa-tests/README.md)。未裁剪的
 ## C. 非管理员宿主桥与跨进程零拷贝多窗口
 
 - [x] **C1：非管理员本地控制通道（WHP Named Pipe ↔ `AF_VSOCK` `0x5753`）。** 将 `Wsa.Host.Bridge`、`wsa-hostctl` 与 [宿主桥协议](protocol.md) 同步迁移至 WHP 非管理员本地传输（`crosvm` `WSA_VSOCK_HOST_PORTS=22355` 暴露用户态多实例命名管道 `\\.\pipe\<host-guid>\vsock-guest-22355` 并修复上游 Windows `vsock.rs` 3 KiB RX 描述符上限与 `OP_SHUTDOWN`），在**普通用户（Medium Integrity，`S-1-16-8192`）**、0 个 `adb.exe` 进程下跑通全部 **26/26** 控制验收（握手、安装 0.4 s、启动、关闭、会话接管、错误拒绝、重连），SELinux `Enforcing` 且 `wsa_bridge_app` AVC 拒绝为 0，同运行时重跑 B2 回归 PASS（冷启 19.8 s / 暖启 9.9 s）。证据见 [交接记录](status.md#c1whp--2026-12-29--通过)。依赖：B2。验收：C1。
-- [ ] **C2：单应用窗口跨进程零拷贝 WinUI 3 呈现。** 重构 `host/src/wsa-c2-window` 与 `WsaBridge`：
-  - 彻底移除来宾 `MediaCodec` H.264 编码器、视频流 `0x5754` socket 和宿主 Media Foundation H.264 MFT；
-  - 改由 `crosvm` + `gfxstream` `WsaZeroCopySink` 通过 Win32 共享纹理 NT Handle + 双向 `ID3D11Fence` 时间线信号量直接将独立硬件显示器的 GPU 帧零拷贝同步到 WinUI 3 `SwapChainPanel`；
-  - 保留 PMv2 高 DPI、`CompositionScale` 逆矩阵、原生 resize/maximize/restore（真实改变 Android 显示几何与共享纹理代际，非拉伸像素）、按 `displayId`/UID 路由的键鼠输入、窗口关闭回收，以及 60/120 Hz 刷新率跟随。依赖：C1。验收：C2。
-- [ ] **C3：双窗口跨进程零拷贝与完整窗口生命周期。** 在同一 WHP VM 中为每个 WinUI 3 `WindowRuntime` 分配独立 `virtio-gpu` scanout / Android `displayId` 与独立共享纹理 NT Handle 环：
-  - 验证响应式窗口 + 锁竖屏窗口双窗并行，原生 resize、最大化、无边框全屏、最小化/恢复、横竖布局切换（锁竖屏不拉伸）、焦点与双窗输入严格隔离、单窗关闭不影响存活窗口、零资源泄漏；
-  - 同源码重跑 C1 与 B2 回归。依赖：C2。验收：C3。
+- [x] **C2：单应用窗口跨进程零拷贝 WinUI 3 呈现。** 重构 `host/src/wsa-c2-window` 与 `WsaBridge`（协议 v1.4）：
+  - 彻底移除来宾 `MediaCodec` H.264 编码器、视频流 `0x5754` socket 和宿主 Media Foundation H.264 MFT（PE 导入 0 个 MF 编解码 DLL、运行期 `mf_codec_loaded=false`）；
+  - 改由 `crosvm` + `gfxstream` `WsaZeroCopySink` 通过 Win32 共享纹理 NT Handle + 双向 `ID3D11Fence` 时间线信号量直接将独立硬件显示器（`DisplayAddress.getPort() == scanoutId` + 静态 RRO `wsa_whp_overlay_frameworks_base_core`）的 GPU 帧零拷贝同步到 WinUI 3 `SwapChainPanel`；
+  - 在**普通用户（Medium Integrity，`S-1-16-8192`）**、0 个 `adb.exe` 下实测通过：冷启 17.8 s、`displayId=2`、`scanoutId=1`、GPU 交接延迟 **P50 `0.25 ms` / P95 `0.36 ms`**、0 丢帧、`cpu_pixel_copy_bytes=0`、PMv2 与 `CompositionScale` 1.0x/1.5x/2.0x 逆矩阵往返 PASS、原生 resize `896×704` 与恢复 `720×1080`（`streamReset=false`）、键鼠精准路由、关闭后 0 残留 task/display 与 0 AVC 拒绝。证据见 [交接记录](status.md#c2whp--2026-12-29--通过)。依赖：C1。验收：C2。
+- [x] **C3：双窗口跨进程零拷贝与完整窗口生命周期。** 在同一 WHP VM 中为每个 WinUI 3 `WindowRuntime` 分配独立 `virtio-gpu` scanout（EDID 去除标准时序回退并原子对齐 `display_info()` 与 `display_params`）、独立 Android `displayId` 与独立共享纹理 NT Handle 环：
+  - 在**普通用户（Medium Integrity，`S-1-16-8192`）**、0 个 `adb.exe` 下实测通过响应式 + 锁竖屏双窗并行：**双窗均 `57.50 fps`**（`drop_rate=0.0000`）、GPU 交接延迟 **P50 `0.17–0.27 ms` / P95 `0.29–0.37 ms`**、`cpu_pixel_copy_bytes=0`、`mf_codec_loaded=false`、原生 resize/最大化/无边框全屏/最小化恢复/横竖切换（锁竖屏硬件旋转保持 `portrait` 不拉伸）、双窗输入严格隔离（`C3_ONE`/`C3_TWO`/`C3_RESIZED`/`C3_LOCKED`/`C3_SURVIVOR` 0 串窗）、单窗关闭存活与零显存/display 残留；
+  - 同源码重跑 C1（26/26 PASS）与 B2（冷启 19.8 s / 暖启 11.4 s / `native_vulkan_ahb_angle_3x=PASS` / `run=1->2` PASS）回归全部通过。证据见 [交接记录](status.md#c3whp--2026-12-29--通过)。依赖：C2。验收：C3。
 
 ## D. WHP 发行收敛
 

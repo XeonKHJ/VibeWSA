@@ -1,4 +1,4 @@
-# 宿主桥协议 v1.3
+# 宿主桥协议 v1.4
 
 Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBridge](../aosp-overlays/wsa-bridge/README.md)，宿主 [Wsa.Host.Bridge](../host/README.md)。本文是两端的共同规范；改协议时两端与本文同一提交更新。
 
@@ -39,18 +39,16 @@ Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBrid
 
 | type | 名称 | 方向 | 负载 | 成功响应负载 |
 |---|---|---|---|---|
-| `0x0001` | `Hello` | 宿主→来宾 | `{"major":1,"minor":N,"client":"..."}` | `{"major":1,"minor":min(N,3),"server":"...","sessionId":"<16 hex>","maxJson":65536,"maxData":1048576,"sdk":37,"fingerprint":"...","buildType":"user|userdebug","buildTags":"dev-keys|release-keys|test-keys","secure":true,"debuggable":false,"selinuxEnforced":true,"adbTcpPort":-1}` |
+| `0x0001` | `Hello` | 宿主→来宾 | `{"major":1,"minor":N,"client":"..."}` | `{"major":1,"minor":min(N,4),"server":"...","sessionId":"<16 hex>","maxJson":65536,"maxData":1048576,"sdk":37,"fingerprint":"...","buildType":"user|userdebug","buildTags":"dev-keys|release-keys|test-keys","secure":true,"debuggable":false,"selinuxEnforced":true,"adbTcpPort":-1}` |
 | `0x0002` | `Ping` | 宿主→来宾 | 空 | `{}` |
 | `0x0010` | `InstallBegin` | 宿主→来宾 | `{"packageName":"...","size":N,"sha256":"<64 hex>"}` | `{}` |
 | `0x0011` | `InstallData` | 宿主→来宾 | APK 字节片段 | 无（出错时回 `Error`） |
 | `0x0012` | `InstallCommit` | 宿主→来宾 | `{}` | `{"packageName":"...","versionCode":N}` |
-| `0x0020` | `OpenApp` | 宿主→来宾 | C1：`{"windowId":W,"packageName":"...","activity":"可选"}`；可选 `stringExtras` 是字符串对象，最多 8 项；C2：再加 `width`、`height`、`densityDpi`、可选 `fps` 和可选 `lowLatency` | C1：原响应；C2：再含 `streamPort`、`width`、`height`、`densityDpi`、`fps`、`codec`、`geometryVersion` |
-| `0x0021` | `CloseWindow` | 宿主→来宾 | `{"windowId":W}` | `{"windowId":W,"taskRemoved":true}`；C2 另外返回 `streamClosed` 与 `displayReleased` |
-| `0x0022` | `UpdateGeometry` | 宿主→来宾 | v1.2：`{"windowId":W,"width":X,"height":Y,"densityDpi":D,"expectedGeometryVersion":G,"lowLatency":可选bool}` | `{"windowId":W,"width":X,"height":Y,"densityDpi":D,"displayId":N,"geometryVersion":G2,"streamReset":bool}` |
+| `0x0020` | `OpenApp` | 宿主→来宾 | C1：`{"windowId":W,"packageName":"...","activity":"可选"}`；可选 `stringExtras` 最多 8 项；v1.4 WHP 零拷贝窗口：再加 `scanoutId`（1..15）、`width`、`height`、`densityDpi` 与可选 `fps`（1..240） | C1：原响应（`displayId=0`）；v1.4 零拷贝窗口：再含 `scanoutId`、`width`、`height`、`densityDpi`、`fps`、`geometryVersion`、`zeroCopy:true`（`displayId!=0`） |
+| `0x0021` | `CloseWindow` | 宿主→来宾 | `{"windowId":W}` | `{"windowId":W,"taskRemoved":true,"streamClosed":false,"displayReleased":bool}` |
+| `0x0022` | `UpdateGeometry` | 宿主→来宾 | v1.4：`{"windowId":W,"width":X,"height":Y,"densityDpi":D,"expectedGeometryVersion":G}` | `{"windowId":W,"width":X,"height":Y,"densityDpi":D,"displayId":N,"geometryVersion":G2,"streamReset":false}` |
 | `0x0023` | `SetFocus` | 宿主→来宾 | `{"windowId":W,"focused":true}` | `{"windowId":W,"focused":true}` |
-| `0x0024` | `Input` | 宿主→来宾 | C2 请求；v1.2 再加 `geometryVersion`；合并后的 pointer `move` 可加 `coalesced:true` | `{"windowId":W,"accepted":true,"kind":"..."}` |
-| `0x0030` | `StreamHello` | 宿主→来宾（`0x5754`） | C2：`{"sessionId":"<16 hex>","windowId":W}`；C3 再加 `expectedGeometryVersion` | `{"codec":"video/avc","width":...,"height":...,"densityDpi":...,"fps":...,"displayId":D,"annexB":true,"geometryVersion":G,"guestMonotonicUs":...}` |
-| `0x0031` | `VideoFrame` | 来宾→宿主（`0x5754`） | 负载见下方 | 无 |
+| `0x0024` | `Input` | 宿主→来宾 | `{"windowId":W,"geometryVersion":G,"kind":"pointer|key",...}`；合并后的 pointer `move` 可加 `coalesced:true` | `{"windowId":W,"accepted":true,"kind":"..."}` |
 | `0x8000 \| type` | 响应 | 来宾→宿主 | 见上 | |
 | `0xFFFF` | `Error` | 来宾→宿主 | `{"code":"...","message":"...","fatal":bool}` | |
 
@@ -94,6 +92,15 @@ C2 初始小流可发送 `lowLatency=true`，将 AVC encoder 配置为 `latency=
 与当前几何完全相同时，来宾返回同一 `geometryVersion`、`streamReset=false`，宿主不得重建 decode/present pipeline。DPI 变化即使像素尺寸未变也会增加版本，因为 Android density/config 会变化。
 
 v1.2 `Input` 的 `geometryVersion` 必须等于窗口当前版本。失配输入返回 `INPUT_REJECTED`，避免 resize 期间的坐标用旧尺寸送到新 display。`VideoFrame` 的 geometry version 必须与该连接的 `StreamHello` 一致；宿主丢弃失配帧而不是缩放旧帧。`coalesced` 只标记宿主已把连续 drag move 合并为当前最新坐标；来宾可把该 move 的注入同步降为等待结果，`down`、`up`、`cancel` 和键盘仍等待完成。
+
+### v1.4 WHP 硬件显示器与跨进程零拷贝扩展（活跃主线）
+
+WHP 路线彻底移除来宾 `MediaCodec` H.264 编码器、私有 `VirtualDisplay` 及 `0x5754` 视频流端口（保留上述历史 v1.1/v1.2 说明仅供 `milestone/hyperv-gen2-d1-pass` 对照）。协商 `minor >= 4` 后，独立应用窗口改由宿主 `crosvm` + `gfxstream` `WsaZeroCopySink` 驱动真实 `virtio-gpu` 硬件 scanout 并经 Win32 NT Handle + 共享时间线 Fence 零拷贝呈现：
+
+1. **创建显示与绑定窗口：** 宿主先经 `crosvm` 控制管道（`WSA_DISPLAY_CTRL_PIPE`）发送 `{"cmd":"add","width":W,"height":H,"dpi":D,"refresh_rate":FPS}` 分配独立 `scanoutId`（`1..15`），再向 `WsaBridge` 发送带 `scanoutId`、`width`、`height`、`densityDpi` 与 `fps`（`1..240`，缺省 60）的 `OpenApp`。`WsaBridge` 通过 `DisplayAddress.Physical.getPort() == scanoutId` 定位对应的非默认 Android 物理显示器（`displayId != 0`），同步精确 `densityDpi`，在该 `displayId` 上启动目标 Activity 并返回 `zeroCopy: true`、`geometryVersion: 1`；不回退到默认显示器。
+2. **原地动态几何变更：** 宿主窗口缩放/最大化/全屏时，先经 `WSA_DISPLAY_CTRL_PIPE` 发送 `{"cmd":"resize","scanout_id":S,"width":W,"height":H,"dpi":D,"refresh_rate":FPS}` 触发 `virtio-gpu` DRM 热插拔与 `ranchu HWC3` 原地 `updateParameters`（保留 `displayId` 与 Android `Task`），再向 `WsaBridge` 发送 `UpdateGeometry`。`WsaBridge` 等待 `DisplayManager.getDisplay(displayId)` 的真实尺寸同步为 `W x H`、更新 `densityDpi`、递增 `geometryVersion` 并返回 `streamReset: false`。`gfxstream` `WsaZeroCopySink` 在下一帧自动以新尺寸重附着 3 槽共享 D3D11 NT Handle 纹理环与双时间线 Fence，无需重建任何连接。
+3. **关闭回收：** 宿主先调用 `CloseWindow` 让来宾移除 `Task` 并清除强制 DPI 覆写，再经 `WSA_DISPLAY_CTRL_PIPE` 发送 `{"cmd":"remove","scanout_id":S}` 触发 `crosvm` 移除硬件 scanout 并回调 `gfxstream_wsa_remove_scanout(S)` 释放该窗口全部 Vulkan/D3D11 共享显存。
+4. **C1 兼容：** 未指定 `scanoutId` 与几何的 `OpenApp` 保持 C1 行为在默认显示器（`displayId = 0`）启动。
 
 ### v1.3 发行观察扩展
 

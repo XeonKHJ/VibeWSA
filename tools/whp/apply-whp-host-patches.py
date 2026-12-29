@@ -761,6 +761,44 @@ impl DisplayInfo {
     edid[12..16].copy_from_slice(&serial_id.to_le_bytes());""",
         "crosvm edid.rs use per-scanout serial_id",
     )
+    replace_once(
+        edid_path,
+        """fn populate_standard_timings(edid: &mut [u8]) -> VirtioGpuResult {
+    let resolutions = [
+        Resolution::new(1440, 900),
+        Resolution::new(1600, 900),
+        Resolution::new(800, 600),
+        Resolution::new(1680, 1050),
+        Resolution::new(1856, 1392),
+        Resolution::new(1280, 1024),
+        Resolution::new(1400, 1050),
+        Resolution::new(1920, 1200),
+    ];
+
+    // Index 0 is horizontal pixels / 8 - 31
+    // Index 1 is a combination of the refresh_rate - 60 (so we are setting to 0, for now) and two
+    // bits for the aspect ratio.
+    for (index, r) in resolutions.iter().enumerate() {
+        edid[0x26 + (index * 2)] = (r.width / 8 - 31) as u8;
+        let ar_bits = match r.get_aspect_ratio() {
+            (8, 5) => 0x0,
+            (4, 3) => 0x1,
+            (5, 4) => 0x2,
+            (16, 9) => 0x3,
+            (x, y) => return Err(ErrEdid(format!("Unsupported aspect ratio: {x} {y}"))),
+        };
+        edid[0x27 + (index * 2)] = ar_bits;
+    }
+    Ok(OkNoData)
+}""",
+        """fn populate_standard_timings(edid: &mut [u8]) -> VirtioGpuResult {
+    // Mark all 8 legacy standard timing slots unused (0x01, 0x01 per VESA E-EDID 1.4)
+    // so DRM/HWC3 only sees the exact requested detailed timing mode and never falls back to 1920x1200.
+    edid[0x26..0x36].fill(0x01);
+    Ok(OkNoData)
+}""",
+        "crosvm edid.rs omit synthetic standard timings so only exact requested mode is advertised",
+    )
 
     # 5. Multi-scanout zero-copy routing + dynamic resize/add/list helpers in virtio_gpu.rs
     vgpu_path = crosvm_root / "devices" / "src" / "virtio" / "gpu" / "virtio_gpu.rs"
@@ -964,6 +1002,24 @@ pub fn to_rutabaga_descriptor(s: SafeDescriptor) -> RutabagaDescriptor {""",
     )
     replace_once(
         vgpu_path,
+        """                    .map_or((0, 0, false), |scanout| {
+                        (scanout.width, scanout.height, true)
+                    })""",
+        """                    .map_or((0, 0, false), |scanout| {
+                        // Always derive GET_DISPLAY_INFO from display_params (matching GET_EDID)
+                        // so an in-flight old-size SET_SCANOUT rect during resize cannot shrink
+                        // GET_DISPLAY_INFO below the new EDID mode and cause DRM to filter it out.
+                        let (w, h) = scanout
+                            .display_params
+                            .as_ref()
+                            .map(|p| p.get_virtual_display_size())
+                            .unwrap_or((scanout.width, scanout.height));
+                        (w, h, true)
+                    })""",
+        "crosvm virtio_gpu.rs keep display_info consistent with display_params EDID during resize",
+    )
+    replace_once(
+        vgpu_path,
         """        scanout.resource_id = Some(resource_id);
 
         Ok(OkNoData)""",
@@ -977,8 +1033,244 @@ pub fn to_rutabaga_descriptor(s: SafeDescriptor) -> RutabagaDescriptor {""",
         "crosvm virtio_gpu.rs bind resource scanout in update_scanout_resource",
     )
 
-    # 6. Expose WSA_DISPLAY_CTRL_PIPE JSON-lines display hotplug/resize control in gpu/mod.rs
+    # 6. Expose WSA_DISPLAY_CTRL_PIPE JSON-lines display hotplug/resize control in BOTH
+    #    gpu/mod.rs (single-process Frontend helper) AND vhost_user_backend/gpu/sys/windows.rs (run-mp)
     gpu_mod_path = crosvm_root / "devices" / "src" / "virtio" / "gpu" / "mod.rs"
+    replace_once(
+        gpu_mod_path,
+        """    pub fn process_gpu_control_command(&mut self, cmd: GpuControlCommand) -> GpuControlResult {
+        self.virtio_gpu.process_gpu_control_command(cmd)
+    }""",
+        """    pub fn process_gpu_control_command(&mut self, cmd: GpuControlCommand) -> GpuControlResult {
+        self.virtio_gpu.process_gpu_control_command(cmd)
+    }
+
+    #[cfg(windows)]
+    pub fn handle_wsa_display_ctrl_json(&mut self, json_line: &str) -> (String, bool) {
+        let mut needs_config_interrupt = false;
+        let reply = match serde_json::from_str::<serde_json::Value>(json_line) {
+            Ok(v) => {
+                let cmd = v.get("cmd").and_then(|c| c.as_str()).unwrap_or("");
+                match cmd {
+                    "add" => {
+                        let width = v.get("width").and_then(|x| x.as_u64()).unwrap_or(960) as u32;
+                        let height = v.get("height").and_then(|x| x.as_u64()).unwrap_or(640) as u32;
+                        let dpi = v.get("dpi").and_then(|x| x.as_u64()).unwrap_or(160) as u32;
+                        let refresh_rate = v.get("refresh_rate").and_then(|x| x.as_u64()).unwrap_or(60) as u32;
+                        let hidden = v.get("hidden").and_then(|x| x.as_bool()).unwrap_or(true);
+                        let params = vm_control::gpu::DisplayParameters::new(
+                            vm_control::gpu::DisplayMode::Windowed(width, height),
+                            hidden,
+                            refresh_rate,
+                            dpi,
+                            dpi,
+                        );
+                        match self.virtio_gpu.add_display_returning_id(params) {
+                            Ok(scanout_id) => {
+                                needs_config_interrupt = true;
+                                serde_json::json!({"ok": true, "scanout_id": scanout_id}).to_string()
+                            }
+                            Err(err) => serde_json::json!({"ok": false, "error": err}).to_string(),
+                        }
+                    }
+                    "resize" => {
+                        let scanout_id = v.get("scanout_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                        let width = v.get("width").and_then(|x| x.as_u64()).unwrap_or(960) as u32;
+                        let height = v.get("height").and_then(|x| x.as_u64()).unwrap_or(640) as u32;
+                        let dpi = v.get("dpi").and_then(|x| x.as_u64()).unwrap_or(160) as u32;
+                        let refresh_rate = v.get("refresh_rate").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                        match self.virtio_gpu.resize_display(scanout_id, width, height, dpi, refresh_rate) {
+                            GpuControlResult::DisplaysUpdated => {
+                                needs_config_interrupt = true;
+                                serde_json::json!({"ok": true, "scanout_id": scanout_id}).to_string()
+                            }
+                            other => serde_json::json!({"ok": false, "error": format!("{}", other)}).to_string(),
+                        }
+                    }
+                    "remove" => {
+                        let scanout_id = v.get("scanout_id").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                        match self.virtio_gpu.process_gpu_control_command(
+                            GpuControlCommand::RemoveDisplays { display_ids: vec![scanout_id] }
+                        ) {
+                            GpuControlResult::DisplaysUpdated => {
+                                needs_config_interrupt = true;
+                                serde_json::json!({"ok": true, "scanout_id": scanout_id}).to_string()
+                            }
+                            other => serde_json::json!({"ok": false, "error": format!("{}", other)}).to_string(),
+                        }
+                    }
+                    "list" => {
+                        let displays: Vec<serde_json::Value> = self
+                            .virtio_gpu
+                            .list_display_summaries()
+                            .into_iter()
+                            .map(|(id, w, h, dpi, rr)| serde_json::json!({
+                                "scanout_id": id,
+                                "width": w,
+                                "height": h,
+                                "dpi": dpi,
+                                "refresh_rate": rr,
+                            }))
+                            .collect();
+                        serde_json::json!({"ok": true, "displays": displays}).to_string()
+                    }
+                    other => serde_json::json!({"ok": false, "error": format!("unknown cmd: {}", other)}).to_string(),
+                }
+            }
+            Err(e) => serde_json::json!({"ok": false, "error": format!("invalid json: {}", e)}).to_string(),
+        };
+        (reply, needs_config_interrupt)
+    }""",
+        "crosvm gpu/mod.rs add Frontend::handle_wsa_display_ctrl_json",
+    )
+    vugpu_win_path = crosvm_root / "devices" / "src" / "virtio" / "vhost_user_backend" / "gpu" / "sys" / "windows.rs"
+    replace_once(
+        vugpu_win_path,
+        """async fn run_gpu_control_command_handler(""",
+        """struct WsaDisplayCtrlReq {
+    json_line: String,
+    resp_tx: std::sync::mpsc::Sender<String>,
+}
+
+async fn run_wsa_display_ctrl_handler(
+    wsa_evt: EventAsync,
+    req_rx: std::sync::mpsc::Receiver<WsaDisplayCtrlReq>,
+    state: Rc<RefCell<gpu::Frontend>>,
+    interrupt: Interrupt,
+) {
+    loop {
+        if let Err(e) = wsa_evt.next_val().await {
+            error!("WSA display ctrl event failed: {:?}", e);
+            break;
+        }
+        while let Ok(req) = req_rx.try_recv() {
+            let (reply, changed) = state
+                .borrow_mut()
+                .handle_wsa_display_ctrl_json(&req.json_line);
+            if changed {
+                info!("WSA display ctrl: signaling display config change");
+                interrupt.signal_config_changed();
+            }
+            let _ = req.resp_tx.send(reply);
+        }
+    }
+}
+
+async fn run_gpu_control_command_handler(""",
+        "crosvm vhost_user_backend/gpu/sys/windows.rs add run_wsa_display_ctrl_handler",
+    )
+    replace_once(
+        vugpu_win_path,
+        """        let task = self.ex.spawn_local(run_gpu_control_command_handler(
+            AsyncTube::new(
+                &self.ex,
+                self.gpu
+                    .borrow_mut()
+                    .gpu_control_tube
+                    .take()
+                    .expect("gpu control tube must exist"),
+            )
+            .expect("gpu control tube creation"),
+            state,
+            interrupt,
+        ));
+        self.platform_worker_tx
+            .unbounded_send(task)
+            .context("sending the run_gpu_control_command_handler task")?;
+
+        Ok(())""",
+        """        let task = self.ex.spawn_local(run_gpu_control_command_handler(
+            AsyncTube::new(
+                &self.ex,
+                self.gpu
+                    .borrow_mut()
+                    .gpu_control_tube
+                    .take()
+                    .expect("gpu control tube must exist"),
+            )
+            .expect("gpu control tube creation"),
+            state.clone(),
+            interrupt.clone(),
+        ));
+        self.platform_worker_tx
+            .unbounded_send(task)
+            .context("sending the run_gpu_control_command_handler task")?;
+
+        if let Ok(pipe_name) = std::env::var("WSA_DISPLAY_CTRL_PIPE") {
+            if !pipe_name.trim().is_empty() {
+                let evt = Event::new().context("failed to create wsa display ctrl event")?;
+                let evt_clone = evt.try_clone().context("failed to clone wsa display ctrl event")?;
+                let (req_tx, req_rx) = std::sync::mpsc::channel::<WsaDisplayCtrlReq>();
+                info!("vhost-user gpu: starting WSA_DISPLAY_CTRL_PIPE server on {}", pipe_name);
+                std::thread::spawn(move || {
+                    use std::io::BufRead;
+                    use std::io::Write;
+                    loop {
+                        let pipe = match base::named_pipes::create_multi_instance_server_pipe(
+                            &pipe_name,
+                            &base::named_pipes::FramingMode::Byte,
+                            &base::named_pipes::BlockingMode::Wait,
+                            0,
+                            64 * 1024,
+                            false,
+                        ) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                error!("wsa_display_ctrl pipe create failed: {}", e);
+                                std::thread::sleep(std::time::Duration::from_millis(200));
+                                continue;
+                            }
+                        };
+                        if let Err(e) = pipe.wait_for_client_connection() {
+                            error!("wsa_display_ctrl wait_for_client_connection failed: {}", e);
+                            continue;
+                        }
+                        let mut writer = match pipe.try_clone() {
+                            Ok(p) => p,
+                            Err(_) => continue,
+                        };
+                        let mut reader = std::io::BufReader::new(pipe);
+                        let mut line = String::new();
+                        while let Ok(n) = reader.read_line(&mut line) {
+                            if n == 0 {
+                                break;
+                            }
+                            let trimmed = line.trim().to_string();
+                            line.clear();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let (resp_tx, resp_rx) = std::sync::mpsc::channel::<String>();
+                            if req_tx.send(WsaDisplayCtrlReq { json_line: trimmed, resp_tx }).is_err() {
+                                return;
+                            }
+                            let _ = evt_clone.signal();
+                            let reply = resp_rx
+                                .recv()
+                                .unwrap_or_else(|_| r#"{"ok":false,"error":"worker_stopped"}"#.to_string());
+                            if writeln!(writer, "{}", reply).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                });
+                let wsa_evt = EventAsync::new(evt, &self.ex)
+                    .context("failed to wrap wsa display ctrl event in EventAsync")?;
+                let wsa_task = self.ex.spawn_local(run_wsa_display_ctrl_handler(
+                    wsa_evt,
+                    req_rx,
+                    state,
+                    interrupt,
+                ));
+                self.platform_worker_tx
+                    .unbounded_send(wsa_task)
+                    .context("sending run_wsa_display_ctrl_handler task")?;
+            }
+        }
+
+        Ok(())""",
+        "crosvm vhost_user_backend/gpu/sys/windows.rs start WSA_DISPLAY_CTRL_PIPE worker",
+    )
     replace_once(
         gpu_mod_path,
         """    VirtioGpuPoll,

@@ -255,6 +255,43 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-b2.ps1 -
 
 预期 `%LOCALAPPDATA%\WsaWhp\logs\c1\c1-summary.txt` 输出 `checks_passed=26/26`、`result=PASS`、`token_integrity=Medium(S-1-16-8192)`、`adb_processes=0`、`guest_getenforce=Enforcing`、`wsa_bridge_avc_denials=0`、`shutdown_rc=0`，且 B2 回归同样为 `result=PASS`。
 
+## 4.9 C2 / C3（WHP）：跨进程零拷贝单窗与双窗 WinUI 3 呈现（协议 v1.4）
+
+协议 v1.4 彻底移除来宾 `MediaCodec` H.264 编码器 / `0x5754` 视频端口与宿主 Media Foundation MFT；每个 WinUI 3 窗口绑定独立的 `crosvm` `virtio-gpu` scanout（`WSA_DISPLAY_CTRL_PIPE` 动态热插拔）与独立的 `gfxstream` `WsaZeroCopySink` 3-slot D3D11 共享纹理 NT Handle + 双向 `ID3D11Fence` 环。
+
+**[WSL]** 暂存 overlay（含静态 vendor RRO `wsa_whp_overlay_frameworks_base_core` 与 v0.4.0 `WsaBridge`），构建并打包至 `%LOCALAPPDATA%\WsaWhp\images\c2`：
+
+```bash
+export AOSP_SOURCE_ROOT=~/aosp/src
+bash "$WSA_REPO/tools/stage-aosp-overlays.sh"
+bash "$WSA_REPO/tools/verify-aosp-tree.sh"
+
+cd ~/aosp/src
+source build/envsetup.sh
+lunch aosp_whp_x86_64-cp4a-userdebug
+GOMEMLIMIT=8GiB GOGC=50 GOMAXPROCS=2 m -j4 \
+  WsaBridge wsa_whp_overlay_frameworks_base_core WsaDexProbe WsaNativeProbe WsaWebViewProbe droid
+
+OUTPUT_DIRECTORY=/mnt/c/Users/<you>/AppData/Local/WsaWhp/images/c2 \
+  WSA_PACKAGE_OVERWRITE=1 bash "$WSA_REPO/tools/package-whp-aosp.sh"
+```
+
+**[Windows 普通用户 Medium Integrity，零 ADB]** 更新 WHP 运行时（若补丁有变动）并构建 `wsa-c2-window` Release，关闭 WSL 后依次执行 C2、C3、C1 回归与 B2 回归：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\whp\build-whp-runtime.ps1
+dotnet build host\src\wsa-hostctl\wsa-hostctl.csproj -c Release
+wsl --shutdown
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-c2.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-c3.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-c1.ps1 `
+  -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\c1-reg-c2"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-b2.ps1 `
+  -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\c3-b2-regression"
+```
+
+`probe-whp-c2.ps1` 与 `probe-whp-c3.ps1` 会自动通过 `vswhere` 定位 MSBuild 并编译 `host\src\wsa-c2-window\wsa-c2-window.vcxproj`（x64 Release），随后以 Medium Integrity 令牌校验 `zero_copy_nt_handle=true`、`cpu_pixel_copy_bytes=0`、`mf_codec_loaded=false`、`device_removed_hr=0x0`、`adb_processes=0`、输入隔离、原生几何变化与 SELinux 0 AVC 拒绝。预期摘要与截图输出至 `%LOCALAPPDATA%\WsaWhp\logs\{c2,c3}\`。
+
 ## 5. B1：Hyper-V UEFI 到早期用户空间
 
 需要 A2 生成的 `out/host/linux-x86/bin/extract-ikconfig`，以及 Windows 自带的 `C:\Program Files\WSL\tools\kernel`。

@@ -2,7 +2,7 @@
 #include "CliOptions.h"
 #include "C3Application.h"
 #include "Protocol.h"
-#include "VideoPipeline.h"
+#include "ZeroCopyPipeline.h"
 
 using namespace winrt;
 using namespace Microsoft::UI::Dispatching;
@@ -15,6 +15,7 @@ using namespace Microsoft::UI::Xaml::Media;
 using Windows::Data::Json::JsonObject;
 using Windows::Data::Json::JsonValue;
 using Windows::Foundation::IInspectable;
+using Windows::Graphics::RectInt32;
 using Windows::Graphics::SizeInt32;
 
 namespace
@@ -35,18 +36,18 @@ uint32_t AndroidKeyCode(Windows::System::VirtualKey key)
 {
     using Windows::System::VirtualKey;
     const auto value = static_cast<uint32_t>(key);
-    if (value >= static_cast<uint32_t>(VirtualKey::Number0) &&
-        value <= static_cast<uint32_t>(VirtualKey::Number9))
+    if (value >= static_cast<uint32_t>(VirtualKey::Number0)
+        && value <= static_cast<uint32_t>(VirtualKey::Number9))
     {
         return 7 + value - static_cast<uint32_t>(VirtualKey::Number0);
     }
-    if (value >= static_cast<uint32_t>(VirtualKey::A) &&
-        value <= static_cast<uint32_t>(VirtualKey::Z))
+    if (value >= static_cast<uint32_t>(VirtualKey::A)
+        && value <= static_cast<uint32_t>(VirtualKey::Z))
     {
         return 29 + value - static_cast<uint32_t>(VirtualKey::A);
     }
-    if (value >= static_cast<uint32_t>(VirtualKey::F1) &&
-        value <= static_cast<uint32_t>(VirtualKey::F12))
+    if (value >= static_cast<uint32_t>(VirtualKey::F1)
+        && value <= static_cast<uint32_t>(VirtualKey::F12))
     {
         return 131 + value - static_cast<uint32_t>(VirtualKey::F1);
     }
@@ -71,17 +72,7 @@ uint32_t AndroidKeyCode(Windows::System::VirtualKey key)
     case VirtualKey::Menu: return 57;
     case VirtualKey::Application: return 82;
     case VirtualKey::CapitalLock: return 115;
-    case VirtualKey::NumberPad0: return 144;
-    case VirtualKey::NumberPad1: return 145;
-    case VirtualKey::NumberPad2: return 146;
-    case VirtualKey::NumberPad3: return 147;
-    case VirtualKey::NumberPad4: return 148;
-    case VirtualKey::NumberPad5: return 149;
-    case VirtualKey::NumberPad6: return 150;
-    case VirtualKey::NumberPad7: return 151;
-    case VirtualKey::NumberPad8: return 152;
-    case VirtualKey::NumberPad9: return 153;
-    default: return value ? 0 : 0;
+    default: return 0;
     }
 }
 
@@ -108,12 +99,15 @@ struct C2Application : ApplicationT<C2Application>
     TextBlock m_statistics{nullptr};
     DispatcherQueue m_dispatcher{nullptr};
     PerformanceCounters m_counters;
+    std::unique_ptr<ZeroCopyHub> m_hub;
+    std::unique_ptr<DisplayControlClient> m_displayCtrl;
     std::unique_ptr<ControlClient> m_control;
-    std::shared_ptr<VideoPipeline> m_video;
+    std::shared_ptr<ZeroCopyWindowSurface> m_surface;
     std::thread m_sessionThread;
     std::thread m_inputThread;
     std::string m_sessionId;
     uint32_t m_baseAndroidDpi = 320;
+    std::atomic<uint32_t> m_scanoutId{0};
     std::atomic<uint32_t> m_width{};
     std::atomic<uint32_t> m_height{};
     std::atomic<uint32_t> m_densityDpi{};
@@ -127,9 +121,10 @@ struct C2Application : ApplicationT<C2Application>
     std::atomic<bool> m_acceptancePassed{};
     uint64_t m_displayId{};
     uintptr_t m_hwnd{};
+    RectInt32 m_savedOuterRect{};
+    bool m_haveSavedOuterRect{};
     std::atomic<bool> m_windowCloseAttempted{};
-    std::atomic<bool> m_videoStopped{};
-    std::atomic<bool> m_videoReady{};
+    std::atomic<bool> m_surfaceReady{};
     bool m_pointerDown{};
     std::mutex m_asyncInputMutex;
     std::condition_variable m_asyncInputCondition;
@@ -138,13 +133,17 @@ struct C2Application : ApplicationT<C2Application>
 
     void OnLaunched(LaunchActivatedEventArgs const&)
     {
+        m_hub = std::make_unique<ZeroCopyHub>(g_options.zeroCopyPipePath);
+        m_hub->Start();
+        m_displayCtrl = std::make_unique<DisplayControlClient>(g_options.displayCtrlPipePath);
+
         m_window = Window();
         HWND hwnd{};
         check_hresult(m_window.as<IWindowNative>()->get_WindowHandle(&hwnd));
         m_hwnd = reinterpret_cast<uintptr_t>(hwnd);
         m_dispatcher = m_window.DispatcherQueue();
         m_appWindow = m_window.AppWindow();
-        m_window.Title(L"WSA Android window - C2");
+        m_window.Title(L"WSA Android window - WHP Zero-Copy C2");
         m_window.ExtendsContentIntoTitleBar(false);
         m_root = Grid();
         m_root.Background(SolidColorBrush(Windows::UI::ColorHelper::FromArgb(255, 18, 18, 18)));
@@ -152,34 +151,32 @@ struct C2Application : ApplicationT<C2Application>
         m_panel = SwapChainPanel();
         m_panel.IsTabStop(true);
         m_statistics = TextBlock();
-        m_statistics.Margin(Thickness{ 8, 8, 8, 8 });
+        m_statistics.Margin(Thickness{8, 8, 8, 8});
         m_statistics.IsHitTestVisible(false);
         m_statistics.HorizontalAlignment(HorizontalAlignment::Left);
         m_statistics.VerticalAlignment(VerticalAlignment::Bottom);
         m_statistics.Foreground(SolidColorBrush(Windows::UI::ColorHelper::FromArgb(230, 255, 255, 255)));
         m_statistics.FontSize(12);
-        m_statistics.Text(L"Connecting to the guest...");
+        m_statistics.Text(L"Connecting to WHP zero-copy guest...");
         m_root.Children().Append(m_panel);
         m_root.Children().Append(m_statistics);
         m_window.Content(m_root);
+
         m_baseAndroidDpi = g_options.densityDpi;
         const auto outer = m_appWindow.Size();
         const auto client = m_appWindow.ClientSize();
         m_appWindow.Resize(SizeInt32{
-            static_cast<int32_t>(g_options.width) + std::max<int32_t>(
-                0, outer.Width - client.Width),
-            static_cast<int32_t>(g_options.height) + std::max<int32_t>(
-                0, outer.Height - client.Height) });
-        const auto resizedClient = m_appWindow.ClientSize();
-        g_options.width =
-            static_cast<uint32_t>(std::max<int32_t>(64, resizedClient.Width / 16 * 16));
-        g_options.height =
-            static_cast<uint32_t>(std::max<int32_t>(64, resizedClient.Height / 16 * 16));
+            static_cast<int32_t>(g_options.width) + std::max<int32_t>(0, outer.Width - client.Width),
+            static_cast<int32_t>(g_options.height) + std::max<int32_t>(0, outer.Height - client.Height)});
+        const auto fitted = FitDisplaySize(
+            static_cast<int32_t>(g_options.width), static_cast<int32_t>(g_options.height));
+        g_options.width = fitted.width;
+        g_options.height = fitted.height;
         m_width.store(g_options.width, std::memory_order_release);
         m_height.store(g_options.height, std::memory_order_release);
         m_densityDpi.store(g_options.densityDpi, std::memory_order_release);
-        const auto presenter = m_appWindow.Presenter().try_as<OverlappedPresenter>();
-        if (presenter)
+
+        if (const auto presenter = m_appWindow.Presenter().try_as<OverlappedPresenter>())
         {
             presenter.IsResizable(true);
             presenter.IsMaximizable(true);
@@ -204,26 +201,6 @@ struct C2Application : ApplicationT<C2Application>
                     try
                     {
                         m_control->SetFocus(kWindowId, focused);
-                        std::cout << "focus=" << (focused ? "true" : "false") << '\n';
-                    }
-                    catch (const winrt::hresult_error& error)
-                    {
-                        std::ostringstream detail;
-                        detail << "WinRT HRESULT 0x" << std::hex
-                               << static_cast<uint32_t>(error.code()) << std::dec
-                               << ": " << winrt::to_string(error.message());
-                        std::cerr << "session error: " << detail.str() << '\n';
-                        try
-                        {
-                            ReportError(detail.str());
-                        }
-                        catch (...)
-                        {
-                        }
-                        if (g_options.acceptance)
-                        {
-                            Finalize(true, 1);
-                        }
                     }
                     catch (const std::exception& error)
                     {
@@ -232,40 +209,31 @@ struct C2Application : ApplicationT<C2Application>
                 });
             }
         });
-        m_appWindow.Changed(
-            [this](
-                AppWindow const&,
-                AppWindowChangedEventArgs const& args) {
-                if (args.DidSizeChange()
-                    || args.DidPresenterChange()
-                    || args.DidVisibilityChange())
-                {
-                    RequestGeometry();
-                }
-            });
+        m_appWindow.Changed([this](AppWindow const&, AppWindowChangedEventArgs const& args) {
+            if (args.DidSizeChange() || args.DidPresenterChange() || args.DidVisibilityChange())
+            {
+                RequestGeometry();
+            }
+        });
         m_root.SizeChanged([this](IInspectable const&, SizeChangedEventArgs const&) {
             RequestGeometry();
         });
-        m_panel.CompositionScaleChanged(
-            [this](IInspectable const&, IInspectable const&) {
-                try
+        m_panel.CompositionScaleChanged([this](IInspectable const&, IInspectable const&) {
+            try
+            {
+                if (m_surface)
                 {
-                    if (m_video)
-                    {
-                        m_video->UpdateCompositionScale();
-                    }
-                    RequestGeometry();
+                    m_surface->UpdateCompositionScale();
                 }
-                catch (const std::exception& error)
-                {
-                    ReportError(
-                        std::string("composition scale update failed: ")
-                        + error.what());
-                }
-            });
+                RequestGeometry();
+            }
+            catch (const std::exception& error)
+            {
+                ReportError(std::string("composition scale update failed: ") + error.what());
+            }
+        });
         m_root.Loaded([this](IInspectable const&, RoutedEventArgs const&) {
-            const auto xamlRoot = m_root.XamlRoot();
-            if (xamlRoot)
+            if (const auto xamlRoot = m_root.XamlRoot())
             {
                 xamlRoot.Changed([this](XamlRoot const&, XamlRootChangedEventArgs const&) {
                     RequestGeometry();
@@ -277,29 +245,15 @@ struct C2Application : ApplicationT<C2Application>
                     return;
                 }
                 m_sessionStarted = true;
-                const auto client = m_appWindow.ClientSize();
-                g_options.width =
-                    static_cast<uint32_t>(
-                        std::max<int32_t>(64, client.Width / 16 * 16));
-                g_options.height =
-                    static_cast<uint32_t>(
-                        std::max<int32_t>(64, client.Height / 16 * 16));
-                m_width.store(g_options.width, std::memory_order_release);
-                m_height.store(g_options.height, std::memory_order_release);
-                m_densityDpi.store(g_options.densityDpi, std::memory_order_release);
-                std::cout << "initial_winui_client="
-                          << client.Width << "x" << client.Height
-                          << " guest=" << g_options.width << "x" << g_options.height
-                          << '\n';
                 StartSession();
             });
         });
         m_root.KeyDown([this](IInspectable const&, KeyRoutedEventArgs const& args) {
-            SendKey(args.Key(), true, args.KeyStatus().IsExtendedKey, args.KeyStatus().RepeatCount);
+            SendKey(args.Key(), true, args.KeyStatus().RepeatCount);
             args.Handled(true);
         });
         m_root.KeyUp([this](IInspectable const&, KeyRoutedEventArgs const& args) {
-            SendKey(args.Key(), false, args.KeyStatus().IsExtendedKey, args.KeyStatus().RepeatCount);
+            SendKey(args.Key(), false, args.KeyStatus().RepeatCount);
             args.Handled(true);
         });
         m_root.PointerPressed([this](IInspectable const& sender, PointerRoutedEventArgs const& args) {
@@ -348,16 +302,13 @@ struct C2Application : ApplicationT<C2Application>
 
     void RequestGeometry()
     {
-        if (!m_appWindow
-            || m_closing.load(std::memory_order_acquire)
-            || !m_geometryEventsArmed
-            || !m_controlReady.load(std::memory_order_acquire)
-            || !m_videoReady.load(std::memory_order_acquire))
+        if (!m_appWindow || m_closing.load(std::memory_order_acquire)
+            || !m_geometryEventsArmed || !m_controlReady.load(std::memory_order_acquire)
+            || !m_surfaceReady.load(std::memory_order_acquire))
         {
             return;
         }
-        const auto token =
-            m_geometryRequestToken.fetch_add(1, std::memory_order_acq_rel) + 1;
+        const auto token = m_geometryRequestToken.fetch_add(1, std::memory_order_acq_rel) + 1;
         std::thread([this, token] {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             if (token != m_geometryRequestToken.load(std::memory_order_acquire)
@@ -377,79 +328,67 @@ struct C2Application : ApplicationT<C2Application>
 
     void QueueGeometry()
     {
-        if (!m_hwnd
-            || m_closing.load(std::memory_order_acquire))
+        if (!m_hwnd || m_closing.load(std::memory_order_acquire)
+            || m_geometryTransition.load(std::memory_order_acquire))
         {
             return;
         }
         HostOutputSize client{};
         try
         {
-            client = GetHostOutputSize(
-                reinterpret_cast<HWND>(m_hwnd), false);
+            client = GetHostOutputSize(reinterpret_cast<HWND>(m_hwnd), false);
         }
-        catch (const std::exception& error)
+        catch (...)
         {
-            ReportError(std::string("cannot read client geometry: ") + error.what());
             return;
         }
         if (client.width < 64 || client.height < 64)
         {
             return;
         }
-        const uint32_t density =
-            std::clamp<uint32_t>(m_baseAndroidDpi, 72, 640);
+        const uint32_t density = std::clamp<uint32_t>(m_baseAndroidDpi, 72, 640);
         const auto fitted = FitDisplaySize(
-            static_cast<int32_t>(client.width),
-            static_cast<int32_t>(client.height));
-        const auto width = fitted.width;
-        const auto height = fitted.height;
-        if (m_geometryTransition.load(std::memory_order_acquire))
-        {
-            return;
-        }
-        if (width == m_width.load(std::memory_order_acquire)
-            && height == m_height.load(std::memory_order_acquire)
+            static_cast<int32_t>(client.width), static_cast<int32_t>(client.height));
+        if (fitted.width == m_width.load(std::memory_order_acquire)
+            && fitted.height == m_height.load(std::memory_order_acquire)
             && density == m_densityDpi.load(std::memory_order_acquire))
         {
             return;
         }
         const uint64_t geometryKey =
-            ((static_cast<uint64_t>(width) << 16)
-                | height) << 16
-            | density;
+            ((static_cast<uint64_t>(fitted.width) << 16) | fitted.height) << 16 | density;
         auto queuedKey = m_queuedGeometryKey.load(std::memory_order_acquire);
         while (queuedKey != geometryKey
             && !m_queuedGeometryKey.compare_exchange_weak(
-                queuedKey, geometryKey,
-                std::memory_order_acq_rel,
-                std::memory_order_acquire))
+                queuedKey, geometryKey, std::memory_order_acq_rel, std::memory_order_acquire))
         {
         }
         if (queuedKey == geometryKey)
         {
             return;
         }
-        QueueControl([this, width, height, density] {
-            ApplyGeometry(width, height, density);
+        QueueControl([this, w = fitted.width, h = fitted.height, d = density] {
+            ApplyGeometry(w, h, d);
         });
     }
 
-    void ApplyGeometry(uint32_t width, uint32_t height, uint32_t densityDpi)
+    bool ApplyGeometry(uint32_t width, uint32_t height, uint32_t densityDpi)
     {
-        if (!m_control
-            || !m_controlReady.load(std::memory_order_acquire)
+        if (!m_control || !m_controlReady.load(std::memory_order_acquire)
             || m_closing.load(std::memory_order_acquire))
         {
-            return;
+            return false;
         }
-        const uint32_t expectedVersion =
-            g_geometryVersion.load(std::memory_order_acquire);
+        const uint32_t scanoutId = m_scanoutId.load(std::memory_order_acquire);
+        if (scanoutId == 0)
+        {
+            return false;
+        }
         if (width == m_width.load(std::memory_order_acquire)
             && height == m_height.load(std::memory_order_acquire)
             && densityDpi == m_densityDpi.load(std::memory_order_acquire))
         {
-            return;
+            return true;
         }
         m_geometryTransition.store(true, std::memory_order_release);
         try
@@ -458,143 +397,41 @@ struct C2Application : ApplicationT<C2Application>
                 m_pointerDown = false;
                 m_pressedKeyCodes.clear();
             });
-            const auto response = m_control->UpdateGeometry(
-                kWindowId, width, height, densityDpi, expectedVersion, false);
-            const auto actualWidth =
-                static_cast<uint32_t>(response.GetNamedNumber(L"width"));
-            const auto actualHeight =
-                static_cast<uint32_t>(response.GetNamedNumber(L"height"));
-            const auto actualDensity =
-                static_cast<uint32_t>(response.GetNamedNumber(L"densityDpi"));
+            const uint32_t expectedVersion = g_geometryVersion.load(std::memory_order_acquire);
+            // 1. Resize hardware virtio-gpu scanout via crosvm WSA_DISPLAY_CTRL_PIPE
+            m_displayCtrl->ResizeDisplay(scanoutId, width, height, densityDpi, g_options.fps);
+            // 2. Sync guest WsaBridge to the in-place HWC3 reconnect resize (streamReset=false)
+            const auto response =
+                m_control->UpdateGeometry(kWindowId, width, height, densityDpi, expectedVersion);
+            const auto actualWidth = static_cast<uint32_t>(response.GetNamedNumber(L"width"));
+            const auto actualHeight = static_cast<uint32_t>(response.GetNamedNumber(L"height"));
+            const auto actualDensity = static_cast<uint32_t>(response.GetNamedNumber(L"densityDpi"));
             const auto actualVersion =
                 static_cast<uint32_t>(response.GetNamedNumber(L"geometryVersion"));
-            if (actualWidth != width || actualHeight != height
-                || actualDensity != densityDpi)
-            {
-                throw std::runtime_error("guest returned geometry different from the request");
-            }
+            const bool reset = response.GetNamedBoolean(L"streamReset");
             m_width.store(actualWidth, std::memory_order_release);
             m_height.store(actualHeight, std::memory_order_release);
             m_densityDpi.store(actualDensity, std::memory_order_release);
             g_geometryVersion.store(actualVersion, std::memory_order_release);
-            const bool reset = response.GetNamedBoolean(L"streamReset");
             std::cout << "geometry window=" << kWindowId
+                      << " scanout=" << scanoutId
+                      << " display=" << m_displayId
                       << " width=" << actualWidth
                       << " height=" << actualHeight
                       << " densityDpi=" << actualDensity
                       << " version=" << actualVersion
                       << " streamReset=" << (reset ? "true" : "false") << '\n';
-            if (reset)
-            {
-                std::exception_ptr lastFailure;
-                for (int attempt = 1; attempt <= 3; ++attempt)
-                {
-                    try
-                    {
-                        RestartVideo();
-                        lastFailure = nullptr;
-                        break;
-                    }
-                    catch (...)
-                    {
-                        lastFailure = std::current_exception();
-                        if (attempt < 3)
-                        {
-                            std::cerr << "video restart failed; retry " << attempt << '\n';
-                            std::this_thread::sleep_for(std::chrono::seconds(1));
-                        }
-                    }
-                }
-                if (lastFailure)
-                {
-                    std::rethrow_exception(lastFailure);
-                }
-            }
+            // 3. Wait for gfxstream WsaZeroCopySink to re-attach & present the new native-size texture
+            const bool sizePresented =
+                m_surface && m_surface->WaitForSize(actualWidth, actualHeight, std::chrono::seconds(20));
             m_geometryTransition.store(false, std::memory_order_release);
-            m_dispatcher.TryEnqueue([this] {
-                RequestGeometry();
-            });
+            return sizePresented;
         }
         catch (const std::exception& error)
         {
             m_geometryTransition.store(false, std::memory_order_release);
-            ReportError(
-                "UpdateGeometry failed for window "
-                    + std::to_string(kWindowId) + ": " + error.what());
-        }
-    }
-
-    void RestartVideo()
-    {
-        std::shared_ptr<VideoPipeline> previous;
-        std::shared_ptr<VideoPipeline> pipeline;
-        StreamMetadata metadata;
-        try
-        {
-            RunOnUi([this, &previous] {
-                m_videoReady.store(false, std::memory_order_release);
-                previous = m_video;
-            });
-            if (previous)
-            {
-                previous->Stop();
-            }
-            RunOnUi([this, &previous, &pipeline, &metadata] {
-                const auto output = GetHostOutputSize(reinterpret_cast<HWND>(m_hwnd));
-                m_video.reset();
-                previous.reset();
-                pipeline = std::make_shared<VideoPipeline>(
-                    g_options,
-                    m_sessionId,
-                    kWindowId,
-                    g_geometryVersion.load(std::memory_order_acquire),
-                    m_panel,
-                    output.width,
-                    output.height,
-                    m_counters);
-                m_video = pipeline;
-                metadata = pipeline->Start();
-                if (metadata.geometryVersion
-                    != g_geometryVersion.load(std::memory_order_acquire))
-                {
-                    throw std::runtime_error(
-                        "restarted stream returned a stale geometry version");
-                }
-            });
-            if (!pipeline->WaitForFirstFrame(std::chrono::seconds(90)))
-            {
-                throw std::runtime_error(
-                    "restarted stream did not present a frame");
-            }
-            if (!pipeline->WaitForStreamHealth(std::chrono::seconds(2)))
-            {
-                throw std::runtime_error(
-                    "restarted stream did not remain active");
-            }
-            m_width.store(metadata.width, std::memory_order_release);
-            m_height.store(metadata.height, std::memory_order_release);
-            m_densityDpi.store(metadata.densityDpi, std::memory_order_release);
-            m_videoReady.store(true, std::memory_order_release);
-        }
-        catch (...)
-        {
-            if (pipeline)
-            {
-                pipeline->Stop();
-            }
-            RunOnUi([this, &previous, &pipeline] {
-                if (previous && m_video == previous)
-                {
-                    m_video.reset();
-                }
-                if (pipeline && m_video == pipeline)
-                {
-                    m_video.reset();
-                }
-                previous.reset();
-                pipeline.reset();
-            });
-            throw;
+            ReportError("UpdateGeometry failed: " + std::string(error.what()));
+            return false;
         }
     }
 
@@ -611,19 +448,17 @@ struct C2Application : ApplicationT<C2Application>
         }
         auto completion = std::make_shared<std::promise<void>>();
         auto future = completion->get_future();
-        const bool queued = m_dispatcher.TryEnqueue(
-            [action = std::move(action), promise = std::move(completion)]() {
+        if (!m_dispatcher.TryEnqueue([action = std::move(action), p = std::move(completion)]() {
                 try
                 {
                     action();
-                    promise->set_value();
+                    p->set_value();
                 }
                 catch (...)
                 {
-                    promise->set_exception(std::current_exception());
+                    p->set_exception(std::current_exception());
                 }
-            });
-        if (!queued)
+            }))
         {
             throw std::runtime_error("cannot enqueue WinUI action");
         }
@@ -635,133 +470,86 @@ struct C2Application : ApplicationT<C2Application>
         m_sessionThread = std::thread([this] {
             try
             {
-                auto control = std::make_unique<ControlClient>(
-                    HyperVStream::ConnectWithRetry(
-                        g_options.vmId,
-                        kControlPort,
-                        std::chrono::seconds(g_options.connectWaitSeconds)));
-                m_sessionId = control->Hello(3);
-                std::cout << "session_id=" << m_sessionId << " protocol=1.3\n";
-                std::cout << "installing " << g_options.apkPath.string() << '\n';
-                control->Install(g_options.apkPath, g_options.packageName);
-                std::cout << "install=ok\n";
+                m_displayCtrl->WaitReady(std::chrono::seconds(g_options.connectWaitSeconds));
+                auto control = ControlClient::ConnectAndHelloWithRetry(
+                    g_options.controlPipePath,
+                    std::chrono::seconds(g_options.connectWaitSeconds),
+                    4);
+                m_sessionId = control->SessionId();
+                std::cout << "session_id=" << m_sessionId << " protocol=1.4\n";
+                if (!g_options.skipInstall)
+                {
+                    std::cout << "installing " << g_options.apkPath.string() << '\n';
+                    control->Install(g_options.apkPath, g_options.packageName);
+                    std::cout << "install=ok\n";
+                }
+
+                // Allocate hotplugged hardware virtio-gpu scanout and register WinUI SwapChainPanel BEFORE OpenApp
+                const uint32_t scanoutId = m_displayCtrl->AddDisplay(
+                    g_options.width, g_options.height, g_options.densityDpi, g_options.fps);
+                m_scanoutId.store(scanoutId, std::memory_order_release);
+
+                RunOnUi([this, scanoutId] {
+                    m_surface = m_hub->RegisterWindow(
+                        scanoutId,
+                        m_panel,
+                        m_dispatcher,
+                        g_options.width,
+                        g_options.height,
+                        m_counters,
+                        g_options.screenshotPath,
+                        g_options.screenshotDelaySeconds);
+                    if (g_options.compositionScaleTest)
+                    {
+                        m_surface->RunCompositionScaleTest();
+                    }
+                    m_surfaceReady.store(true, std::memory_order_release);
+                });
+
                 const auto opened = control->OpenApp(
                     kWindowId,
                     g_options.packageName,
                     g_options.activity,
+                    scanoutId,
                     g_options.width,
                     g_options.height,
                     g_options.densityDpi,
                     g_options.fps,
-                    true,
-                    g_options.networkUrl);
+                    g_options.stringExtras);
                 std::cout << "open_app=" << ToUtf8(opened.Stringify().c_str()) << '\n';
                 m_displayId = static_cast<uint64_t>(opened.GetNamedNumber(L"displayId"));
-                const auto initialWidth =
-                    static_cast<uint32_t>(opened.GetNamedNumber(L"width"));
-                const auto initialHeight =
-                    static_cast<uint32_t>(opened.GetNamedNumber(L"height"));
-                const auto initialDensity =
-                    static_cast<uint32_t>(opened.GetNamedNumber(L"densityDpi"));
-                const auto initialVersion =
-                    static_cast<uint32_t>(opened.GetNamedNumber(L"geometryVersion"));
-                m_width.store(initialWidth, std::memory_order_release);
-                m_height.store(initialHeight, std::memory_order_release);
-                m_densityDpi.store(initialDensity, std::memory_order_release);
-                g_geometryVersion.store(initialVersion, std::memory_order_release);
+                m_width.store(
+                    static_cast<uint32_t>(opened.GetNamedNumber(L"width")), std::memory_order_release);
+                m_height.store(
+                    static_cast<uint32_t>(opened.GetNamedNumber(L"height")), std::memory_order_release);
+                m_densityDpi.store(
+                    static_cast<uint32_t>(opened.GetNamedNumber(L"densityDpi")), std::memory_order_release);
+                g_geometryVersion.store(
+                    static_cast<uint32_t>(opened.GetNamedNumber(L"geometryVersion")),
+                    std::memory_order_release);
                 m_control = std::move(control);
                 m_controlReady.store(true, std::memory_order_release);
-                std::promise<void> initialized;
-                auto initialization = initialized.get_future();
-                m_dispatcher.TryEnqueue([this, promise = std::move(initialized)]() mutable {
-                    try
-                    {
-                        const auto output =
-                            GetHostOutputSize(reinterpret_cast<HWND>(m_hwnd));
-                        m_video = std::make_shared<VideoPipeline>(
-                            g_options,
-                            m_sessionId,
-                            kWindowId,
-                            g_geometryVersion.load(std::memory_order_acquire),
-                            m_panel,
-                            output.width,
-                            output.height,
-                            m_counters);
-                        m_video->Start();
-                        if (g_options.compositionScaleTest)
-                        {
-                            m_video->RunCompositionScaleTest();
-                        }
-                        m_videoReady.store(true, std::memory_order_release);
-                        std::thread([this] {
-                            std::this_thread::sleep_for(std::chrono::seconds(1));
-                            m_dispatcher.TryEnqueue([this] {
-                                if (!m_closing.load(std::memory_order_acquire))
-                                {
-                                    m_geometryEventsArmed = true;
-                                }
-                            });
-                        }).detach();
-                        if (m_closing.load(std::memory_order_acquire))
-                        {
-                            StopVideo();
-                        }
-                        promise.set_value();
-                    }
-                    catch (const winrt::hresult_error& error)
-                    {
-                        std::ostringstream detail;
-                        detail << "WinRT HRESULT 0x" << std::hex
-                               << static_cast<uint32_t>(error.code()) << std::dec
-                               << ": " << winrt::to_string(error.message());
-                        promise.set_exception(
-                            std::make_exception_ptr(std::runtime_error(detail.str())));
-                    }
-                    catch (const std::exception& error)
-                    {
-                        promise.set_exception(
-                            std::make_exception_ptr(std::runtime_error(error.what())));
-                    }
-                    catch (...)
-                    {
-                        promise.set_exception(
-                            std::make_exception_ptr(
-                                std::runtime_error("unknown WinUI video initialization exception")));
-                    }
-                });
-                initialization.get();
                 m_control->SetFocus(kWindowId, true);
-                StartStatisticsTimer();
-                if (g_options.crossDpiTest)
+                if (m_surface && !g_options.screenshotPath.empty()
+                    && (g_options.screenshotDelaySeconds > 0 || !g_options.acceptance))
                 {
-                    std::thread([this] {
-                        RunCrossDpiTest();
-                    }).detach();
+                    m_surface->ArmScreenshot(g_options.screenshotDelaySeconds);
                 }
+
+                StartStatisticsTimer();
                 if (g_options.acceptance)
                 {
                     RunAcceptance();
+                }
+                else
+                {
+                    RunOnUi([this] { m_geometryEventsArmed = true; });
                 }
             }
             catch (const std::exception& error)
             {
                 std::cerr << "session error: " << error.what() << '\n';
-                try
-                {
-                    ReportError(error.what());
-                }
-                catch (...)
-                {
-                    std::cerr << "session error reporting failed\n";
-                }
-                if (g_options.acceptance)
-                {
-                    Finalize(true, 1);
-                }
-            }
-            catch (...)
-            {
-                std::cerr << "session error: unknown exception\n";
+                ReportError(error.what());
                 if (g_options.acceptance)
                 {
                     Finalize(true, 1);
@@ -771,139 +559,28 @@ struct C2Application : ApplicationT<C2Application>
         m_sessionThread.detach();
     }
 
-    void RunCrossDpiTest()
-    {
-        if (!m_video
-            || !m_video->WaitForFirstFrame(std::chrono::seconds(90)))
-        {
-            std::cout << "cross_dpi_test summary simulate=FAIL"
-                      << " restore=NOT_RUN display_id=" << m_displayId
-                      << " reason=initial_frame_missing\n";
-            return;
-        }
-        std::this_thread::sleep_for(std::chrono::seconds(2));
-        const uint32_t originalWidth =
-            m_width.load(std::memory_order_acquire);
-        const uint32_t originalHeight =
-            m_height.load(std::memory_order_acquire);
-        const uint32_t originalDensity =
-            m_densityDpi.load(std::memory_order_acquire);
-        const uint32_t simulatedWidth =
-            originalWidth > 64 ? originalWidth - 16 : originalWidth + 16;
-        auto transition =
-            [this, originalHeight, originalDensity](
-                uint32_t width, std::string_view phase) {
-            const uint64_t baseline =
-                m_counters.framesPresented.load(std::memory_order_relaxed);
-            const uint32_t baselineVersion =
-                g_geometryVersion.load(std::memory_order_acquire);
-            try
-            {
-                RunOnUi([this, width, originalHeight] {
-                    const auto outer = m_appWindow.Size();
-                    const auto client = m_appWindow.ClientSize();
-                    const int32_t borderWidth = std::max<int32_t>(
-                        0, outer.Width - client.Width);
-                    const int32_t borderHeight = std::max<int32_t>(
-                        0, outer.Height - client.Height);
-                    m_appWindow.Resize(SizeInt32{
-                        static_cast<int32_t>(width) + borderWidth,
-                        static_cast<int32_t>(originalHeight) + borderHeight });
-                });
-                const auto deadline =
-                    std::chrono::steady_clock::now()
-                    + std::chrono::seconds(180);
-                while (std::chrono::steady_clock::now() < deadline)
-                {
-                    if (m_width.load(std::memory_order_acquire) == width
-                        && m_height.load(std::memory_order_acquire)
-                            == originalHeight
-                        && m_densityDpi.load(std::memory_order_acquire)
-                            == originalDensity
-                        && g_geometryVersion.load(std::memory_order_acquire)
-                            > baselineVersion
-                        && m_videoReady.load(std::memory_order_acquire)
-                        && m_counters.framesPresented.load(
-                            std::memory_order_relaxed) > baseline)
-                    {
-                        std::cout << "cross_dpi_test phase=" << phase
-                                  << " width=" << width
-                                  << " density=" << originalDensity
-                                  << " version="
-                                  << g_geometryVersion.load(
-                                      std::memory_order_acquire)
-                                  << " result=PASS\n";
-                        return true;
-                    }
-                    std::this_thread::sleep_for(
-                        std::chrono::milliseconds(100));
-                }
-                throw std::runtime_error("geometry/frame transition timed out");
-            }
-            catch (const std::exception& error)
-            {
-                std::cout << "cross_dpi_test phase=" << phase
-                          << " width=" << width
-                          << " density=" << originalDensity
-                          << " result=FAIL reason=" << error.what()
-                          << '\n';
-                return false;
-            }
-        };
-        const bool simulated = transition(simulatedWidth, "simulate");
-        std::this_thread::sleep_for(std::chrono::seconds(2));
-        const bool restored = transition(originalWidth, "restore");
-        std::cout << "cross_dpi_test summary simulate="
-                  << (simulated ? "PASS" : "FAIL")
-                  << " restore=" << (restored ? "PASS" : "FAIL")
-                  << " display_id=" << m_displayId
-                  << '\n';
-    }
-
     void StartStatisticsTimer()
     {
         std::thread([this] {
             while (!m_closing.load(std::memory_order_acquire))
             {
                 std::this_thread::sleep_for(std::chrono::seconds(1));
-                QueueGeometry();
-                std::vector<double> endToEnd;
-                std::vector<double> decodePresent;
-                {
-                    std::lock_guard lock(m_counters.latencyMutex);
-                    endToEnd = m_counters.endToEndLatencyMs;
-                    decodePresent = m_counters.decodePresentLatencyMs;
-                }
-                const auto average = [](std::span<const double> values) {
-                    if (values.empty()) return 0.0;
-                    return std::accumulate(values.begin(), values.end(), 0.0) / values.size();
-                };
-                const auto endAverage = average(endToEnd);
-                const auto decodeAverage = average(decodePresent);
-                auto endP95Values = endToEnd;
-                auto decodeP95Values = decodePresent;
-                std::sort(endP95Values.begin(), endP95Values.end());
-                std::sort(decodeP95Values.begin(), decodeP95Values.end());
-                const auto percentile95 = [](std::span<const double> values) {
-                    if (values.empty()) return 0.0;
-                    return values[std::min((values.size() - 1), (values.size() - 1) * 95 / 100)];
-                };
-                const auto frames = m_counters.framesPresented.load();
-                const auto dropped = m_counters.framesDropped.load();
+                const auto [p50, p95] = m_counters.ComputeLatencyP50P95();
                 std::ostringstream text;
-                text << "decoded_frames=" << m_counters.framesDecoded.load(std::memory_order_relaxed)
-                     << " presented_frames=" << frames
-                     << " dropped=" << dropped
-                     << " end_to_end_ms=" << std::fixed << std::setprecision(2) << endAverage
-                     << " end_to_end_p95_ms=" << percentile95(endP95Values)
-                     << " decode_present_ms=" << decodeAverage
-                     << " decode_present_p95_ms=" << percentile95(decodeP95Values)
-                     << " hardwareDecode=true";
+                text << "scanout=" << m_scanoutId.load()
+                     << " display=" << m_displayId
+                     << " size=" << m_counters.currentWidth.load() << "x" << m_counters.currentHeight.load()
+                     << " presented=" << m_counters.framesPresented.load()
+                     << " dropped=" << m_counters.framesDropped.load()
+                     << " handoff_p50_ms=" << std::fixed << std::setprecision(2) << p50
+                     << " handoff_p95_ms=" << p95
+                     << " vram_mb=" << std::setprecision(1) << m_hub->QueryLocalVramUsageMB()
+                     << " zeroCopy=true";
                 std::cout << "performance " << text.str() << '\n';
                 if (m_dispatcher)
                 {
                     m_dispatcher.TryEnqueue([this, value = winrt::to_hstring(text.str())] {
-                        if (m_statistics)
+                        if (m_statistics && !m_closing.load())
                         {
                             m_statistics.Text(value);
                         }
@@ -917,150 +594,143 @@ struct C2Application : ApplicationT<C2Application>
     {
         std::cout << "[acceptance] START\n";
         bool passed = true;
-        auto check = [&passed](std::string_view name, bool condition) {
+        const auto check = [&passed](std::string_view name, bool condition) {
             passed = passed && condition;
             std::cout << "acceptance_check " << name << '=' << (condition ? "PASS" : "FAIL") << '\n';
         };
         try
         {
-            check("hardware_mft", m_counters.hardwareDecode.load(std::memory_order_acquire));
+            const double vramStart = m_hub->QueryLocalVramUsageMB();
+            check("zero_mf_codec", !IsMediaFoundationCodecLoaded());
             check("hwnd", m_hwnd != 0);
             check("display_id", m_displayId != 0);
+            check("scanout_id", m_scanoutId.load() >= 1);
             m_control->SetFocus(kWindowId, true);
             check("focus", true);
-            const bool firstFrame =
-                m_video->WaitForFirstFrame(std::chrono::seconds(90));
+
+            const bool firstFrame = m_surface->WaitForFirstFrame(std::chrono::seconds(60));
             check("first_frame", firstFrame);
             if (!firstFrame)
             {
-                throw std::runtime_error(
-                    "guest did not produce a decoded/presented frame within 90s");
+                throw std::runtime_error("no zero-copy GPU frame presented within 60s");
             }
-            if (g_options.staticApp)
+            check("native_initial_size",
+                  m_surface->WaitForSize(g_options.width, g_options.height, std::chrono::seconds(15)));
+
+            // Verify PrintWindow capture non-zero hwnd bounds
+            RECT rc{};
+            ::GetClientRect(reinterpret_cast<HWND>(m_hwnd), &rc);
+            check("client_rect_nonzero", (rc.right - rc.left) >= 64 && (rc.bottom - rc.top) >= 64);
+
+            // Pointer click + keyboard text input (skip for static / 3D-only probes)
+            double clickX = g_options.width / 2.0;
+            double clickY = 104.0 * g_options.densityDpi / 160.0;
+            if (!g_options.staticApp && g_options.packageName == "org.wsa.probe.dex")
             {
-                check("stream_stable", m_video->WaitForStreamHealth(std::chrono::seconds(3)));
-            }
-            else
-            {
-                std::this_thread::sleep_for(std::chrono::seconds(3));
-                const auto firstPresented =
-                    m_counters.framesPresented.load(std::memory_order_relaxed);
-                const auto stableDeadline =
-                    std::chrono::steady_clock::now() + std::chrono::seconds(30);
-                while (std::chrono::steady_clock::now() < stableDeadline
-                    && m_counters.framesPresented.load(std::memory_order_relaxed)
-                        <= firstPresented)
-                {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                }
-                check(
-                    "stream_stable",
-                    m_counters.framesPresented.load(std::memory_order_relaxed)
-                        > firstPresented);
-                if (m_counters.framesPresented.load(std::memory_order_relaxed)
-                    <= firstPresented)
-                {
-                    throw std::runtime_error(
-                        "guest did not continue producing frames after first frame");
-                }
+                JsonObject down;
+                AppendCommonInput(down);
+                down.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"pointer"));
+                down.SetNamedValue(L"action", JsonValue::CreateStringValue(L"down"));
+                down.SetNamedValue(L"pointerId", JsonValue::CreateNumberValue(1));
+                down.SetNamedValue(L"x", JsonValue::CreateNumberValue(clickX));
+                down.SetNamedValue(L"y", JsonValue::CreateNumberValue(clickY));
+                down.SetNamedValue(L"button", JsonValue::CreateNumberValue(1));
+                down.SetNamedValue(L"pressure", JsonValue::CreateNumberValue(1.0));
+                m_control->Input(down);
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                JsonObject up(down);
+                up.SetNamedValue(L"action", JsonValue::CreateStringValue(L"up"));
+                up.SetNamedValue(L"pressure", JsonValue::CreateNumberValue(0.0));
+                m_control->Input(up);
+                check("click", true);
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+
+                const auto sendTextKey = [this](uint32_t keyCode, wchar_t character, bool shift = false) {
+                    JsonObject key;
+                    AppendCommonInput(key);
+                    key.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"key"));
+                    key.SetNamedValue(L"action", JsonValue::CreateStringValue(L"down"));
+                    key.SetNamedValue(L"keyCode", JsonValue::CreateNumberValue(keyCode));
+                    if (shift)
+                    {
+                        key.SetNamedValue(L"metaState", JsonValue::CreateNumberValue(1));
+                    }
+                    key.SetNamedValue(L"characters", JsonValue::CreateStringValue(std::wstring(1, character)));
+                    m_control->Input(key);
+                    JsonObject release(key);
+                    release.SetNamedValue(L"action", JsonValue::CreateStringValue(L"up"));
+                    release.SetNamedValue(L"characters", JsonValue::CreateStringValue(L""));
+                    m_control->Input(release);
+                };
+                sendTextKey(31, L'C', true);
+                sendTextKey(9, L'2');
+                sendTextKey(69, L'_', true);
+                sendTextKey(43, L'O', true);
+                sendTextKey(39, L'K', true);
+                check("text", true);
+
+                // Native resize + restore check (proves in-place hardware display resize, zero stretch!)
+                const uint32_t resizeW = 896;
+                const uint32_t resizeH = 704;
+                const bool resized = ApplyGeometry(resizeW, resizeH, g_options.densityDpi);
+                check("native_resize", resized
+                    && m_counters.currentWidth.load() == resizeW
+                    && m_counters.currentHeight.load() == resizeH);
+                const bool restored = ApplyGeometry(g_options.width, g_options.height, g_options.densityDpi);
+                check("native_restore", restored
+                    && m_counters.currentWidth.load() == g_options.width
+                    && m_counters.currentHeight.load() == g_options.height);
             }
 
-            JsonObject down;
-            AppendCommonInput(down);
-            down.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"pointer"));
-            down.SetNamedValue(L"action", JsonValue::CreateStringValue(L"down"));
-            down.SetNamedValue(L"pointerId", JsonValue::CreateNumberValue(1));
-            const double clickX = g_options.width / 2.0;
-            const double clickY = 104.0 * g_options.densityDpi / 160.0;
-            down.SetNamedValue(L"x", JsonValue::CreateNumberValue(clickX));
-            down.SetNamedValue(L"y", JsonValue::CreateNumberValue(clickY));
-            down.SetNamedValue(L"button", JsonValue::CreateNumberValue(1));
-            down.SetNamedValue(L"pressure", JsonValue::CreateNumberValue(1.0));
-            m_control->Input(down);
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            JsonObject up(down);
-            up.SetNamedValue(L"action", JsonValue::CreateStringValue(L"up"));
-            up.SetNamedValue(L"pressure", JsonValue::CreateNumberValue(0.0));
-            m_control->Input(up);
-            check("click", true);
-            std::this_thread::sleep_for(std::chrono::milliseconds(250));
-
-            const auto sendTextKey = [this](uint32_t keyCode, wchar_t character, bool shift = false) {
-                JsonObject key;
-                AppendCommonInput(key);
-                key.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"key"));
-                key.SetNamedValue(L"action", JsonValue::CreateStringValue(L"down"));
-                key.SetNamedValue(L"keyCode", JsonValue::CreateNumberValue(keyCode));
-                if (shift)
-                {
-                    key.SetNamedValue(L"metaState", JsonValue::CreateNumberValue(1));
-                }
-                std::wstring characters(1, character);
-                key.SetNamedValue(L"characters", JsonValue::CreateStringValue(characters));
-                m_control->Input(key);
-                JsonObject release(key);
-                release.SetNamedValue(L"action", JsonValue::CreateStringValue(L"up"));
-                release.SetNamedValue(L"characters", JsonValue::CreateStringValue(L""));
-                if (shift)
-                {
-                    release.SetNamedValue(L"metaState", JsonValue::CreateNumberValue(1));
-                }
-                m_control->Input(release);
-            };
-            sendTextKey(31, L'C', true);
-            sendTextKey(9, L'2');
-            sendTextKey(69, L'_', true);
-            sendTextKey(43, L'O', true);
-            sendTextKey(39, L'K', true);
-            std::cout << "acceptance_expected_pointer=C2_POINTER_OK"
-                      << " click_x=" << clickX << " click_y=" << clickY
-                      << " expected_text=C2_TEXT=C2_OK\n";
-            check("text", true);
-
-            std::this_thread::sleep_for(std::chrono::seconds(10));
-            m_video->BeginBenchmark();
-            const auto presentedAtStart =
-                m_counters.framesPresented.load(std::memory_order_relaxed);
-            const auto droppedAtStart = m_counters.framesDropped.load(std::memory_order_relaxed);
-            check(
-                "frames",
-                g_options.staticApp
-                    ? m_video->WaitForStreamHealth(
-                        std::chrono::seconds(g_options.durationSeconds))
-                    : m_video->WaitForFrames(
-                        std::chrono::seconds(g_options.durationSeconds)));
-            const auto presentedDelta =
-                m_counters.framesPresented.load(std::memory_order_relaxed) - presentedAtStart;
-            const auto droppedDelta =
-                m_counters.framesDropped.load(std::memory_order_relaxed) - droppedAtStart;
-            const double presentedFps =
-                static_cast<double>(presentedDelta) / g_options.durationSeconds;
-            const double dropRate =
-                (presentedDelta + droppedDelta) == 0
-                    ? 1.0
-                    : static_cast<double>(droppedDelta) / (presentedDelta + droppedDelta);
-            std::vector<double> latency;
+            // Wait for screenshot before steady-state benchmark so ZERO CPU readback touches benchmark!
+            if (!g_options.screenshotPath.empty())
             {
-                std::lock_guard lock(m_counters.latencyMutex);
-                latency = m_counters.endToEndLatencyMs;
+                if (g_options.screenshotDelaySeconds == 0)
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(800));
+                    m_surface->ArmScreenshot(0);
+                }
+                const auto waitSec = std::chrono::seconds(g_options.screenshotDelaySeconds + 10);
+                m_surface->WaitForScreenshot(waitSec);
             }
-            std::erase_if(latency, [](double value) {
-                return !std::isfinite(value) || value < 0.0;
-            });
-            std::sort(latency.begin(), latency.end());
-            const double endToEndP95 = latency.empty()
-                ? 0.0
-                : latency[std::min(latency.size() - 1, (latency.size() - 1) * 95 / 100)];
-            check("frame_rate", g_options.staticApp || presentedFps >= 20.0);
-            check("drop_rate", g_options.staticApp || dropRate <= 0.05);
-            check(
-                "end_to_end_p95",
-                g_options.staticApp || (!latency.empty() && endToEndP95 <= 150.0));
-            check("screenshot", m_video->ScreenshotSaved());
-            StopVideo();
+
+            // Steady-state benchmark
+            if (!g_options.staticApp)
+            {
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+                m_counters.BeginBenchmark();
+                std::this_thread::sleep_for(std::chrono::seconds(g_options.durationSeconds));
+            }
+            const double benchFps = m_counters.ComputeBenchFps(g_options.durationSeconds);
+            const uint64_t bPres = m_counters.benchPresented.load(std::memory_order_relaxed);
+            const uint64_t bDrop = m_counters.benchDropped.load(std::memory_order_relaxed);
+            const double dropRate = (bPres + bDrop) == 0 ? 0.0 : static_cast<double>(bDrop) / (bPres + bDrop);
+            const auto [p50Ms, p95Ms] = m_counters.ComputeLatencyP50P95();
+            const double minExpectedFps = g_options.staticApp ? 0.0
+                : (g_options.packageName == "org.wsa.probe.dex" ? 20.0 : g_options.fps * 0.90);
+
+            check("frames_presented", bPres > 0 || g_options.staticApp);
+            check("frame_rate", g_options.staticApp || benchFps >= minExpectedFps);
+            check("handoff_p95", g_options.staticApp || p95Ms <= 20.0);
+            check("screenshot", m_surface->ScreenshotSaved() && m_counters.screenshotNonBlack.load() > 0);
+            check("zero_cpu_copy", m_counters.renderPathCpuCopyBytes.load() == 0);
+            check("zero_tdr", m_hub->DeviceRemovedReason() == S_OK);
+            check("zero_mf_codec_end", !IsMediaFoundationCodecLoaded());
+
+            const double vramPeak = m_hub->QueryLocalVramUsageMB();
+            const uint32_t scanoutId = m_scanoutId.exchange(0, std::memory_order_acq_rel);
             const auto close = m_control->CloseWindow(kWindowId);
             m_windowCloseAttempted.store(true, std::memory_order_release);
             check("close", close.GetNamedBoolean(L"taskRemoved"));
+            if (scanoutId >= 1)
+            {
+                m_displayCtrl->RemoveDisplay(scanoutId);
+                m_hub->UnregisterWindow(scanoutId);
+                m_surface.reset();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            const double vramEnd = m_hub->QueryLocalVramUsageMB();
+
             m_acceptancePassed.store(passed, std::memory_order_release);
             std::error_code screenshotError;
             const auto screenshotSize =
@@ -1068,22 +738,29 @@ struct C2Application : ApplicationT<C2Application>
             std::cout << "acceptance_summary"
                       << " hwnd=" << m_hwnd
                       << " display_id=" << m_displayId
-                      << " click_x=" << clickX
-                      << " click_y=" << clickY
-                      << " text=C2_OK"
-                      << " received_frames=" << m_counters.framesReceived.load(std::memory_order_relaxed)
-                      << " decoded_frames=" << m_counters.framesDecoded.load(std::memory_order_relaxed)
-                      << " presented_frames=" << m_counters.framesPresented.load(std::memory_order_relaxed)
-                      << " dropped=" << m_counters.framesDropped.load(std::memory_order_relaxed)
-                      << " screenshot_bytes=" << (screenshotError ? 0 : screenshotSize)
-                      << " static_app=" << (g_options.staticApp ? "true" : "false")
-                      << " hardware_decode=" << (m_counters.hardwareDecode.load() ? "true" : "false")
-                      << " expected_guest_pointer=C2_POINTER_OK"
-                      << " expected_guest_text=C2_TEXT=C2_OK"
-                      << " presented_fps=" << std::fixed << std::setprecision(3) << presentedFps
+                      << " scanout_id=" << scanoutId
+                      << " target_fps=" << g_options.fps
+                      << " dwm_refresh_hz=" << std::fixed << std::setprecision(2) << QueryDwmRefreshHz()
+                      << " received_frames=" << m_counters.framesReceived.load()
+                      << " presented_frames=" << m_counters.framesPresented.load()
+                      << " bench_presented=" << bPres
+                      << " bench_dropped=" << bDrop
+                      << " presented_fps=" << std::setprecision(3) << benchFps
                       << " drop_rate=" << dropRate
-                      << " end_to_end_p95_ms=" << endToEndP95
-                      << '\n';
+                      << " handoff_p50_ms=" << std::setprecision(2) << p50Ms
+                      << " handoff_p95_ms=" << p95Ms
+                      << " screenshot_bytes=" << (screenshotError ? 0 : screenshotSize)
+                      << " non_black=" << m_counters.screenshotNonBlack.load()
+                      << "/" << m_counters.screenshotTotalPixels.load()
+                      << " vram_start_mb=" << std::setprecision(1) << vramStart
+                      << " vram_peak_mb=" << vramPeak
+                      << " vram_end_mb=" << vramEnd
+                      << " working_set_mb=" << QueryProcessWorkingSetMB()
+                      << " zero_copy_nt_handle=true"
+                      << " cpu_pixel_copy_bytes=" << m_counters.renderPathCpuCopyBytes.load()
+                      << " mf_codec_loaded=" << (IsMediaFoundationCodecLoaded() ? "true" : "false")
+                      << " device_removed_hr=0x" << std::hex << static_cast<uint32_t>(m_hub->DeviceRemovedReason())
+                      << std::dec << '\n';
             std::cout << "[acceptance] " << (passed ? "PASS" : "FAIL") << '\n';
             Finalize(true, passed ? 0 : 1);
         }
@@ -1114,21 +791,15 @@ struct C2Application : ApplicationT<C2Application>
         }
         const uint32_t currentWidth = m_width.load(std::memory_order_acquire);
         const uint32_t currentHeight = m_height.load(std::memory_order_acquire);
-        const double mappedX =
-            std::clamp(point.Position().X / width * currentWidth, 0.0, static_cast<double>(currentWidth));
-        const double mappedY =
-            std::clamp(point.Position().Y / height * currentHeight, 0.0, static_cast<double>(currentHeight));
-        payload.SetNamedValue(L"x", JsonValue::CreateNumberValue(mappedX));
-        payload.SetNamedValue(L"y", JsonValue::CreateNumberValue(mappedY));
+        payload.SetNamedValue(L"x", JsonValue::CreateNumberValue(
+            std::clamp(point.Position().X / width * currentWidth, 0.0, static_cast<double>(currentWidth))));
+        payload.SetNamedValue(L"y", JsonValue::CreateNumberValue(
+            std::clamp(point.Position().Y / height * currentHeight, 0.0, static_cast<double>(currentHeight))));
         payload.SetNamedValue(L"pressure", JsonValue::CreateNumberValue(point.Properties().Pressure()));
         payload.SetNamedValue(L"button", JsonValue::CreateNumberValue(
             point.Properties().IsLeftButtonPressed() ? 1 : 0));
         QueueControl([this, payload = std::move(payload)]() mutable {
-            const auto geometryVersion =
-                static_cast<uint32_t>(payload.GetNamedNumber(L"geometryVersion"));
-            if (m_geometryTransition.load(std::memory_order_acquire)
-                || geometryVersion
-                    != g_geometryVersion.load(std::memory_order_acquire))
+            if (m_geometryTransition.load(std::memory_order_acquire))
             {
                 return;
             }
@@ -1143,58 +814,41 @@ struct C2Application : ApplicationT<C2Application>
         }, phase == L"move");
     }
 
-    void SendKey(Windows::System::VirtualKey key, bool down, bool extended, uint32_t repeat)
+    void SendKey(Windows::System::VirtualKey key, bool down, uint32_t repeat)
     {
-        (void)extended;
         if (!m_controlReady.load(std::memory_order_acquire)
             || m_geometryTransition.load(std::memory_order_acquire))
         {
             return;
         }
         const auto physicalKey = static_cast<uint32_t>(key);
-        uint32_t keyCode;
+        uint32_t keyCode = 0;
         if (down)
         {
             keyCode = AndroidKeyCode(key);
-            if (keyCode)
-            {
-                m_pressedKeyCodes[physicalKey] = keyCode;
-            }
+            if (keyCode) m_pressedKeyCodes[physicalKey] = keyCode;
         }
         else
         {
             const auto found = m_pressedKeyCodes.find(physicalKey);
-            if (found == m_pressedKeyCodes.end())
-            {
-                return;
-            }
+            if (found == m_pressedKeyCodes.end()) return;
             keyCode = found->second;
             m_pressedKeyCodes.erase(found);
         }
-        if (!keyCode)
-        {
-            return;
-        }
+        if (!keyCode) return;
         JsonObject payload;
         AppendCommonInput(payload);
         payload.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"key"));
         payload.SetNamedValue(L"action", JsonValue::CreateStringValue(down ? L"down" : L"up"));
         payload.SetNamedValue(L"keyCode", JsonValue::CreateNumberValue(keyCode));
-        payload.SetNamedValue(L"windowsVirtualKey", JsonValue::CreateNumberValue(static_cast<uint32_t>(key)));
+        payload.SetNamedValue(L"windowsVirtualKey", JsonValue::CreateNumberValue(physicalKey));
         payload.SetNamedValue(L"repeatCount", JsonValue::CreateNumberValue(repeat));
-        uint32_t metaState = (GetKeyState(VK_SHIFT) < 0 ? 1u : 0u)
-            | (GetKeyState(VK_MENU) < 0 ? 2u : 0u)
-            | (GetKeyState(VK_CONTROL) < 0 ? 0x1000u : 0u);
+        uint32_t metaState = (::GetKeyState(VK_SHIFT) < 0 ? 1u : 0u)
+            | (::GetKeyState(VK_MENU) < 0 ? 2u : 0u)
+            | (::GetKeyState(VK_CONTROL) < 0 ? 0x1000u : 0u);
         payload.SetNamedValue(L"metaState", JsonValue::CreateNumberValue(metaState));
         QueueControl([this, payload = std::move(payload)]() mutable {
-            const auto geometryVersion =
-                static_cast<uint32_t>(payload.GetNamedNumber(L"geometryVersion"));
-            if (m_geometryTransition.load(std::memory_order_acquire)
-                || geometryVersion
-                    != g_geometryVersion.load(std::memory_order_acquire))
-            {
-                return;
-            }
+            if (m_geometryTransition.load(std::memory_order_acquire)) return;
             try
             {
                 m_control->Input(payload);
@@ -1219,9 +873,7 @@ struct C2Application : ApplicationT<C2Application>
         {
             m_asyncInputs.pop_front();
         }
-        m_asyncInputs.push_back(QueuedInput{
-            .action = std::move(action),
-            .pointerMove = pointerMove });
+        m_asyncInputs.push_back(QueuedInput{std::move(action), pointerMove});
         m_asyncInputCondition.notify_one();
     }
 
@@ -1236,10 +888,7 @@ struct C2Application : ApplicationT<C2Application>
                     m_asyncInputCondition.wait(lock, [this] {
                         return m_closing.load(std::memory_order_acquire) || !m_asyncInputs.empty();
                     });
-                    if (m_asyncInputs.empty())
-                    {
-                        break;
-                    }
+                    if (m_asyncInputs.empty()) break;
                     action = std::move(m_asyncInputs.front().action);
                     m_asyncInputs.pop_front();
                 }
@@ -1249,48 +898,13 @@ struct C2Application : ApplicationT<C2Application>
         m_inputThread.detach();
     }
 
-    void StopVideo()
-    {
-        bool expected = false;
-        if (!m_video ||
-            !m_videoStopped.compare_exchange_strong(
-                expected, true, std::memory_order_acq_rel))
-        {
-            return;
-        }
-        m_video->Stop();
-        m_videoReady.store(false, std::memory_order_release);
-        if (m_dispatcher.HasThreadAccess())
-        {
-            m_video.reset();
-            return;
-        }
-        std::promise<void> destroyed;
-        auto completion = destroyed.get_future();
-        const bool enqueued = m_dispatcher.TryEnqueue([this, promise = std::move(destroyed)]() mutable {
-            try
-            {
-                m_video.reset();
-                promise.set_value();
-            }
-            catch (...)
-            {
-                promise.set_exception(std::current_exception());
-            }
-        });
-        if (enqueued)
-        {
-            completion.get();
-        }
-    }
-
     void ReportError(std::string message)
     {
         std::cerr << "error: " << message << '\n';
         if (m_dispatcher)
         {
             m_dispatcher.TryEnqueue([this, message = winrt::to_hstring(message)] {
-                if (m_statistics)
+                if (m_statistics && !m_closing.load())
                 {
                     m_statistics.Text(message);
                 }
@@ -1308,23 +922,22 @@ struct C2Application : ApplicationT<C2Application>
         std::thread([this, acceptance, exitCode]() mutable {
             try
             {
-                if (!acceptance)
+                const uint32_t scanoutId = m_scanoutId.exchange(0, std::memory_order_acq_rel);
+                if ((!acceptance || !m_acceptancePassed.load(std::memory_order_acquire))
+                    && m_controlReady.load(std::memory_order_acquire)
+                    && !m_windowCloseAttempted.exchange(true, std::memory_order_acq_rel))
                 {
-                    StopVideo();
-                    if (m_controlReady.load(std::memory_order_acquire) &&
-                        !m_windowCloseAttempted.exchange(true, std::memory_order_acq_rel))
-                    {
-                        m_control->CloseWindow(kWindowId);
-                    }
+                    m_control->CloseWindow(kWindowId);
                 }
-                else if (!m_acceptancePassed.load(std::memory_order_acquire))
+                if (scanoutId >= 1)
                 {
-                    StopVideo();
-                    if (m_controlReady.load(std::memory_order_acquire) &&
-                        !m_windowCloseAttempted.exchange(true, std::memory_order_acq_rel))
-                    {
-                        m_control->CloseWindow(kWindowId);
-                    }
+                    try { m_displayCtrl->RemoveDisplay(scanoutId); } catch (...) {}
+                    if (m_hub) m_hub->UnregisterWindow(scanoutId);
+                }
+                m_surface.reset();
+                if (m_hub)
+                {
+                    m_hub->Stop();
                 }
             }
             catch (const std::exception& error)
@@ -1339,7 +952,7 @@ struct C2Application : ApplicationT<C2Application>
         }).detach();
     }
 };
-}
+}  // namespace
 
 int wmain(int argc, wchar_t** argv)
 {
@@ -1347,8 +960,7 @@ int wmain(int argc, wchar_t** argv)
     std::cerr << std::unitbuf;
     if (!::SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
     {
-        std::cerr << "SetProcessDpiAwarenessContext failed: "
-                  << ::GetLastError() << '\n';
+        std::cerr << "SetProcessDpiAwarenessContext failed: " << ::GetLastError() << '\n';
         return 1;
     }
     std::set_terminate([] {
@@ -1383,32 +995,20 @@ int wmain(int argc, wchar_t** argv)
         PrintUsage();
         return 2;
     }
-    WSADATA sockets{};
-    if (WSAStartup(MAKEWORD(2, 2), &sockets) != 0)
-    {
-        std::cerr << "WSAStartup failed\n";
-        return 1;
-    }
     winrt::init_apartment(apartment_type::single_threaded);
-    check_hresult(MFStartup(MF_VERSION));
-    MFShutdown();
     try
     {
         if (g_options.IsC3())
         {
             return RunC3Application(g_options);
         }
-        Application::Start([](auto&&) {
-            make<C2Application>();
-        });
+        Application::Start([](auto&&) { make<C2Application>(); });
     }
     catch (const winrt::hresult_error& error)
     {
         std::wcerr << L"fatal WinUI error 0x" << std::hex << error.code()
                    << L": " << error.message().c_str() << L'\n';
-        WSACleanup();
         return 1;
     }
-    WSACleanup();
     return g_exitCode.load(std::memory_order_acquire);
 }

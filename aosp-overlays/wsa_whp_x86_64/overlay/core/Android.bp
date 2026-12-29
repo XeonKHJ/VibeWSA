@@ -1,0 +1,12 @@
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+// Static vendor RRO for framework-res: secondary hotplugged virtio-gpu displays
+// host independent WSA app windows (FLAG_OWN_CONTENT_ONLY -> canHostTasks=true)
+// instead of mirroring display 0, and enable per-display focus for C3 multi-window.
+runtime_resource_overlay {
+    name: "wsa_whp_overlay_frameworks_base_core",
+    soc_specific: true,
+    sdk_version: "current",
+}

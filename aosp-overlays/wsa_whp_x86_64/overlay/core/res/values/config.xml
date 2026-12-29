@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Hotplugged secondary virtio-gpu displays own their own content (canHostTasks=true)
+         instead of mirroring primary display 0. -->
+    <bool name="config_localDisplaysMirrorContent">false</bool>
+    <!-- Independent input focus per secondary hardware display for C3 multi-window. -->
+    <bool name="config_perDisplayFocusEnabled">true</bool>
+</resources>

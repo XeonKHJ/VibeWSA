@@ -12,8 +12,8 @@ import org.json.JSONObject;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
-import java.util.Iterator;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.regex.Pattern;
@@ -27,12 +27,12 @@ final class BridgeSession implements Runnable {
     private static final Pattern SHA256_HEX = Pattern.compile("[0-9a-fA-F]{64}");
     private static final SecureRandom RANDOM = new SecureRandom();
 
-    /** Host window bound to a guest task within this session. */
+    /** Host window bound to a guest task (and optional hardware display) within this session. */
     private static final class WindowRecord {
         final int taskId;
         final int displayId;
         final int targetUid;
-        final WindowOutput output;
+        final HardwareDisplayWindow displayWindow;
         final InputInjector.State inputState = new InputInjector.State();
         int width;
         int height;
@@ -40,11 +40,12 @@ final class BridgeSession implements Runnable {
         int geometryVersion = 1;
         boolean focused;
 
-        WindowRecord(AppOperations.LaunchResult result, WindowOutput.DisplaySpec displaySpec) {
+        WindowRecord(AppOperations.LaunchResult result,
+                HardwareDisplayWindow.DisplaySpec displaySpec) {
             taskId = result.taskId;
             displayId = result.displayId;
             targetUid = result.targetUid;
-            output = result.output;
+            displayWindow = result.displayWindow;
             width = displaySpec == null ? 0 : displaySpec.width;
             height = displaySpec == null ? 0 : displaySpec.height;
             densityDpi = displaySpec == null ? 0 : displaySpec.densityDpi;
@@ -307,15 +308,15 @@ final class BridgeSession implements Runnable {
                 throw BridgeError.badRequest("invalid activity name");
             }
         }
-        WindowOutput.DisplaySpec displaySpec = displaySpec(request);
+        HardwareDisplayWindow.DisplaySpec displaySpec = displaySpecForOpen(request);
         Map<String, String> stringExtras = stringExtras(request);
         AppOperations.LaunchResult result =
                 operations.launch(windowId, packageName, activity, displaySpec, stringExtras);
         synchronized (windows) {
             for (Map.Entry<Integer, WindowRecord> entry : windows.entrySet()) {
                 if (entry.getValue().taskId == result.taskId) {
-                    if (result.output != null) {
-                        result.output.close();
+                    if (result.displayWindow != null) {
+                        result.displayWindow.close();
                     }
                     throw new BridgeError("LAUNCH_FAILED", "task " + result.taskId
                             + " is already bound to window " + entry.getKey(), false);
@@ -331,14 +332,14 @@ final class BridgeSession implements Runnable {
                     .put("taskId", result.taskId)
                     .put("displayId", result.displayId)
                     .put("component", result.component);
-            if (result.output != null) {
-                response.put("streamPort", Protocol.VIDEO_VSOCK_PORT)
+            if (result.displayWindow != null) {
+                response.put("scanoutId", displaySpec.scanoutId)
                         .put("width", displaySpec.width)
                         .put("height", displaySpec.height)
                         .put("densityDpi", displaySpec.densityDpi)
                         .put("fps", displaySpec.frameRate)
                         .put("geometryVersion", 1)
-                        .put("codec", "video/avc");
+                        .put("zeroCopy", true);
             }
             respond(frame, response);
         } catch (JSONException e) {
@@ -391,8 +392,8 @@ final class BridgeSession implements Runnable {
             respond(frame, new JSONObject()
                     .put("windowId", windowId)
                     .put("taskRemoved", removed)
-                    .put("streamClosed", record.output != null)
-                    .put("displayReleased", record.output != null));
+                    .put("streamClosed", false)
+                    .put("displayReleased", record.displayWindow != null));
         } catch (JSONException e) {
             throw new IllegalStateException(e);
         }
@@ -411,8 +412,8 @@ final class BridgeSession implements Runnable {
         synchronized (windows) {
             record = windows.get(windowId);
         }
-        if (record.output == null) {
-            throw BridgeError.badRequest("geometry requires a C2 virtual display window");
+        if (record.displayWindow == null) {
+            throw BridgeError.badRequest("geometry requires a WHP hardware display window");
         }
         int expected = intField(request, "expectedGeometryVersion");
         if (expected < 1) {
@@ -428,11 +429,15 @@ final class BridgeSession implements Runnable {
             }
         }
 
-        WindowOutput.DisplaySpec requested = displaySpec(request);
-        if (requested == null) {
-            throw BridgeError.badRequest("width, height and densityDpi are required");
+        int width = validatedDimension(request, "width");
+        int height = validatedDimension(request, "height");
+        if ((long) width * height > Protocol.MAX_DISPLAY_PIXELS) {
+            throw BridgeError.badRequest("display dimensions exceed pixel limit");
         }
-        WindowOutput.GeometryState state = record.output.updateGeometry(requested);
+        int densityDpi = validatedDensity(request);
+
+        HardwareDisplayWindow.GeometryState state =
+                record.displayWindow.waitForGeometry(width, height, densityDpi);
         synchronized (windows) {
             record.width = state.spec.width;
             record.height = state.spec.height;
@@ -504,8 +509,8 @@ final class BridgeSession implements Runnable {
         WindowRecord record;
         synchronized (windows) {
             record = windows.get(windowId);
-            if (record.output == null) {
-                throw BridgeError.badRequest("input requires a C2 virtual display window");
+            if (record.displayWindow == null) {
+                throw BridgeError.badRequest("input requires a WHP hardware display window");
             }
             if (!record.focused) {
                 throw new BridgeError("INPUT_REJECTED", "window " + windowId + " is not focused",
@@ -552,29 +557,8 @@ final class BridgeSession implements Runnable {
         }
     }
 
-    WindowOutput videoOutput(String requestedSessionId, int windowId)
-            throws BridgeError {
-        if (!requestedSessionId.equals(sessionId)) {
-            throw BridgeError.invalidWindow("sessionId is not active");
-        }
-        WindowOutput output;
-        synchronized (windows) {
-            WindowRecord record = windows.get(windowId);
-            if (record == null) {
-                throw BridgeError.invalidWindow(
-                        "windowId " + windowId + " is not open in this session");
-            }
-            if (record.output == null) {
-                throw BridgeError.invalidWindow(
-                        "windowId " + windowId + " has no video stream");
-            }
-            output = record.output;
-        }
-        return output;
-    }
-
     private boolean closeWindowRecord(WindowRecord record) {
-        if (record.output != null) {
+        if (record.displayWindow != null) {
             record.inputState.reset();
         }
         boolean removed = false;
@@ -583,8 +567,8 @@ final class BridgeSession implements Runnable {
         } catch (BridgeError e) {
             Log.w(TAG, label() + " cannot remove task " + record.taskId + ": " + e.getMessage());
         } finally {
-            if (record.output != null) {
-                record.output.close();
+            if (record.displayWindow != null) {
+                record.displayWindow.close();
             }
         }
         return removed;
@@ -598,59 +582,66 @@ final class BridgeSession implements Runnable {
         }
         int released = 0;
         for (WindowRecord record : records) {
-            if (record.output != null) {
+            if (record.displayWindow != null) {
                 closeWindowRecord(record);
                 released++;
             }
         }
         if (!records.isEmpty()) {
-            Log.i(TAG, label() + " released " + released + " virtual window(s); dropped "
+            Log.i(TAG, label() + " released " + released + " hardware window(s); dropped "
                     + records.size() + " window mapping(s)");
         }
     }
 
-    private static WindowOutput.DisplaySpec displaySpec(JSONObject request) throws BridgeError {
+    private HardwareDisplayWindow.DisplaySpec displaySpecForOpen(JSONObject request)
+            throws BridgeError {
+        boolean hasScanout = request.has("scanoutId");
         boolean hasWidth = request.has("width");
         boolean hasHeight = request.has("height");
         boolean hasDensity = request.has("densityDpi");
         boolean hasFps = request.has("fps");
-        if (!hasWidth && !hasHeight && !hasDensity && !hasFps) {
+        if (!hasScanout && !hasWidth && !hasHeight && !hasDensity && !hasFps) {
             return null;
         }
-        if (!hasWidth || !hasHeight || !hasDensity) {
-            throw BridgeError.badRequest("C2 window requires width, height and densityDpi");
+        if (!hasScanout || !hasWidth || !hasHeight || !hasDensity) {
+            throw BridgeError.badRequest(
+                    "WHP zero-copy window requires scanoutId, width, height and densityDpi");
         }
-        try {
-            int width = request.getInt("width");
-            int height = request.getInt("height");
-            int densityDpi = request.getInt("densityDpi");
-            int fps = hasFps ? request.getInt("fps") : Protocol.DEFAULT_FRAME_RATE;
-            if (request.has("lowLatency")
-                    && !(request.opt("lowLatency") instanceof Boolean)) {
-                throw BridgeError.badRequest("lowLatency must be a boolean");
-            }
-            if (width < Protocol.MIN_DISPLAY_DIMENSION || width > Protocol.MAX_DISPLAY_DIMENSION
-                    || height < Protocol.MIN_DISPLAY_DIMENSION
-                    || height > Protocol.MAX_DISPLAY_DIMENSION
-                    || (long) width * height > Protocol.MAX_DISPLAY_PIXELS) {
-                throw BridgeError.badRequest("display dimensions are invalid or too large");
-            }
-            if (densityDpi < Protocol.MIN_DISPLAY_DENSITY
-                    || densityDpi > Protocol.MAX_DISPLAY_DENSITY) {
-                throw BridgeError.badRequest("densityDpi is out of range");
-            }
-            if (fps < Protocol.MIN_FRAME_RATE || fps > Protocol.MAX_FRAME_RATE) {
-                throw BridgeError.badRequest("fps is out of range");
-            }
-            return new WindowOutput.DisplaySpec(
-                    width,
-                    height,
-                    densityDpi,
-                    fps,
-                    request.optBoolean("lowLatency", false));
-        } catch (JSONException e) {
-            throw BridgeError.badRequest("display geometry must use integer fields");
+        if (protocolMinor < 4) {
+            throw BridgeError.badRequest("WHP hardware display window requires protocol minor 4");
         }
+        int scanoutId = intField(request, "scanoutId");
+        if (scanoutId < Protocol.MIN_SCANOUT_ID || scanoutId > Protocol.MAX_SCANOUT_ID) {
+            throw BridgeError.badRequest("scanoutId must be 1.." + Protocol.MAX_SCANOUT_ID);
+        }
+        int width = validatedDimension(request, "width");
+        int height = validatedDimension(request, "height");
+        if ((long) width * height > Protocol.MAX_DISPLAY_PIXELS) {
+            throw BridgeError.badRequest("display dimensions exceed pixel limit");
+        }
+        int densityDpi = validatedDensity(request);
+        int fps = hasFps ? intField(request, "fps") : Protocol.DEFAULT_FRAME_RATE;
+        if (fps < Protocol.MIN_FRAME_RATE || fps > Protocol.MAX_FRAME_RATE) {
+            throw BridgeError.badRequest("fps must be 1.." + Protocol.MAX_FRAME_RATE);
+        }
+        return new HardwareDisplayWindow.DisplaySpec(scanoutId, width, height, densityDpi, fps);
+    }
+
+    private static int validatedDimension(JSONObject request, String name) throws BridgeError {
+        int value = intField(request, name);
+        if (value < Protocol.MIN_DISPLAY_DIMENSION || value > Protocol.MAX_DISPLAY_DIMENSION) {
+            throw BridgeError.badRequest(name + " is out of range");
+        }
+        return value;
+    }
+
+    private static int validatedDensity(JSONObject request) throws BridgeError {
+        int densityDpi = intField(request, "densityDpi");
+        if (densityDpi < Protocol.MIN_DISPLAY_DENSITY
+                || densityDpi > Protocol.MAX_DISPLAY_DENSITY) {
+            throw BridgeError.badRequest("densityDpi is out of range");
+        }
+        return densityDpi;
     }
 
     private static int windowId(JSONObject request) throws BridgeError {

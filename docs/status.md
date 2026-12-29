@@ -1,8 +1,8 @@
 # 交接记录
 
-**状态：WHP 零拷贝 PoC 1–4、A3（可复现 WHP 运行时构建）、B1（WHP 非管理员直启）、B2（`aosp_whp_x86_64` 硬件 GPU/APK/持久化）与 C1（非管理员 Named Pipe ↔ `AF_VSOCK` 26/26 控制面验收 + B2 回归）均已通过（2026-12-29）；A1、A2 基线沿用；历史 Hyper-V Gen 2 A1–D1 里程碑已归档于 `milestone/hyperv-gen2-d1-pass`。**
+**状态：WHP 零拷贝 PoC 1–4、A3、B1、B2、C1、C2（单窗跨进程零拷贝 WinUI 3）与 C3（双窗跨进程零拷贝与完整窗口生命周期 + C1 26/26 & B2 回归）均已通过（2026-12-29）；A1、A2 基线沿用；历史 Hyper-V Gen 2 A1–D1 里程碑已归档于 `milestone/hyperv-gen2-d1-pass`。**
 
-**下一项：C2 — 单应用窗口跨进程零拷贝 WinUI 3 呈现（协议 v1.4）。** 彻底移除来宾 `MediaCodec` H.264 编码器 / `0x5754` 视频端口与宿主 Media Foundation MFT，改为 `WsaBridge` 绑定 `crosvm` 动态热插拔硬件显示器（`DisplayAddress.Physical.getPort() == scanoutId`），由 `wsa-c2-window` 通过 `ZeroCopyHub` + `WSA_DISPLAY_CTRL_PIPE` + 共享纹理 NT Handle + 双向 `ID3D11Fence` 直接在 WinUI 3 `SwapChainPanel` 呈现，普通用户下完成 C2 验收。
+**下一项：D1 — `aosp_whp_x86_64-cp4a-user` 发行构建与无 ADB 验收。** 使用自有发行密钥构建 `user` 镜像并通过 `audit-whp-release.sh`（`ro.debuggable=0`、无 `adbd`/TCP 5555、20 项硬件 feature 撤销），在普通用户（Medium Integrity）无 ADB 与无调试串口环境下验证 `Hello` 安全状态、AMBER/BLUE/PURPLE 视觉 marker、OS 分区替换保留 `metadata` + 加密 `userdata` 后重启 `run=1 -> 2`（GREEN marker），并同 `user` 镜像重跑 C1（26/26）与 C3 双窗口零拷贝回归。
 
 | 项目 | 当前记录 |
 |---|---|
@@ -13,8 +13,41 @@
 | Windows WHP 宿主 | Windows 11 x64；`HypervisorPlatform=Enabled`（`WHvGetCapability(HypervisorPresent)=1`）；GPU `Intel(R) Arc(TM) 140V GPU (16GB)` 驱动 `32.0.101.8991` / Vulkan `1.4.356`；Rust `1.88.0`、LLVM `23.1.7`（`clang-cl`）、VS 18 Community（MSVC `14.51.36231`）、Vulkan SDK `1.4.370.0`、Windows SDK `10.0.28000.0`、.NET 10 |
 | WHP PoC 1–4 实测 | **全部通过（2026-12-29，普通用户 Medium Integrity）**：冷启动 109.1 s / 暖启动 12.5–16.1 s、SELinux `Enforcing`、真实 Intel Arc 140V Vulkan 1.4 / ANGLE GLES 3.2（零 SwiftShader）、跨进程零拷贝 WinUI 3（60 Hz `60.09 fps / P50 0.36 ms`；120 Hz **`118.51 fps / P50 0.33 ms / P95 0.46 ms`**，零 H.264、零 CPU 拷贝、零 TDR）、`libslirp` HTTP 200/301、非管理员 `AF_VSOCK` / `virtio-console` Named Pipe |
 | 历史 Gen 2 基线 | Git 标签 `milestone/hyperv-gen2-d1-pass`（`a6848e2`）：Gen 2 H.264 C2 `30.9 fps / P95 27.194 ms`，C3 双窗 `29.1–31.0 fps / P95 10.6–45.5 ms`，D1 `user` 无 ADB PASS |
-| 验收进度（WHP 路线） | A1、A2、WHP PoC 1–4、**A3、B1、B2、C1 通过**；C2、C3、D1、E1 待执行 |
+| 验收进度（WHP 路线） | A1、A2、WHP PoC 1–4、**A3、B1、B2、C1、C2、C3 通过**；D1、E1 待执行 |
 | 已知待解决项 | 夜间验收时外接 4K@120Hz 屏（`DELL S3225QC`）处于待机 `Status=Unknown`，因此 60.02/75.03 Hz 为真实 DWM vblank 锁相、120 Hz 为来宾 120 Hz VSync + 无锁零拷贝吞吐，物理 120 Hz DWM 锁相待外接屏唤醒后于 E1 复验（原 B2 `WsaNativeProbe` AHB 竞态已通过 `ResourceTracker.cpp` 互斥锁根治并通过 3/3 验收） |
+
+### C3（WHP） — 2026-12-29 — 通过
+
+- **环境：** Windows 11 x64 原生**普通用户 Medium Integrity**（`S-1-16-8192`，`BUILTIN\Administrators = deny-only`），0 个 `adb.exe` 进程；WHP 运行时 `crosvm.exe`（SHA-256 `d880559ea0958bd5440e7a5c41b8d35e4137681e234e3a49afd0fec3a684e0e0`）+ `gfxstream_backend.dll`（`312cdd90c297...`）+ `libslirp-0.dll`（`af8f2ed82fa4...`）；镜像 `%LOCALAPPDATA%\WsaWhp\images\c2`（`aosp_whp_x86_64-cp4a-userdebug`，`os.img` `3c3a0e460523...`，含 `WsaBridge` v0.4.0、静态 vendor RRO `wsa_whp_overlay_frameworks_base_core` 与支持 E1 `continuous_3d=true` 的 `WsaNativeProbe`）。
+- **关键架构修复（与 C2 共用，全部固化在仓库补丁/overlay）：**
+  - **Android 17 二级硬件显示任务托管：** 股票 AOSP `config_localDisplaysMirrorContent=true` 会使热插拔硬件显示器进入镜像模式（`canHostTasks=false`），触发 `DisplayLaunchPermissionChecker` 拒绝。在 [aosp-overlays/wsa_whp_x86_64/overlay/core/](../aosp-overlays/wsa_whp_x86_64/overlay/core/res/values/config.xml) 新增静态 vendor RRO `wsa_whp_overlay_frameworks_base_core`（`config_localDisplaysMirrorContent=false`、`config_perDisplayFocusEnabled=true`），并为非特权平台签名 `WsaBridge` 声明签名级 `INTERNAL_SYSTEM_WINDOW` + `WRITE_SECURE_SETTINGS`，未改任何 Framework Java 源码。
+  - **crosvm 多进程 `WSA_DISPLAY_CTRL_PIPE` 与原子 Resize / 精确 EDID：** `crosvm run-mp` 使用 `vhost_user_backend::gpu::sys::windows`，在 [apply-whp-host-patches.py](../tools/whp/apply-whp-host-patches.py) 固化：1) `Frontend::handle_wsa_display_ctrl_json` + 命名管道异步工作线程；2) `edid.rs` 清空 8 个传统 VESA 标准时序槽位（填 `0x01`），使 Linux DRM/HWC3 仅暴露精确请求的 `(width, height, refresh_rate)` 模式（实测支持 `720x1080@60`、`896x704@60`、`1920x1080@60` 与 `960x720@120`）；3) `VirtioGpu::display_info()` 直接从权威 `display_params` 派生 `(width, height)`（与 `get_edid()` 严格一致），根治 resize 期间在途旧尺寸 `SET_SCANOUT` 覆盖 `scanout.width/height` 导致 DRM `count_modes=0` 与 `vendor.hwcomposer-3` 空指针崩溃的竞态。
+  - **协议 v1.4 与 WinUI 3 双窗零拷贝宿主：** [docs/protocol.md](protocol.md)、[Wsa.Host.Bridge](../host/src/Wsa.Host.Bridge/BridgeProtocol.cs) 与 [wsa-c2-window](../host/src/wsa-c2-window/README.md) 同步升级至 v1.4（`scanoutId 1..15`、`fps 1..240`、`UpdateGeometry` `streamReset: false`），彻底删除来宾 `MediaStream.java`/`WindowOutput.java` 及宿主 `VideoPipeline.{h,cpp}`，由 [ZeroCopyPipeline.cpp](../host/src/wsa-c2-window/ZeroCopyPipeline.cpp) 和 [C3Application.cpp](../host/src/wsa-c2-window/C3Application.cpp) 为每窗维护独立 `scanoutId`、独立 `SwapChainPanel` 与独立 Win32 NT Handle + 双向 `ID3D11Fence` 环。
+- **实际命令与结果：**
+  - **[Windows 普通用户 Medium Integrity，0 ADB]** `powershell -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-c3.ps1` → 退出码 0，`result=PASS`（总耗时 `25.1 s`，冷启 `17.6 s`）：
+    - `display1=2`（`MainActivity`，`scanoutId=1`）、`display2=3`（`LockedActivity`，`scanoutId=2`），`dwm_refresh_hz=60.00`；
+    - 10 秒双窗热稳态：**`w1_fps=57.50`**（`w1_p50_ms=0.27` / **`w1_p95_ms=0.37`**、`w1_drop_rate=0.0000`）、**`w2_fps=57.50`**（`w2_p50_ms=0.17` / **`w2_p95_ms=0.29`**、`w2_drop_rate=0.0000`）；
+    - `vram_start_mb=10.8`、`vram_peak_mb=24.8`、`vram_end_mb=13.8`、`working_set_mb=110.6`、`zero_copy_nt_handle=true`、`cpu_pixel_copy_bytes=0`、`mf_codec_loaded=false`、`device_removed_hr=0x0`；
+    - 全量窗口生命周期与隔离全部 PASS：`responsive_resize`（`896×704`）、`maximize`（`1920×1026`）、`full_screen`（`1920×1080`）、`restore_and_portrait`（`592×896`）、`locked_window_resize`（`896×592` 硬件旋转保持 `592×896 portrait` 不拉伸）、`minimize_restore`、单窗关闭后存活窗继续收帧并接收 `C3_SURVIVOR`；来宾日志证实 `C3_ONE`/`C3_RESIZED`/`C3_SURVIVOR` 仅落 `displayId=2`，`C3_TWO`/`C3_LOCKED` 仅落 `displayId=3`（0 串窗）；关闭后 `guest_remaining_secondary_displays=0`、`guest_getenforce=Enforcing`、`wsa_bridge_avc_denials=0`、`kernel_log_bridge_avc_denials=0`、`shutdown_rc=0`。
+    - 人工视觉核查 `c3-window1.png` 与 `c3-window2.png`：分别清晰显示 `C3_ONE`（`displayId=2`）与 `C3_TWO`（`displayId=3`），无黑边、无裁切。
+  - **[Windows 普通用户 Medium Integrity，C1 26/26 回归]** `powershell -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-c1.ps1 -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\c1-reg-c2"` → 退出码 0，`server=org.wsa.bridge/0.4.0`（协议 `1.4`）、`checks_passed=26/26`、`result=PASS`（`33.2 s`、`adb_processes=0`、`guest_getenforce=Enforcing`、`wsa_bridge_avc_denials=0`、`shutdown_rc=0`）。
+  - **[Windows 普通用户 Medium Integrity，B2 回归]** `powershell -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-b2.ps1 -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\c3-b2-regression"` → 退出码 0，`result=PASS`（冷启 `19.8 s` / 暖启 `11.4 s`、`eth0_dhcp_ip=10.0.2.4/24`、`sf_hardware_gpu=True`、`dex_run1_network_200=PASS`、`native_vulkan_ahb_angle_3x=PASS`、`webview_probe=PASS`、`dex_run2_persistence=PASS`、`shutdown1_rc=0`、`shutdown2_rc=0`）。
+  - **未验证：** 验收机当前仅单活动显示器，真实跨多 DPI 显示器拖动与宿主旋转保持“未验证”。
+- **证据：** `%LOCALAPPDATA%\WsaWhp\logs\c3\{c3-summary.txt,c3-window1.png,c3-window2.png,window-c3.stdout.log,guest_logcat.txt}`、`%LOCALAPPDATA%\WsaWhp\logs\c1-reg-c2\c1-summary.txt`、`%LOCALAPPDATA%\WsaWhp\logs\c3-b2-regression\b2-summary.txt`。
+
+### C2（WHP） — 2026-12-29 — 通过
+
+- **环境：** Windows 11 x64 原生**普通用户 Medium Integrity**（`S-1-16-8192`，`BUILTIN\Administrators = deny-only`），0 个 `adb.exe` 进程；运行时与镜像同 C3（`crosvm.exe` `d880559ea095...`，`images\c2`）。
+- **实际命令与结果：**
+  - **[Windows]** MSBuild `host\src\wsa-c2-window\wsa-c2-window.vcxproj /p:Configuration=Release /p:Platform=x64` → 0 警告 0 错误；PE 导入检查确认 0 个 Media Foundation 编解码器 DLL 导入。
+  - **[Windows 普通用户 Medium Integrity，0 ADB]** `powershell -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-c2.ps1` → 退出码 0，`result=PASS`（总耗时 `16.4 s`，冷启 `17.8 s`）：
+    - `display_id=2`、`scanout_id=1`、`target_fps=60`、`dwm_refresh_hz=60.00`、`received_frames=476`、`presented_frames=476`；
+    - 10 秒热稳态（`WsaDexProbe` 33 ms 计时器 100% 呈现）：`bench_presented=320`、`bench_dropped=0`、`presented_fps=32.007`、`drop_rate=0.000`、GPU 交接延迟 **`handoff_p50_ms=0.25`** / **`handoff_p95_ms=0.36`**；
+    - `vram_start_mb=10.8`、`vram_peak_mb=32.8`、`vram_end_mb=17.5`、`working_set_mb=106.6`、`zero_copy_nt_handle=true`、`cpu_pixel_copy_bytes=0`、`mf_codec_loaded=false`、`device_removed_hr=0x0`；
+    - `composition_scale_test`（`1.0x`/`1.5x`/`2.0x` 逆矩阵往返并恢复 `1.50x1.50`）PASS；`native_resize`（`896×704`，`streamReset=false`）与 `native_restore`（`720×1080`）PASS；
+    - 来宾日志证实 `guest_c2_pointer_displays=2`、`guest_c2_text_ok=True`（`C2_OK`）、`guest_c2_native_resize_896x704=True`、`guest_c2_bridge_hw_display=True`；关闭后 `guest_remaining_probe_tasks=0`、`guest_remaining_secondary_displays=0`、`guest_getenforce=Enforcing`、`wsa_bridge_avc_denials=0`、`kernel_log_bridge_avc_denials=0`、`shutdown_rc=0`。
+    - 人工视觉核查 `c2-frame.png`（`58,709 B`，`non_black=777600/777600`）：清晰呈现 `WsaDexProbe` 完整界面与 `C2_OK` 文本，无黑边与裁切。
+- **证据：** `%LOCALAPPDATA%\WsaWhp\logs\c2\{c2-summary.txt,c2-frame.png,window-c2.stdout.log,guest_logcat.txt}`。
 
 ### C1（WHP） — 2026-12-29 — 通过
 

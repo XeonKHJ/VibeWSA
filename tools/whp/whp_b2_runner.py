@@ -230,12 +230,20 @@ class WhpGuestSession:
         run_log_dir: Path,
         label: str,
         disk_dir: Path | None = None,
+        enable_zerocopy: bool = False,
+        cpus: int = 4,
+        mem_mb: int = 4096,
+        no_console: bool = False,
     ):
         self.runtime_dir = runtime_dir
         self.image_dir = image_dir
         self.disk_dir = disk_dir or image_dir
         self.run_log_dir = run_log_dir
         self.label = label
+        self.enable_zerocopy = enable_zerocopy
+        self.cpus = cpus
+        self.mem_mb = mem_mb
+        self.no_console = no_console
         self.run_log_dir.mkdir(parents=True, exist_ok=True)
         self.host_guid = str(uuid.uuid4())
         self.pipe_console = rf"\\.\pipe\WsaWhpB2Console_{uuid.uuid4().hex[:8]}"
@@ -249,15 +257,15 @@ class WhpGuestSession:
         self._stderr_f = None
 
     def start(self) -> None:
-        self.console = DuplexConsolePipe(self.pipe_console)
+        self.console = None if self.no_console else DuplexConsolePipe(self.pipe_console)
         cmdline_tokens = (self.image_dir / "kernel-cmdline.txt").read_text(encoding="utf-8").split()
 
         args = [
             str(self.runtime_dir / "crosvm.exe"),
             "run-mp",
             "--hypervisor", "whpx",
-            "--cpus", "4",
-            "--mem", "4096",
+            "--cpus", str(self.cpus),
+            "--mem", str(self.mem_mb),
             "--initrd", str(self.image_dir / "initrd.img"),
         ]
         for tok in cmdline_tokens:
@@ -273,13 +281,21 @@ class WhpGuestSession:
             "displays=[[mode=windowed[720,1280],hidden=true,dpi=[320,320],refresh-rate=60]]",
             "--serial", f"hardware=serial,num=1,type=file,path={self.run_log_dir / 'earlycon.log'},earlycon=true",
             "--serial", f"hardware=virtio-console,num=1,type=file,path={self.run_log_dir / 'kernel_hvc0.log'},console=true",
-            "--serial", f"hardware=virtio-console,num=2,type=namedpipe,path={self.pipe_console}",
+        ])
+        if not self.no_console:
+            args.extend([
+                "--serial", f"hardware=virtio-console,num=2,type=namedpipe,path={self.pipe_console}",
+            ])
+        args.extend([
             "--logs-directory", str(self.run_log_dir),
             str(self.image_dir / "kernel"),
         ])
 
         env = os.environ.copy()
         env["WSA_VSOCK_HOST_PORTS"] = "22355"
+        if self.enable_zerocopy:
+            env["WSA_DISPLAY_CTRL_PIPE"] = rf"\\.\pipe\{self.host_guid}\wsa-display-ctrl"
+            env["WSA_ZEROCOPY_PIPE"] = rf"\\.\pipe\{self.host_guid}\wsa-zerocopy"
         self._stdout_f = open(self.run_log_dir / "crosvm.stdout.log", "wb")
         self._stderr_f = open(self.run_log_dir / "crosvm.stderr.log", "wb")
         self.proc = subprocess.Popen(
@@ -289,24 +305,25 @@ class WhpGuestSession:
             stdout=self._stdout_f,
             stderr=self._stderr_f,
         )
-        print(f"[{self.label}] Launched crosvm PID={self.proc.pid} host_guid={self.host_guid}", flush=True)
+        print(f"[{self.label}] Launched crosvm PID={self.proc.pid} host_guid={self.host_guid} zerocopy={self.enable_zerocopy}", flush=True)
 
-        def reader():
-            with open(self.run_log_dir / "console_hvc1.log", "wb") as lf:
-                while not self.stop_flag:
-                    if not self.console:
-                        break
-                    chunk = self.console.read_some(4096)
-                    if not chunk:
-                        time.sleep(0.05)
-                        continue
-                    lf.write(chunk)
-                    lf.flush()
-                    with self.buf_lock:
-                        self.captured.extend(chunk)
+        if not self.no_console:
+            def reader():
+                with open(self.run_log_dir / "console_hvc1.log", "wb") as lf:
+                    while not self.stop_flag:
+                        if not self.console:
+                            break
+                        chunk = self.console.read_some(4096)
+                        if not chunk:
+                            time.sleep(0.05)
+                            continue
+                        lf.write(chunk)
+                        lf.flush()
+                        with self.buf_lock:
+                            self.captured.extend(chunk)
 
-        self._reader_thread = threading.Thread(target=reader, daemon=True)
-        self._reader_thread.start()
+            self._reader_thread = threading.Thread(target=reader, daemon=True)
+            self._reader_thread.start()
 
     def run_sh(self, cmd: str, timeout: float = 30.0) -> str:
         assert self.console is not None
@@ -357,17 +374,25 @@ class WhpGuestSession:
 
     def clean_shutdown(self, timeout: float = 45.0) -> int:
         if self.proc and self.proc.poll() is None:
-            try:
-                if self.console and self.console.connected:
-                    self.console.write_all(b"su 0 sync; su 0 setprop sys.powerctl shutdown\n")
-            except Exception:
-                pass
-            try:
-                rc = self.proc.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
+            if not self.no_console:
+                try:
+                    if self.console and self.console.connected:
+                        self.console.write_all(b"su 0 sync; su 0 setprop sys.powerctl shutdown\n")
+                except Exception:
+                    pass
+                try:
+                    rc = self.proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    self.proc.terminate()
+                    try:
+                        rc = self.proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        self.proc.kill()
+                        rc = self.proc.wait(timeout=5)
+            else:
                 self.proc.terminate()
                 try:
-                    rc = self.proc.wait(timeout=10)
+                    rc = self.proc.wait(timeout=15)
                 except subprocess.TimeoutExpired:
                     self.proc.kill()
                     rc = self.proc.wait(timeout=5)

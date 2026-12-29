@@ -32,7 +32,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
-/** Package install, activity launch and task removal on behalf of the host. */
+/** Package install, activity launch, input injection, and task removal on behalf of the host. */
 final class AppOperations {
     private static final String INSTALL_RESULT_ACTION = "org.wsa.bridge.INSTALL_RESULT.";
 
@@ -54,15 +54,15 @@ final class AppOperations {
         final int displayId;
         final String component;
         final int targetUid;
-        final WindowOutput output;
+        final HardwareDisplayWindow displayWindow;
 
         LaunchResult(int taskId, int displayId, String component, int targetUid,
-                WindowOutput output) {
+                HardwareDisplayWindow displayWindow) {
             this.taskId = taskId;
             this.displayId = displayId;
             this.component = component;
             this.targetUid = targetUid;
-            this.output = output;
+            this.displayWindow = displayWindow;
         }
     }
 
@@ -219,7 +219,7 @@ final class AppOperations {
     }
 
     LaunchResult launch(int windowId, String packageName, String activity,
-            WindowOutput.DisplaySpec displaySpec, Map<String, String> stringExtras)
+            HardwareDisplayWindow.DisplaySpec displaySpec, Map<String, String> stringExtras)
             throws BridgeError {
         PackageManager packageManager = context.getPackageManager();
         int targetUid;
@@ -255,18 +255,23 @@ final class AppOperations {
             intent.putExtra(extra.getKey(), extra.getValue());
         }
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        WindowOutput output = null;
         if (displaySpec != null) {
-            output = new WindowOutput(context, windowId, displaySpec);
+            // Multiple windows of the same package (e.g., C3 MainActivity + LockedActivity)
+            // must occupy distinct tasks on their respective hardware displays.
+            intent.addFlags(Intent.FLAG_ACTIVITY_MULTIPLE_TASK);
         }
-        int displayId = output == null ? Display.DEFAULT_DISPLAY : output.displayId();
+        HardwareDisplayWindow displayWindow = null;
+        if (displaySpec != null) {
+            displayWindow = new HardwareDisplayWindow(context, windowId, displaySpec);
+        }
+        int displayId = displayWindow == null ? Display.DEFAULT_DISPLAY : displayWindow.displayId();
         ActivityOptions options = ActivityOptions.makeBasic()
                 .setLaunchDisplayId(displayId);
         try {
             context.startActivity(intent, options.toBundle());
         } catch (ActivityNotFoundException | SecurityException e) {
-            if (output != null) {
-                output.close();
+            if (displayWindow != null) {
+                displayWindow.close();
             }
             throw new BridgeError("LAUNCH_FAILED", "start failed: " + e.getMessage(), false);
         }
@@ -280,13 +285,9 @@ final class AppOperations {
                 ComponentName top = task.topActivity;
                 if (top != null && packageName.equals(top.getPackageName())
                         && task.displayId == displayId) {
-                    if (task.isVisible) {
+                    if (task.isVisible || displayWindow != null) {
                         return new LaunchResult(
-                                task.taskId, task.displayId, component, targetUid, output);
-                    }
-                    if (output != null) {
-                        return new LaunchResult(
-                                task.taskId, task.displayId, component, targetUid, output);
+                                task.taskId, task.displayId, component, targetUid, displayWindow);
                     }
                     if (hidden == null) {
                         hidden = task;
@@ -296,15 +297,15 @@ final class AppOperations {
             SystemClock.sleep(100);
         }
         if (hidden != null) {
-            if (output != null) {
-                output.close();
+            if (displayWindow != null) {
+                displayWindow.close();
             }
             throw new BridgeError("LAUNCH_FAILED", "task " + hidden.taskId + " on display "
                     + hidden.displayId + " started but is not visible (sleeping="
                     + hidden.isSleeping + "; keyguard or display off)", false);
         }
-        if (output != null) {
-            output.close();
+        if (displayWindow != null) {
+            displayWindow.close();
         }
         throw new BridgeError("LAUNCH_FAILED", "no task appeared for " + component, false);
     }

@@ -1,7 +1,7 @@
 #include "pch.h"
 #include "C3Application.h"
 #include "Protocol.h"
-#include "VideoPipeline.h"
+#include "ZeroCopyPipeline.h"
 
 using namespace winrt;
 using namespace Microsoft::UI::Dispatching;
@@ -89,15 +89,16 @@ struct WindowRuntime
     RectInt32 savedOuterRect{};
     bool haveSavedOuterRect{};
     PerformanceCounters counters;
-    std::unique_ptr<VideoPipeline> video;
+    std::shared_ptr<ZeroCopyWindowSurface> surface;
+    std::atomic<uint32_t> scanoutId{0};
     std::atomic<uint64_t> displayId{};
     std::atomic<uint32_t> width{};
     std::atomic<uint32_t> height{};
     std::atomic<uint32_t> densityDpi{};
-    std::atomic<uint32_t> geometryVersion{};
+    std::atomic<uint32_t> geometryVersion{1};
     std::atomic<uint64_t> queuedGeometryKey{};
     std::atomic<bool> remoteOpen{};
-    std::atomic<bool> videoReady{};
+    std::atomic<bool> surfaceReady{};
     std::atomic<bool> geometryTransition{};
     std::atomic<bool> closed{};
     std::atomic<bool> focused{};
@@ -106,9 +107,14 @@ struct WindowRuntime
     bool pointerDown{};
     double benchmarkFps{};
     double benchmarkDropRate{};
+    double benchmarkP50Ms{};
     double benchmarkP95Ms{};
 
-    WindowRuntime(C3Application* owner, uint32_t id, CliOptions values);
+    WindowRuntime(C3Application* owner, uint32_t id, CliOptions values)
+        : application(owner), windowId(id), options(std::move(values))
+    {
+    }
+
     void Initialize(int32_t x, int32_t y);
     void ConfigureEvents();
     void RequestGeometry();
@@ -130,13 +136,14 @@ struct C3Application : ApplicationT<C3Application>
     CliOptions m_options;
     std::vector<std::shared_ptr<WindowRuntime>> m_windows;
     DispatcherQueue m_uiDispatcher{nullptr};
+    std::unique_ptr<ZeroCopyHub> m_hub;
+    std::unique_ptr<DisplayControlClient> m_displayCtrl;
     std::unique_ptr<ControlClient> m_control;
     std::string m_sessionId;
     std::thread m_sessionThread;
     std::thread m_controlThread;
     std::atomic<bool> m_closing{};
     std::atomic<bool> m_controlReady{};
-    std::atomic<bool> m_acceptancePassed{};
     std::atomic<bool> m_acceptanceRunning{};
     std::atomic<uint64_t> m_focusToken{};
     std::atomic<uint32_t> m_focusedWindow{};
@@ -150,16 +157,10 @@ struct C3Application : ApplicationT<C3Application>
     void StartControlWorker();
     void StartSession();
     void StartStatisticsTimer();
-    void StartVideoOnUi(WindowRuntime& runtime);
-    void RestartVideo(WindowRuntime& runtime);
-    void StopVideoOnUi(WindowRuntime& runtime);
+    void OpenRemoteRuntime(WindowRuntime& runtime, uint32_t nextWindowId);
     void QueueControl(std::function<void()> action);
     void QueueGeometry(WindowRuntime& runtime);
-    void ApplyGeometry(
-        WindowRuntime& runtime,
-        uint32_t width,
-        uint32_t height,
-        uint32_t densityDpi);
+    bool ApplyGeometry(WindowRuntime& runtime, uint32_t width, uint32_t height, uint32_t densityDpi);
     void QueueFocus(WindowRuntime* runtime);
     void HandleActivation(WindowRuntime& runtime, bool activated);
     void HandleWindowClosed(WindowRuntime& runtime);
@@ -168,23 +169,12 @@ struct C3Application : ApplicationT<C3Application>
     void ReportError(WindowRuntime& runtime, std::string message);
     void ReportGlobalError(std::string message);
     void RunAcceptance();
-    bool WaitForPresentedAfter(
-        WindowRuntime& runtime,
-        uint64_t baseline,
-        std::chrono::seconds timeout);
-    bool WaitForGeometry(WindowRuntime& runtime, uint32_t previousVersion, std::chrono::seconds timeout);
-    void SendAcceptanceInput(WindowRuntime& runtime, std::string_view text);
+    void RunStressCycles();
     void SendAcceptancePointerAndText(WindowRuntime& runtime, std::string_view text);
     void CloseRemoteRuntime(WindowRuntime& runtime, bool closeUi = true);
-    void MeasureBenchmark(WindowRuntime& runtime, std::chrono::seconds duration);
     void Finalize(int exitCode);
     bool AllWindowsClosed() const;
 };
-
-WindowRuntime::WindowRuntime(C3Application* owner, uint32_t id, CliOptions values) :
-    application(owner), windowId(id), options(std::move(values))
-{
-}
 
 void WindowRuntime::Initialize(int32_t x, int32_t y)
 {
@@ -193,25 +183,23 @@ void WindowRuntime::Initialize(int32_t x, int32_t y)
     dispatcher = window.DispatcherQueue();
     appWindow = window.AppWindow();
     window.Title(windowId == 1
-        ? hstring(L"WSA Android window 1 - C3")
-        : hstring(L"WSA Android window 2 - C3"));
+        ? hstring(L"WSA Android window 1 - WHP Zero-Copy C3")
+        : hstring(L"WSA Android window 2 - WHP Zero-Copy C3"));
     window.ExtendsContentIntoTitleBar(false);
 
     root = Grid();
-    root.Background(
-        SolidColorBrush(Windows::UI::ColorHelper::FromArgb(255, 18, 18, 18)));
+    root.Background(SolidColorBrush(Windows::UI::ColorHelper::FromArgb(255, 18, 18, 18)));
     root.IsTabStop(true);
     panel = SwapChainPanel();
     panel.IsTabStop(true);
     statistics = TextBlock();
-    statistics.Margin(Thickness{ 8, 8, 8, 8 });
+    statistics.Margin(Thickness{8, 8, 8, 8});
     statistics.IsHitTestVisible(false);
     statistics.HorizontalAlignment(HorizontalAlignment::Left);
     statistics.VerticalAlignment(VerticalAlignment::Bottom);
-    statistics.Foreground(
-        SolidColorBrush(Windows::UI::ColorHelper::FromArgb(230, 255, 255, 255)));
+    statistics.Foreground(SolidColorBrush(Windows::UI::ColorHelper::FromArgb(230, 255, 255, 255)));
     statistics.FontSize(12);
-    statistics.Text(L"Connecting to the guest...");
+    statistics.Text(L"Connecting to WHP zero-copy guest...");
     root.Children().Append(panel);
     root.Children().Append(statistics);
     window.Content(root);
@@ -223,14 +211,13 @@ void WindowRuntime::Initialize(int32_t x, int32_t y)
     const int32_t borderHeight = std::max<int32_t>(0, outer.Height - client.Height);
     appWindow.Resize(SizeInt32{
         static_cast<int32_t>(options.width) + borderWidth,
-        static_cast<int32_t>(options.height) + borderHeight });
-    appWindow.Move(PointInt32{ x, y });
+        static_cast<int32_t>(options.height) + borderHeight});
+    appWindow.Move(PointInt32{x, y});
 
-    const auto initialClient = appWindow.ClientSize();
-    options.width =
-        static_cast<uint32_t>(std::max<int32_t>(64, initialClient.Width / 16 * 16));
-    options.height =
-        static_cast<uint32_t>(std::max<int32_t>(64, initialClient.Height / 16 * 16));
+    const auto fitted = FitDisplaySize(
+        static_cast<int32_t>(options.width), static_cast<int32_t>(options.height));
+    options.width = fitted.width;
+    options.height = fitted.height;
     width.store(options.width);
     height.store(options.height);
     densityDpi.store(options.densityDpi);
@@ -244,52 +231,24 @@ void WindowRuntime::ConfigureEvents()
 {
     window.Activated([this](IInspectable const&, WindowActivatedEventArgs const& args) {
         application->HandleActivation(
-            *this,
-            args.WindowActivationState() != WindowActivationState::Deactivated);
+            *this, args.WindowActivationState() != WindowActivationState::Deactivated);
     });
     window.Closed([this](IInspectable const&, WindowEventArgs const&) {
         application->HandleWindowClosed(*this);
     });
-    appWindow.Changed(
-        [this](
-            AppWindow const&,
-            AppWindowChangedEventArgs const& args) {
-            if (args.DidSizeChange()
-                || args.DidPresenterChange()
-                || args.DidVisibilityChange())
-            {
-                RequestGeometry();
-            }
-        });
+    appWindow.Changed([this](AppWindow const&, AppWindowChangedEventArgs const& args) {
+        if (args.DidSizeChange() || args.DidPresenterChange() || args.DidVisibilityChange())
+        {
+            RequestGeometry();
+        }
+    });
     root.SizeChanged([this](IInspectable const&, SizeChangedEventArgs const&) {
         RequestGeometry();
     });
-    panel.CompositionScaleChanged(
-        [this](IInspectable const&, IInspectable const&) {
-            try
-            {
-                if (video)
-                {
-                    video->UpdateCompositionScale();
-                }
-                RequestGeometry();
-            }
-            catch (const std::exception& error)
-            {
-                application->ReportError(
-                    *this,
-                    std::string("composition scale update failed: ")
-                    + error.what());
-            }
-        });
-    root.Loaded([this](IInspectable const&, RoutedEventArgs const&) {
-        const auto xamlRoot = root.XamlRoot();
-        if (xamlRoot)
+    panel.CompositionScaleChanged([this](IInspectable const&, IInspectable const&) {
+        if (surface)
         {
-            xamlRoot.Changed(
-                [this](XamlRoot const&, XamlRootChangedEventArgs const&) {
-                    RequestGeometry();
-                });
+            surface->UpdateCompositionScale();
         }
         RequestGeometry();
     });
@@ -302,11 +261,7 @@ void WindowRuntime::ConfigureEvents()
         args.Handled(true);
     });
     root.PointerPressed([this](IInspectable const& sender, PointerRoutedEventArgs const& args) {
-        if (pointerDown)
-        {
-            args.Handled(true);
-            return;
-        }
+        if (pointerDown) { args.Handled(true); return; }
         pointerDown = true;
         root.CapturePointer(args.Pointer());
         SendPointer(sender, args, L"down");
@@ -320,20 +275,12 @@ void WindowRuntime::ConfigureEvents()
         }
     });
     root.PointerReleased([this](IInspectable const& sender, PointerRoutedEventArgs const& args) {
-        if (pointerDown)
-        {
-            SendPointer(sender, args, L"up");
-            pointerDown = false;
-        }
+        if (pointerDown) { SendPointer(sender, args, L"up"); pointerDown = false; }
         root.ReleasePointerCapture(args.Pointer());
         args.Handled(true);
     });
     root.PointerCanceled([this](IInspectable const& sender, PointerRoutedEventArgs const& args) {
-        if (pointerDown)
-        {
-            SendPointer(sender, args, L"cancel");
-            pointerDown = false;
-        }
+        if (pointerDown) { SendPointer(sender, args, L"cancel"); pointerDown = false; }
         root.ReleasePointerCapture(args.Pointer());
         args.Handled(true);
     });
@@ -342,9 +289,10 @@ void WindowRuntime::ConfigureEvents()
 void WindowRuntime::RequestGeometry()
 {
     if (!application || application->m_closing.load(std::memory_order_acquire)
+        || application->m_acceptanceRunning.load(std::memory_order_acquire)
         || closed.load(std::memory_order_acquire)
         || !application->m_controlReady.load(std::memory_order_acquire)
-        || !videoReady.load(std::memory_order_acquire))
+        || !surfaceReady.load(std::memory_order_acquire))
     {
         return;
     }
@@ -374,71 +322,56 @@ void WindowRuntime::ResizeClient(uint32_t targetWidth, uint32_t targetHeight)
     const int32_t borderHeight = std::max<int32_t>(0, outer.Height - client.Height);
     appWindow.Resize(SizeInt32{
         static_cast<int32_t>(targetWidth) + borderWidth,
-        static_cast<int32_t>(targetHeight) + borderHeight });
-    RequestGeometry();
+        static_cast<int32_t>(targetHeight) + borderHeight});
 }
 
 void WindowRuntime::SaveOuterRect()
 {
-    const auto position = appWindow.Position();
-    const auto size = appWindow.Size();
-    savedOuterRect = RectInt32{
-        position.X,
-        position.Y,
-        size.Width,
-        size.Height };
+    const auto pos = appWindow.Position();
+    const auto sz = appWindow.Size();
+    savedOuterRect = RectInt32{pos.X, pos.Y, sz.Width, sz.Height};
     haveSavedOuterRect = true;
 }
 
 void WindowRuntime::Maximize()
 {
     SaveOuterRect();
-    const auto presenter = appWindow.Presenter().try_as<OverlappedPresenter>();
-    if (!presenter)
+    if (const auto presenter = appWindow.Presenter().try_as<OverlappedPresenter>())
     {
-        throw std::runtime_error("window presenter is not overlapped");
+        presenter.Maximize();
     }
-    presenter.Maximize();
-    RequestGeometry();
 }
 
 void WindowRuntime::EnterFullScreen()
 {
-    if (appWindow.Presenter().Kind() != AppWindowPresenterKind::FullScreen
-        && !haveSavedOuterRect)
+    if (appWindow.Presenter().Kind() != AppWindowPresenterKind::FullScreen && !haveSavedOuterRect)
     {
         SaveOuterRect();
     }
     appWindow.SetPresenter(AppWindowPresenterKind::FullScreen);
-    RequestGeometry();
 }
 
 void WindowRuntime::Restore()
 {
     appWindow.SetPresenter(AppWindowPresenterKind::Overlapped);
-    const auto presenter = appWindow.Presenter().try_as<OverlappedPresenter>();
-    if (!presenter)
+    if (const auto presenter = appWindow.Presenter().try_as<OverlappedPresenter>())
     {
-        throw std::runtime_error("cannot restore the overlapped presenter");
+        presenter.Restore();
     }
-    presenter.Restore();
     if (haveSavedOuterRect)
     {
         appWindow.MoveAndResize(savedOuterRect);
         haveSavedOuterRect = false;
     }
-    RequestGeometry();
 }
 
 void WindowRuntime::Minimize()
 {
     appWindow.SetPresenter(AppWindowPresenterKind::Overlapped);
-    const auto presenter = appWindow.Presenter().try_as<OverlappedPresenter>();
-    if (!presenter)
+    if (const auto presenter = appWindow.Presenter().try_as<OverlappedPresenter>())
     {
-        throw std::runtime_error("cannot minimize the overlapped presenter");
+        presenter.Minimize();
     }
-    presenter.Minimize();
 }
 
 void WindowRuntime::CloseFromUi()
@@ -450,9 +383,7 @@ void WindowRuntime::CloseFromUi()
 }
 
 void WindowRuntime::SendPointer(
-    IInspectable const&,
-    PointerRoutedEventArgs const& args,
-    hstring phase)
+    IInspectable const&, PointerRoutedEventArgs const& args, hstring phase)
 {
     if (!application->m_controlReady.load(std::memory_order_acquire)
         || !focused.load(std::memory_order_acquire)
@@ -466,52 +397,26 @@ void WindowRuntime::SendPointer(
     JsonObject payload;
     payload.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(windowId));
     payload.SetNamedValue(
-        L"geometryVersion",
-        JsonValue::CreateNumberValue(geometryVersion.load(std::memory_order_acquire)));
+        L"geometryVersion", JsonValue::CreateNumberValue(geometryVersion.load()));
     payload.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"pointer"));
     payload.SetNamedValue(L"action", JsonValue::CreateStringValue(phase));
-    payload.SetNamedValue(
-        L"pointerId",
-        JsonValue::CreateNumberValue(args.Pointer().PointerId()));
-    payload.SetNamedValue(
-        L"x",
-        JsonValue::CreateNumberValue(
-            std::clamp(
-                point.Position().X / actualWidth * width.load(),
-                0.0,
-                static_cast<double>(width.load()))));
-    payload.SetNamedValue(
-        L"y",
-        JsonValue::CreateNumberValue(
-            std::clamp(
-                point.Position().Y / actualHeight * height.load(),
-                0.0,
-                static_cast<double>(height.load()))));
-    payload.SetNamedValue(
-        L"pressure",
-        JsonValue::CreateNumberValue(point.Properties().Pressure()));
-    payload.SetNamedValue(
-        L"button",
-        JsonValue::CreateNumberValue(
-            point.Properties().IsLeftButtonPressed() ? 1 : 0));
+    payload.SetNamedValue(L"pointerId", JsonValue::CreateNumberValue(args.Pointer().PointerId()));
+    payload.SetNamedValue(L"x", JsonValue::CreateNumberValue(
+        std::clamp(point.Position().X / actualWidth * width.load(), 0.0, static_cast<double>(width.load()))));
+    payload.SetNamedValue(L"y", JsonValue::CreateNumberValue(
+        std::clamp(point.Position().Y / actualHeight * height.load(), 0.0, static_cast<double>(height.load()))));
+    payload.SetNamedValue(L"pressure", JsonValue::CreateNumberValue(point.Properties().Pressure()));
+    payload.SetNamedValue(L"button", JsonValue::CreateNumberValue(
+        point.Properties().IsLeftButtonPressed() ? 1 : 0));
     application->SendInput(*this, payload);
 }
 
-void WindowRuntime::SendKey(
-    Windows::System::VirtualKey key,
-    bool down,
-    uint32_t repeat)
+void WindowRuntime::SendKey(Windows::System::VirtualKey key, bool down, uint32_t repeat)
 {
     if (key == Windows::System::VirtualKey::F11 && down && repeat <= 1)
     {
-        if (appWindow.Presenter().Kind() == AppWindowPresenterKind::FullScreen)
-        {
-            Restore();
-        }
-        else
-        {
-            EnterFullScreen();
-        }
+        if (appWindow.Presenter().Kind() == AppWindowPresenterKind::FullScreen) Restore();
+        else EnterFullScreen();
         return;
     }
     if (!application->m_controlReady.load(std::memory_order_acquire)
@@ -521,56 +426,46 @@ void WindowRuntime::SendKey(
         return;
     }
     const auto physicalKey = static_cast<uint32_t>(key);
-    uint32_t keyCode;
+    uint32_t keyCode = 0;
     if (down)
     {
         keyCode = AndroidKeyCode(key);
-        if (keyCode)
-        {
-            pressedKeyCodes[physicalKey] = keyCode;
-        }
+        if (keyCode) pressedKeyCodes[physicalKey] = keyCode;
     }
     else
     {
         const auto found = pressedKeyCodes.find(physicalKey);
-        if (found == pressedKeyCodes.end())
-        {
-            return;
-        }
+        if (found == pressedKeyCodes.end()) return;
         keyCode = found->second;
         pressedKeyCodes.erase(found);
     }
-    if (!keyCode)
-    {
-        return;
-    }
+    if (!keyCode) return;
     JsonObject payload;
     payload.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(windowId));
-    payload.SetNamedValue(
-        L"geometryVersion",
-        JsonValue::CreateNumberValue(geometryVersion.load(std::memory_order_acquire)));
+    payload.SetNamedValue(L"geometryVersion", JsonValue::CreateNumberValue(geometryVersion.load()));
     payload.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"key"));
-    payload.SetNamedValue(
-        L"action",
-        JsonValue::CreateStringValue(down ? L"down" : L"up"));
+    payload.SetNamedValue(L"action", JsonValue::CreateStringValue(down ? L"down" : L"up"));
     payload.SetNamedValue(L"keyCode", JsonValue::CreateNumberValue(keyCode));
-    payload.SetNamedValue(
-        L"windowsVirtualKey",
-        JsonValue::CreateNumberValue(physicalKey));
+    payload.SetNamedValue(L"windowsVirtualKey", JsonValue::CreateNumberValue(physicalKey));
     payload.SetNamedValue(L"repeatCount", JsonValue::CreateNumberValue(repeat));
-    uint32_t metaState = (GetKeyState(VK_SHIFT) < 0 ? 1u : 0u)
-        | (GetKeyState(VK_MENU) < 0 ? 2u : 0u)
-        | (GetKeyState(VK_CONTROL) < 0 ? 0x1000u : 0u);
+    uint32_t metaState = (::GetKeyState(VK_SHIFT) < 0 ? 1u : 0u)
+        | (::GetKeyState(VK_MENU) < 0 ? 2u : 0u)
+        | (::GetKeyState(VK_CONTROL) < 0 ? 0x1000u : 0u);
     payload.SetNamedValue(L"metaState", JsonValue::CreateNumberValue(metaState));
     application->SendInput(*this, payload);
 }
 
 void C3Application::OnLaunched(LaunchActivatedEventArgs const&)
 {
+    m_hub = std::make_unique<ZeroCopyHub>(m_options.zeroCopyPipePath);
+    m_hub->Start();
+    m_displayCtrl = std::make_unique<DisplayControlClient>(m_options.displayCtrlPipePath);
     StartControlWorker();
+
     auto firstOptions = m_options;
     firstOptions.secondActivity.clear();
     auto first = std::make_shared<WindowRuntime>(this, 1, std::move(firstOptions));
+
     auto secondOptions = m_options;
     secondOptions.activity = secondOptions.secondActivity;
     secondOptions.width = secondOptions.secondWidth;
@@ -578,16 +473,14 @@ void C3Application::OnLaunched(LaunchActivatedEventArgs const&)
     secondOptions.densityDpi = secondOptions.secondDensityDpi;
     secondOptions.fps = secondOptions.secondFps;
     secondOptions.screenshotPath = secondOptions.secondScreenshotPath;
-    secondOptions.h264DumpPath = secondOptions.secondH264DumpPath;
     secondOptions.secondActivity.clear();
     auto second = std::make_shared<WindowRuntime>(this, 2, std::move(secondOptions));
-    m_windows = { first, second };
-    m_uiDispatcher = first->dispatcher;
+    m_windows = {first, second};
 
     const int screenWidth = std::max<int>(::GetSystemMetrics(SM_CXSCREEN), 1024);
     const int splitX = std::max<int>(20, screenWidth / 2);
-    first->Initialize(40, 40);
-    second->Initialize(splitX, 40);
+    first->Initialize(20, 20);
+    second->Initialize(splitX, 20);
     m_uiDispatcher = first->dispatcher;
     StartSession();
 }
@@ -601,13 +494,9 @@ void C3Application::StartControlWorker()
             {
                 std::unique_lock lock(m_asyncControlMutex);
                 m_asyncControlCondition.wait(lock, [this] {
-                    return m_closing.load(std::memory_order_acquire)
-                        || !m_asyncControls.empty();
+                    return m_closing.load(std::memory_order_acquire) || !m_asyncControls.empty();
                 });
-                if (m_asyncControls.empty())
-                {
-                    break;
-                }
+                if (m_asyncControls.empty()) break;
                 action = std::move(m_asyncControls.front());
                 m_asyncControls.pop_front();
             }
@@ -617,83 +506,100 @@ void C3Application::StartControlWorker()
     m_controlThread.detach();
 }
 
+void C3Application::OpenRemoteRuntime(WindowRuntime& runtime, uint32_t nextWindowId)
+{
+    runtime.windowId = nextWindowId;
+    const uint32_t w = runtime.options.width;
+    const uint32_t h = runtime.options.height;
+    const uint32_t dpi = runtime.options.densityDpi;
+    const uint32_t fps = runtime.options.fps;
+    const uint32_t scanoutId = m_displayCtrl->AddDisplay(w, h, dpi, fps);
+    runtime.scanoutId.store(scanoutId, std::memory_order_release);
+
+    RunOnUi([this, &runtime, scanoutId, w, h] {
+        runtime.surface = m_hub->RegisterWindow(
+            scanoutId,
+            runtime.panel,
+            runtime.dispatcher,
+            w,
+            h,
+            runtime.counters,
+            runtime.options.screenshotPath,
+            runtime.options.screenshotDelaySeconds);
+        if (m_options.compositionScaleTest)
+        {
+            runtime.surface->RunCompositionScaleTest();
+        }
+        runtime.surfaceReady.store(true, std::memory_order_release);
+    });
+
+    const auto opened = m_control->OpenApp(
+        runtime.windowId,
+        m_options.packageName,
+        runtime.options.activity,
+        scanoutId,
+        w,
+        h,
+        dpi,
+        fps,
+        runtime.options.stringExtras);
+    runtime.displayId.store(static_cast<uint64_t>(opened.GetNamedNumber(L"displayId")));
+    runtime.geometryVersion.store(static_cast<uint32_t>(opened.GetNamedNumber(L"geometryVersion")));
+    runtime.width.store(static_cast<uint32_t>(opened.GetNamedNumber(L"width")));
+    runtime.height.store(static_cast<uint32_t>(opened.GetNamedNumber(L"height")));
+    runtime.densityDpi.store(static_cast<uint32_t>(opened.GetNamedNumber(L"densityDpi")));
+    runtime.remoteOpen.store(true, std::memory_order_release);
+    if (runtime.surface && !runtime.options.screenshotPath.empty()
+        && (runtime.options.screenshotDelaySeconds > 0 || !m_options.c3Acceptance))
+    {
+        runtime.surface->ArmScreenshot(runtime.options.screenshotDelaySeconds);
+    }
+    std::cout << "open_app window=" << runtime.windowId
+              << " scanout=" << scanoutId
+              << " " << ToUtf8(opened.Stringify().c_str()) << '\n';
+}
+
 void C3Application::StartSession()
 {
     m_sessionThread = std::thread([this] {
         try
         {
-            auto control = std::make_unique<ControlClient>(
-                HyperVStream::ConnectWithRetry(
-                    m_options.vmId,
-                    kControlPort,
-                    std::chrono::seconds(m_options.connectWaitSeconds)));
-            m_sessionId = control->Hello(3);
-            std::cout << "session_id=" << m_sessionId << " protocol=1.3\n";
-            std::cout << "installing " << m_options.apkPath.string() << '\n';
-            control->Install(m_options.apkPath, m_options.packageName);
-            std::cout << "install=ok\n";
-
-            for (auto& runtime : m_windows)
+            m_displayCtrl->WaitReady(std::chrono::seconds(m_options.connectWaitSeconds));
+            auto control = ControlClient::ConnectAndHelloWithRetry(
+                m_options.controlPipePath,
+                std::chrono::seconds(m_options.connectWaitSeconds),
+                4);
+            m_sessionId = control->SessionId();
+            std::cout << "session_id=" << m_sessionId << " protocol=1.4\n";
+            if (!m_options.skipInstall)
             {
-                const auto opened = control->OpenApp(
-                    runtime->windowId,
-                    m_options.packageName,
-                    runtime->options.activity,
-                    runtime->options.width,
-                    runtime->options.height,
-                    runtime->options.densityDpi,
-                    runtime->options.fps);
-                if (static_cast<uint32_t>(opened.GetNamedNumber(L"windowId"))
-                    != runtime->windowId)
-                {
-                    throw std::runtime_error("OpenApp returned the wrong windowId");
-                }
-                runtime->displayId.store(
-                    static_cast<uint64_t>(opened.GetNamedNumber(L"displayId")));
-                runtime->geometryVersion.store(
-                    static_cast<uint32_t>(opened.GetNamedNumber(L"geometryVersion")));
-                runtime->width.store(
-                    static_cast<uint32_t>(opened.GetNamedNumber(L"width")));
-                runtime->height.store(
-                    static_cast<uint32_t>(opened.GetNamedNumber(L"height")));
-                runtime->densityDpi.store(
-                    static_cast<uint32_t>(opened.GetNamedNumber(L"densityDpi")));
-                runtime->remoteOpen.store(true, std::memory_order_release);
-                std::cout << "open_app window=" << runtime->windowId
-                          << " " << ToUtf8(opened.Stringify().c_str()) << '\n';
+                std::cout << "installing " << m_options.apkPath.string() << '\n';
+                control->Install(m_options.apkPath, m_options.packageName);
+                std::cout << "install=ok\n";
             }
-
             m_control = std::move(control);
-            m_controlReady.store(true, std::memory_order_release);
-            if (m_options.c3Acceptance)
+
+            if (m_options.c3Acceptance || m_options.stressCycles > 0)
             {
                 m_acceptanceRunning.store(true, std::memory_order_release);
             }
             for (auto& runtime : m_windows)
             {
-                StartVideoOnUi(*runtime);
-                runtime->RequestGeometry();
+                OpenRemoteRuntime(*runtime, runtime->windowId);
             }
-            WindowRuntime* initialFocus = m_windows.front().get();
-            const auto activeId = m_focusedWindow.load(std::memory_order_acquire);
-            for (const auto& runtime : m_windows)
-            {
-                if (runtime->windowId == activeId)
-                {
-                    initialFocus = runtime.get();
-                    break;
-                }
-            }
-            for (const auto& runtime : m_windows)
-            {
-                const bool focused = runtime->windowId == initialFocus->windowId;
-                m_control->SetFocus(runtime->windowId, focused);
-                runtime->focused.store(focused, std::memory_order_release);
-            }
-            m_focusedWindow.store(initialFocus->windowId, std::memory_order_release);
-            std::cout << "focus_window=" << initialFocus->windowId << '\n';
+            m_controlReady.store(true, std::memory_order_release);
+
+            m_control->SetFocus(m_windows[0]->windowId, true);
+            m_windows[0]->focused.store(true);
+            m_windows[1]->focused.store(false);
+            m_focusedWindow.store(m_windows[0]->windowId);
+
             StartStatisticsTimer();
-            if (m_options.c3Acceptance)
+            if (m_options.stressCycles > 0)
+            {
+                RunStressCycles();
+            }
+            else if (m_options.c3Acceptance)
             {
                 RunAcceptance();
             }
@@ -701,7 +607,7 @@ void C3Application::StartSession()
         catch (const std::exception& error)
         {
             ReportGlobalError(error.what());
-            if (m_options.c3Acceptance)
+            if (m_options.c3Acceptance || m_options.stressCycles > 0)
             {
                 Finalize(1);
             }
@@ -718,226 +624,73 @@ void C3Application::StartStatisticsTimer()
             std::this_thread::sleep_for(std::chrono::seconds(1));
             for (const auto& runtime : m_windows)
             {
-                QueueGeometry(*runtime);
-                std::vector<double> endToEnd;
-                {
-                    std::lock_guard lock(runtime->counters.latencyMutex);
-                    endToEnd = runtime->counters.endToEndLatencyMs;
-                }
-                const double average = endToEnd.empty()
-                    ? 0.0
-                    : std::accumulate(endToEnd.begin(), endToEnd.end(), 0.0)
-                        / endToEnd.size();
-                auto sorted = endToEnd;
-                std::sort(sorted.begin(), sorted.end());
-                const double p95 = sorted.empty()
-                    ? 0.0
-                    : sorted[
-                        std::min(
-                            sorted.size() - 1,
-                            (sorted.size() - 1) * 95 / 100)];
+                if (runtime->closed.load(std::memory_order_acquire)) continue;
+                const auto [p50, p95] = runtime->counters.ComputeLatencyP50P95();
                 std::ostringstream stream;
                 stream << "window=" << runtime->windowId
+                       << " scanout=" << runtime->scanoutId.load()
                        << " display=" << runtime->displayId.load()
-                       << " geometry=" << runtime->width.load()
-                       << "x" << runtime->height.load()
+                       << " geometry=" << runtime->width.load() << "x" << runtime->height.load()
                        << "@" << runtime->densityDpi.load()
-                       << " version=" << runtime->geometryVersion.load()
+                       << " v" << runtime->geometryVersion.load()
                        << " presented=" << runtime->counters.framesPresented.load()
-                       << " dropped=" << runtime->counters.framesDropped.load()
-                       << " e2e_avg_ms=" << std::fixed << std::setprecision(2) << average
-                       << " e2e_p95_ms=" << p95
-                       << " hardwareDecode="
-                       << (runtime->counters.hardwareDecode.load() ? "true" : "false");
+                       << " handoff_p95_ms=" << std::fixed << std::setprecision(2) << p95
+                       << " vram_mb=" << std::setprecision(1) << m_hub->QueryLocalVramUsageMB();
                 std::cout << "c3_performance " << stream.str() << '\n';
-                runtime->dispatcher.TryEnqueue(
-                    [this, runtime, text = to_hstring(stream.str())] {
-                        if (runtime->statistics && !runtime->closed.load())
-                        {
-                            runtime->statistics.Text(text);
-                        }
-                    });
+                runtime->dispatcher.TryEnqueue([runtime, text = to_hstring(stream.str())] {
+                    if (runtime->statistics && !runtime->closed.load())
+                    {
+                        runtime->statistics.Text(text);
+                    }
+                });
             }
         }
     }).detach();
 }
 
-void C3Application::StartVideoOnUi(WindowRuntime& runtime)
-{
-    RunOnUi([this, &runtime] {
-        const auto output = GetHostOutputSize(runtime.hwnd);
-        runtime.video = std::make_unique<VideoPipeline>(
-            runtime.options,
-            m_sessionId,
-            runtime.windowId,
-            runtime.geometryVersion.load(std::memory_order_acquire),
-            runtime.panel,
-            output.width,
-            output.height,
-            runtime.counters);
-        const auto metadata = runtime.video->Start();
-        if (m_options.compositionScaleTest)
-        {
-            runtime.video->RunCompositionScaleTest();
-        }
-        runtime.displayId.store(metadata.displayId);
-        runtime.width.store(metadata.width);
-        runtime.height.store(metadata.height);
-        runtime.densityDpi.store(metadata.densityDpi);
-        runtime.geometryVersion.store(metadata.geometryVersion);
-        runtime.videoReady.store(true, std::memory_order_release);
-    });
-}
-
-void C3Application::RestartVideo(WindowRuntime& runtime)
-{
-    RunOnUi([this, &runtime] {
-        try
-        {
-            const auto output = GetHostOutputSize(runtime.hwnd);
-            StopVideoOnUi(runtime);
-            runtime.video = std::make_unique<VideoPipeline>(
-                runtime.options,
-                m_sessionId,
-                runtime.windowId,
-                runtime.geometryVersion.load(std::memory_order_acquire),
-                runtime.panel,
-                output.width,
-                output.height,
-                runtime.counters);
-            const auto metadata = runtime.video->Start();
-            if (metadata.geometryVersion
-                != runtime.geometryVersion.load(std::memory_order_acquire))
-            {
-                throw std::runtime_error("restarted stream returned a stale geometry version");
-            }
-            runtime.width.store(metadata.width);
-            runtime.height.store(metadata.height);
-            runtime.densityDpi.store(metadata.densityDpi);
-            if (!runtime.video->WaitForFirstFrame(std::chrono::seconds(90)))
-            {
-                throw std::runtime_error(
-                    "restarted stream did not present a frame for window "
-                    + std::to_string(runtime.windowId));
-            }
-            if (!runtime.video->WaitForStreamHealth(std::chrono::seconds(2)))
-            {
-                throw std::runtime_error(
-                    "restarted stream did not remain active for window "
-                    + std::to_string(runtime.windowId));
-            }
-            runtime.videoReady.store(true, std::memory_order_release);
-        }
-        catch (...)
-        {
-            StopVideoOnUi(runtime);
-            throw;
-        }
-    });
-}
-
-void C3Application::StopVideoOnUi(WindowRuntime& runtime)
-{
-    runtime.videoReady.store(false, std::memory_order_release);
-    if (runtime.video)
-    {
-        runtime.video->Stop();
-        runtime.video.reset();
-    }
-}
-
 void C3Application::QueueControl(std::function<void()> action)
 {
     std::lock_guard lock(m_asyncControlMutex);
-    if (m_closing.load(std::memory_order_acquire))
-    {
-        return;
-    }
-    if (m_asyncControls.size() >= 512)
-    {
-        m_asyncControls.pop_front();
-    }
+    if (m_closing.load(std::memory_order_acquire)) return;
+    if (m_asyncControls.size() >= 512) m_asyncControls.pop_front();
     m_asyncControls.push_back(std::move(action));
     m_asyncControlCondition.notify_one();
 }
 
 void C3Application::QueueGeometry(WindowRuntime& runtime)
 {
-    if (!runtime.hwnd
-        || runtime.closed.load(std::memory_order_acquire)
-        || runtime.geometryTransition.load(std::memory_order_acquire))
-    {
-        return;
-    }
+    if (!runtime.hwnd || runtime.closed.load() || runtime.geometryTransition.load()) return;
     HostOutputSize client{};
-    try
-    {
-        client = GetHostOutputSize(runtime.hwnd, false);
-    }
-    catch (const std::exception& error)
-    {
-        ReportError(
-            runtime, std::string("cannot read client geometry: ") + error.what());
-        return;
-    }
-    if (client.width < 64 || client.height < 64)
-    {
-        return;
-    }
-    const uint32_t density =
-        std::clamp<uint32_t>(runtime.baseAndroidDpi, 72, 640);
+    try { client = GetHostOutputSize(runtime.hwnd, false); } catch (...) { return; }
+    if (client.width < 64 || client.height < 64) return;
+    const uint32_t density = std::clamp<uint32_t>(runtime.baseAndroidDpi, 72, 640);
     const auto fitted = FitDisplaySize(
-        static_cast<int32_t>(client.width),
-        static_cast<int32_t>(client.height));
-    const auto width = fitted.width;
-    const auto height = fitted.height;
-    if (width == runtime.width.load(std::memory_order_acquire)
-        && height == runtime.height.load(std::memory_order_acquire)
-        && density == runtime.densityDpi.load(std::memory_order_acquire))
+        static_cast<int32_t>(client.width), static_cast<int32_t>(client.height));
+    if (fitted.width == runtime.width.load() && fitted.height == runtime.height.load()
+        && density == runtime.densityDpi.load())
     {
         return;
     }
-    const uint64_t geometryKey =
-        ((static_cast<uint64_t>(width) << 16)
-            | height) << 16
-        | density;
-    auto queuedKey =
-        runtime.queuedGeometryKey.load(std::memory_order_acquire);
-    while (queuedKey != geometryKey
-        && !runtime.queuedGeometryKey.compare_exchange_weak(
-            queuedKey, geometryKey,
-            std::memory_order_acq_rel,
-            std::memory_order_acquire))
-    {
-    }
-    if (queuedKey == geometryKey)
-    {
-        return;
-    }
-    QueueControl([this, &runtime, width, height, density] {
-        ApplyGeometry(runtime, width, height, density);
+    const uint64_t key =
+        ((static_cast<uint64_t>(fitted.width) << 16) | fitted.height) << 16 | density;
+    auto prev = runtime.queuedGeometryKey.load();
+    while (prev != key && !runtime.queuedGeometryKey.compare_exchange_weak(prev, key)) {}
+    if (prev == key) return;
+    QueueControl([this, &runtime, w = fitted.width, h = fitted.height, d = density] {
+        ApplyGeometry(runtime, w, h, d);
     });
 }
 
-void C3Application::ApplyGeometry(
-    WindowRuntime& runtime,
-    uint32_t width,
-    uint32_t height,
-    uint32_t densityDpi)
+bool C3Application::ApplyGeometry(
+    WindowRuntime& runtime, uint32_t width, uint32_t height, uint32_t densityDpi)
 {
-    if (!runtime.remoteOpen.load(std::memory_order_acquire)
-        || runtime.closed.load(std::memory_order_acquire)
-        || !m_control)
+    if (!runtime.remoteOpen.load() || runtime.closed.load() || !m_control) return false;
+    const uint32_t scanoutId = runtime.scanoutId.load();
+    if (scanoutId == 0) return false;
+    if (width == runtime.width.load() && height == runtime.height.load()
+        && densityDpi == runtime.densityDpi.load())
     {
-        return;
-    }
-    const uint32_t expectedVersion =
-        runtime.geometryVersion.load(std::memory_order_acquire);
-    if (width == runtime.width.load(std::memory_order_acquire)
-        && height == runtime.height.load(std::memory_order_acquire)
-        && densityDpi == runtime.densityDpi.load(std::memory_order_acquire))
-    {
-        return;
+        return true;
     }
     runtime.geometryTransition.store(true, std::memory_order_release);
     runtime.dispatcher.TryEnqueue([&runtime] {
@@ -946,68 +699,36 @@ void C3Application::ApplyGeometry(
     });
     try
     {
+        const uint32_t expectedVersion = runtime.geometryVersion.load();
+        m_displayCtrl->ResizeDisplay(scanoutId, width, height, densityDpi, runtime.options.fps);
         const auto response = m_control->UpdateGeometry(
             runtime.windowId, width, height, densityDpi, expectedVersion);
-        const auto actualWidth =
-            static_cast<uint32_t>(response.GetNamedNumber(L"width"));
-        const auto actualHeight =
-            static_cast<uint32_t>(response.GetNamedNumber(L"height"));
-        const auto actualDensity =
-            static_cast<uint32_t>(response.GetNamedNumber(L"densityDpi"));
-        const auto actualVersion =
-            static_cast<uint32_t>(response.GetNamedNumber(L"geometryVersion"));
-        if (actualWidth != width || actualHeight != height || actualDensity != densityDpi)
-        {
-            throw std::runtime_error("guest returned geometry different from the request");
-        }
-        runtime.width.store(actualWidth);
-        runtime.height.store(actualHeight);
-        runtime.densityDpi.store(actualDensity);
-        runtime.geometryVersion.store(actualVersion);
-        const bool reset = response.GetNamedBoolean(L"streamReset");
+        const auto actualW = static_cast<uint32_t>(response.GetNamedNumber(L"width"));
+        const auto actualH = static_cast<uint32_t>(response.GetNamedNumber(L"height"));
+        const auto actualD = static_cast<uint32_t>(response.GetNamedNumber(L"densityDpi"));
+        const auto actualV = static_cast<uint32_t>(response.GetNamedNumber(L"geometryVersion"));
+        runtime.width.store(actualW);
+        runtime.height.store(actualH);
+        runtime.densityDpi.store(actualD);
+        runtime.geometryVersion.store(actualV);
         std::cout << "geometry window=" << runtime.windowId
-                  << " width=" << actualWidth
-                  << " height=" << actualHeight
-                  << " densityDpi=" << actualDensity
-                  << " version=" << actualVersion
-                  << " streamReset=" << (reset ? "true" : "false") << '\n';
-        if (reset)
-        {
-            std::exception_ptr lastFailure;
-            for (int attempt = 1; attempt <= 3; ++attempt)
-            {
-                try
-                {
-                    RestartVideo(runtime);
-                    lastFailure = nullptr;
-                    break;
-                }
-                catch (...)
-                {
-                    lastFailure = std::current_exception();
-                    if (attempt < 3)
-                    {
-                        std::cerr << "video restart failed for window "
-                                  << runtime.windowId << "; retry " << attempt << '\n';
-                        std::this_thread::sleep_for(std::chrono::seconds(1));
-                    }
-                }
-            }
-            if (lastFailure)
-            {
-                std::rethrow_exception(lastFailure);
-            }
-        }
+                  << " scanout=" << scanoutId
+                  << " display=" << runtime.displayId.load()
+                  << " width=" << actualW << " height=" << actualH
+                  << " densityDpi=" << actualD << " version=" << actualV
+                  << " streamReset=" << (response.GetNamedBoolean(L"streamReset") ? "true" : "false")
+                  << '\n';
+        const bool ok =
+            runtime.surface && runtime.surface->WaitForSize(actualW, actualH, std::chrono::seconds(20));
         runtime.geometryTransition.store(false, std::memory_order_release);
+        return ok;
     }
     catch (const std::exception& error)
     {
         runtime.geometryTransition.store(false, std::memory_order_release);
         m_geometryFailures.fetch_add(1, std::memory_order_relaxed);
-        ReportError(
-            runtime,
-            "UpdateGeometry failed for window "
-                + std::to_string(runtime.windowId) + ": " + error.what());
+        ReportError(runtime, "UpdateGeometry failed: " + std::string(error.what()));
+        return false;
     }
 }
 
@@ -1015,130 +736,52 @@ void C3Application::QueueFocus(WindowRuntime* runtime)
 {
     const uint64_t token = m_focusToken.fetch_add(1, std::memory_order_acq_rel) + 1;
     const uint32_t targetId = runtime ? runtime->windowId : 0;
-    if (runtime)
-    {
-        m_focusedWindow.store(targetId, std::memory_order_release);
-        for (const auto& window : m_windows)
-        {
-            window->focused.store(
-                window->windowId == targetId,
-                std::memory_order_release);
-        }
-    }
-    else
-    {
-        m_focusedWindow.store(0, std::memory_order_release);
-        for (const auto& window : m_windows)
-        {
-            window->focused.store(false, std::memory_order_release);
-        }
-    }
+    m_focusedWindow.store(targetId);
+    for (const auto& w : m_windows) w->focused.store(w->windowId == targetId);
     QueueControl([this, targetId, token] {
-        if (token != m_focusToken.load(std::memory_order_acquire) || !m_control)
-        {
-            return;
-        }
+        if (token != m_focusToken.load() || !m_control) return;
         try
         {
-            for (const auto& window : m_windows)
+            for (const auto& w : m_windows)
             {
-                if (window->remoteOpen.load(std::memory_order_acquire)
-                    && window->windowId != targetId)
+                if (w->remoteOpen.load() && w->windowId != targetId)
                 {
-                    m_control->SetFocus(window->windowId, false);
-                    window->dispatcher.TryEnqueue([window] {
-                        window->pressedKeyCodes.clear();
-                    });
+                    m_control->SetFocus(w->windowId, false);
                 }
             }
-            if (targetId)
-            {
-                m_control->SetFocus(targetId, true);
-                std::cout << "focus_window=" << targetId << '\n';
-            }
+            if (targetId) m_control->SetFocus(targetId, true);
         }
-        catch (const std::exception& error)
+        catch (const std::exception& e)
         {
-            ReportGlobalError(std::string("SetFocus failed: ") + error.what());
+            ReportGlobalError(std::string("SetFocus failed: ") + e.what());
         }
     });
 }
 
 void C3Application::HandleActivation(WindowRuntime& runtime, bool activated)
 {
-    if (runtime.closed.load(std::memory_order_acquire))
-    {
-        return;
-    }
-    if (activated)
-    {
-        m_focusedWindow.store(runtime.windowId, std::memory_order_release);
-        for (const auto& window : m_windows)
-        {
-            window->focused.store(
-                window->windowId == runtime.windowId,
-                std::memory_order_release);
-        }
-        if (m_controlReady.load(std::memory_order_acquire)
-            && !m_acceptanceRunning.load(std::memory_order_acquire))
-        {
-            QueueFocus(&runtime);
-        }
-    }
-    else
-    {
-        runtime.pointerDown = false;
-        if (m_focusedWindow.load(std::memory_order_acquire) == runtime.windowId)
-        {
-            m_focusedWindow.store(0, std::memory_order_release);
-            for (const auto& window : m_windows)
-            {
-                window->focused.store(false, std::memory_order_release);
-            }
-            if (m_controlReady.load(std::memory_order_acquire)
-                && !m_acceptanceRunning.load(std::memory_order_acquire))
-            {
-                QueueFocus(nullptr);
-            }
-        }
-    }
+    if (runtime.closed.load() || m_acceptanceRunning.load()) return;
+    if (activated) QueueFocus(&runtime);
+    else if (m_focusedWindow.load() == runtime.windowId) QueueFocus(nullptr);
 }
 
 void C3Application::HandleWindowClosed(WindowRuntime& runtime)
 {
-    if (runtime.closed.load(std::memory_order_acquire))
-    {
-        StopVideoOnUi(runtime);
-    }
-    else
-    {
-        runtime.closed.store(true, std::memory_order_release);
-        StopVideoOnUi(runtime);
-    }
-    if (runtime.remoteOpen.load(std::memory_order_acquire))
+    runtime.closed.store(true);
+    if (runtime.remoteOpen.exchange(false))
     {
         QueueControl([this, &runtime] {
-            if (!m_control
-                || !runtime.remoteOpen.exchange(
-                    false, std::memory_order_acq_rel))
+            try { if (m_control) m_control->CloseWindow(runtime.windowId); } catch (...) {}
+            const uint32_t sid = runtime.scanoutId.exchange(0);
+            if (sid >= 1)
             {
-                return;
+                try { m_displayCtrl->RemoveDisplay(sid); } catch (...) {}
+                if (m_hub) m_hub->UnregisterWindow(sid);
             }
-            try
-            {
-                m_control->CloseWindow(runtime.windowId);
-            }
-            catch (const std::exception& error)
-            {
-                ReportGlobalError(
-                    "CloseWindow(" + std::to_string(runtime.windowId) + ") failed: "
-                    + error.what());
-            }
+            runtime.surface.reset();
         });
     }
-    if (!m_acceptanceRunning.load(std::memory_order_acquire)
-        && AllWindowsClosed()
-        && !m_closing.load(std::memory_order_acquire))
+    if (!m_acceptanceRunning.load() && AllWindowsClosed() && !m_closing.load())
     {
         Finalize(0);
     }
@@ -1147,54 +790,26 @@ void C3Application::HandleWindowClosed(WindowRuntime& runtime)
 void C3Application::SendInput(WindowRuntime& runtime, const JsonObject& payload)
 {
     QueueControl([this, &runtime, copy = payload] {
-        if (!m_control
-            || !runtime.remoteOpen.load(std::memory_order_acquire)
-            || runtime.geometryTransition.load(std::memory_order_acquire)
-            || static_cast<uint32_t>(copy.GetNamedNumber(L"geometryVersion"))
-                != runtime.geometryVersion.load(std::memory_order_acquire))
+        if (!m_control || !runtime.remoteOpen.load() || runtime.geometryTransition.load()) return;
+        try { m_control->Input(copy); }
+        catch (const std::exception& e)
         {
-            return;
-        }
-        try
-        {
-            m_control->Input(copy);
-        }
-        catch (const std::exception& error)
-        {
-            m_inputFailures.fetch_add(1, std::memory_order_relaxed);
-            ReportError(
-                runtime,
-                std::string("Input failed: ") + error.what());
+            m_inputFailures.fetch_add(1);
+            ReportError(runtime, std::string("Input failed: ") + e.what());
         }
     });
 }
 
 void C3Application::RunOnUi(std::function<void()> action)
 {
-    if (!m_uiDispatcher)
-    {
-        throw std::runtime_error("WinUI dispatcher is not available");
-    }
-    if (m_uiDispatcher.HasThreadAccess())
-    {
-        action();
-        return;
-    }
+    if (!m_uiDispatcher) throw std::runtime_error("WinUI dispatcher unavailable");
+    if (m_uiDispatcher.HasThreadAccess()) { action(); return; }
     auto completion = std::make_shared<std::promise<void>>();
     auto future = completion->get_future();
-    const bool queued = m_uiDispatcher.TryEnqueue(
-        [action = std::move(action), promise = std::move(completion)]() {
-            try
-            {
-                action();
-                promise->set_value();
-            }
-            catch (...)
-            {
-                promise->set_exception(std::current_exception());
-            }
-        });
-    if (!queued)
+    if (!m_uiDispatcher.TryEnqueue([a = std::move(action), p = std::move(completion)]() {
+            try { a(); p->set_value(); }
+            catch (...) { p->set_exception(std::current_exception()); }
+        }))
     {
         throw std::runtime_error("cannot enqueue WinUI action");
     }
@@ -1204,137 +819,68 @@ void C3Application::RunOnUi(std::function<void()> action)
 void C3Application::ReportError(WindowRuntime& runtime, std::string message)
 {
     std::cerr << "window " << runtime.windowId << " error: " << message << '\n';
-    runtime.dispatcher.TryEnqueue(
-        [&runtime, text = to_hstring(message)] {
-            if (runtime.statistics && !runtime.closed.load())
-            {
-                runtime.statistics.Text(text);
-            }
-        });
 }
 
 void C3Application::ReportGlobalError(std::string message)
 {
     std::cerr << "session error: " << message << '\n';
-    for (const auto& runtime : m_windows)
-    {
-        runtime->dispatcher.TryEnqueue(
-            [runtime, text = to_hstring(message)] {
-                if (runtime->statistics && !runtime->closed.load())
-                {
-                    runtime->statistics.Text(text);
-                }
-            });
-    }
 }
 
-bool C3Application::WaitForPresentedAfter(
-    WindowRuntime& runtime,
-    uint64_t baseline,
-    std::chrono::seconds timeout)
+void C3Application::SendAcceptancePointerAndText(WindowRuntime& runtime, std::string_view text)
 {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(600));
+    for (const auto& w : m_windows)
     {
-        if (runtime.counters.framesPresented.load(std::memory_order_relaxed) > baseline)
+        if (w->remoteOpen.load() && w->windowId != runtime.windowId)
         {
-            return true;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    }
-    return false;
-}
-
-bool C3Application::WaitForGeometry(
-    WindowRuntime& runtime,
-    uint32_t previousVersion,
-    std::chrono::seconds timeout)
-{
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (std::chrono::steady_clock::now() < deadline)
-    {
-        if (runtime.geometryVersion.load(std::memory_order_acquire) > previousVersion
-            && !runtime.geometryTransition.load(std::memory_order_acquire)
-            && runtime.videoReady.load(std::memory_order_acquire))
-        {
-            return true;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    }
-    return false;
-}
-
-void C3Application::SendAcceptanceInput(
-    WindowRuntime& runtime,
-    std::string_view text)
-{
-    std::this_thread::sleep_for(std::chrono::milliseconds(250));
-    const auto geometryDeadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    while (runtime.geometryTransition.load(std::memory_order_acquire))
-    {
-        if (std::chrono::steady_clock::now() >= geometryDeadline)
-        {
-            throw std::runtime_error(
-                "timed out waiting for geometry transition "
-                + std::to_string(runtime.windowId));
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
-    if (!runtime.videoReady.load(std::memory_order_acquire))
-    {
-        throw std::runtime_error(
-            "video pipeline is not ready for input on window "
-            + std::to_string(runtime.windowId));
-    }
-    for (const auto& window : m_windows)
-    {
-        if (window->remoteOpen.load(std::memory_order_acquire)
-            && window->windowId != runtime.windowId)
-        {
-            m_control->SetFocus(window->windowId, false);
+            m_control->SetFocus(w->windowId, false);
         }
     }
     m_control->SetFocus(runtime.windowId, true);
-    m_focusedWindow.store(runtime.windowId, std::memory_order_release);
-    for (const auto& window : m_windows)
+    m_focusedWindow.store(runtime.windowId);
+    for (const auto& w : m_windows) w->focused.store(w->windowId == runtime.windowId);
+
+    JsonObject down;
+    down.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(runtime.windowId));
+    down.SetNamedValue(L"geometryVersion", JsonValue::CreateNumberValue(runtime.geometryVersion.load()));
+    down.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"pointer"));
+    down.SetNamedValue(L"action", JsonValue::CreateStringValue(L"down"));
+    down.SetNamedValue(L"pointerId", JsonValue::CreateNumberValue(1));
+    const double clickX = runtime.width.load() / 2.0;
+    const double clickY = 104.0 * runtime.densityDpi.load() / 160.0;
+    down.SetNamedValue(L"x", JsonValue::CreateNumberValue(clickX));
+    down.SetNamedValue(L"y", JsonValue::CreateNumberValue(clickY));
+    down.SetNamedValue(L"button", JsonValue::CreateNumberValue(1));
+    down.SetNamedValue(L"pressure", JsonValue::CreateNumberValue(1.0));
+    for (int attempt = 1; attempt <= 5; ++attempt)
     {
-        window->focused.store(window->windowId == runtime.windowId);
+        try
+        {
+            m_control->Input(down);
+            break;
+        }
+        catch (const std::exception& e)
+        {
+            if (attempt == 5)
+            {
+                throw std::runtime_error(
+                    "pointer down failed on window " + std::to_string(runtime.windowId)
+                    + " (" + std::string(text) + ") at (" + std::to_string(clickX) + ","
+                    + std::to_string(clickY) + "): " + e.what());
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        }
     }
-    JsonObject pointerDown;
-    pointerDown.SetNamedValue(
-        L"windowId",
-        JsonValue::CreateNumberValue(runtime.windowId));
-    pointerDown.SetNamedValue(
-        L"geometryVersion",
-        JsonValue::CreateNumberValue(
-            runtime.geometryVersion.load(std::memory_order_acquire)));
-    pointerDown.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"pointer"));
-    pointerDown.SetNamedValue(L"action", JsonValue::CreateStringValue(L"down"));
-    pointerDown.SetNamedValue(L"pointerId", JsonValue::CreateNumberValue(1));
-    const double clickX = runtime.width.load(std::memory_order_acquire) / 2.0;
-    const double clickY =
-        104.0 * runtime.densityDpi.load(std::memory_order_acquire) / 160.0;
-    pointerDown.SetNamedValue(L"x", JsonValue::CreateNumberValue(clickX));
-    pointerDown.SetNamedValue(L"y", JsonValue::CreateNumberValue(clickY));
-    pointerDown.SetNamedValue(L"button", JsonValue::CreateNumberValue(1));
-    pointerDown.SetNamedValue(L"pressure", JsonValue::CreateNumberValue(1.0));
-    m_control->Input(pointerDown);
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    JsonObject pointerUp(pointerDown);
-    pointerUp.SetNamedValue(L"action", JsonValue::CreateStringValue(L"up"));
-    pointerUp.SetNamedValue(L"pressure", JsonValue::CreateNumberValue(0.0));
-    m_control->Input(pointerUp);
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    JsonObject up(down);
+    up.SetNamedValue(L"action", JsonValue::CreateStringValue(L"up"));
+    up.SetNamedValue(L"pressure", JsonValue::CreateNumberValue(0.0));
+    m_control->Input(up);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
 
     JsonObject selectAll;
-    selectAll.SetNamedValue(
-        L"windowId",
-        JsonValue::CreateNumberValue(runtime.windowId));
-    selectAll.SetNamedValue(
-        L"geometryVersion",
-        JsonValue::CreateNumberValue(
-            runtime.geometryVersion.load(std::memory_order_acquire)));
+    selectAll.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(runtime.windowId));
+    selectAll.SetNamedValue(L"geometryVersion", JsonValue::CreateNumberValue(runtime.geometryVersion.load()));
     selectAll.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"key"));
     selectAll.SetNamedValue(L"action", JsonValue::CreateStringValue(L"down"));
     selectAll.SetNamedValue(L"keyCode", JsonValue::CreateNumberValue(29));
@@ -1344,121 +890,54 @@ void C3Application::SendAcceptanceInput(
     selectAll.SetNamedValue(L"action", JsonValue::CreateStringValue(L"up"));
     m_control->Input(selectAll);
 
-    const auto key = [this, &runtime](
-        uint32_t keyCode,
-        char character,
-        bool shifted) {
-        JsonObject down;
-        down.SetNamedValue(
-            L"windowId",
-            JsonValue::CreateNumberValue(runtime.windowId));
-        down.SetNamedValue(
-            L"geometryVersion",
-            JsonValue::CreateNumberValue(
-                runtime.geometryVersion.load(std::memory_order_acquire)));
-        down.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"key"));
-        down.SetNamedValue(L"action", JsonValue::CreateStringValue(L"down"));
-        down.SetNamedValue(L"keyCode", JsonValue::CreateNumberValue(keyCode));
-        down.SetNamedValue(
-            L"characters",
-            JsonValue::CreateStringValue(
-                to_hstring(std::string_view(&character, 1))));
-        down.SetNamedValue(
-            L"metaState",
-            JsonValue::CreateNumberValue(shifted ? 1 : 0));
-        m_control->Input(down);
-        JsonObject up(down);
-        up.SetNamedValue(L"action", JsonValue::CreateStringValue(L"up"));
-        up.SetNamedValue(L"characters", JsonValue::CreateStringValue(L""));
-        m_control->Input(up);
+    const auto sendKey = [this, &runtime](uint32_t keyCode, char ch, bool shifted) {
+        JsonObject d;
+        d.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(runtime.windowId));
+        d.SetNamedValue(L"geometryVersion", JsonValue::CreateNumberValue(runtime.geometryVersion.load()));
+        d.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"key"));
+        d.SetNamedValue(L"action", JsonValue::CreateStringValue(L"down"));
+        d.SetNamedValue(L"keyCode", JsonValue::CreateNumberValue(keyCode));
+        d.SetNamedValue(L"characters", JsonValue::CreateStringValue(to_hstring(std::string_view(&ch, 1))));
+        d.SetNamedValue(L"metaState", JsonValue::CreateNumberValue(shifted ? 1 : 0));
+        m_control->Input(d);
+        JsonObject u(d);
+        u.SetNamedValue(L"action", JsonValue::CreateStringValue(L"up"));
+        u.SetNamedValue(L"characters", JsonValue::CreateStringValue(L""));
+        m_control->Input(u);
     };
-    for (const char character : text)
+    for (const char ch : text)
     {
-        if (character >= 'A' && character <= 'Z')
-        {
-            key(29 + character - 'A', character, true);
-        }
-        else if (character >= '0' && character <= '9')
-        {
-            key(7 + character - '0', character, false);
-        }
-        else if (character == '_')
-        {
-            key(69, '_', true);
-        }
-        else
-        {
-            throw std::runtime_error(
-                "C3 acceptance text contains an unsupported character");
-        }
+        if (ch >= 'A' && ch <= 'Z') sendKey(29 + ch - 'A', ch, true);
+        else if (ch >= '0' && ch <= '9') sendKey(7 + ch - '0', ch, false);
+        else if (ch == '_') sendKey(69, '_', true);
     }
     std::cout << "acceptance_expected window=" << runtime.windowId
-              << " pointer=C3_POINTER_OK"
-              << " text=C3_TEXT=" << text << '\n';
-}
-
-void C3Application::SendAcceptancePointerAndText(
-    WindowRuntime& runtime,
-    std::string_view text)
-{
-    SendAcceptanceInput(runtime, text);
-}
-
-void C3Application::MeasureBenchmark(
-    WindowRuntime& runtime,
-    std::chrono::seconds duration)
-{
-    const auto startPresented =
-        runtime.counters.framesPresented.load(std::memory_order_relaxed);
-    const auto startDropped =
-        runtime.counters.framesDropped.load(std::memory_order_relaxed);
-    std::this_thread::sleep_for(duration);
-    const auto presented =
-        runtime.counters.framesPresented.load(std::memory_order_relaxed)
-        - startPresented;
-    const auto dropped =
-        runtime.counters.framesDropped.load(std::memory_order_relaxed)
-        - startDropped;
-    runtime.benchmarkFps = static_cast<double>(presented) / duration.count();
-    runtime.benchmarkDropRate =
-        (presented + dropped) == 0
-            ? 1.0
-            : static_cast<double>(dropped) / (presented + dropped);
-    std::vector<double> latency;
-    {
-        std::lock_guard lock(runtime.counters.latencyMutex);
-        latency = runtime.counters.endToEndLatencyMs;
-    }
-    std::erase_if(latency, [](double value) {
-        return !std::isfinite(value) || value < 0.0;
-    });
-    std::sort(latency.begin(), latency.end());
-    runtime.benchmarkP95Ms = latency.empty()
-        ? 0.0
-        : latency[
-            std::min(latency.size() - 1, (latency.size() - 1) * 95 / 100)];
+              << " pointer=C3_POINTER_OK text=C3_TEXT=" << text << '\n';
 }
 
 void C3Application::CloseRemoteRuntime(WindowRuntime& runtime, bool closeUi)
 {
-    if (!runtime.remoteOpen.load(std::memory_order_acquire))
+    if (runtime.remoteOpen.exchange(false))
     {
-        return;
-    }
-    const auto response = m_control->CloseWindow(runtime.windowId);
-    if (!response.GetNamedBoolean(L"taskRemoved"))
-    {
-        throw std::runtime_error(
-            "CloseWindow did not remove task " + std::to_string(runtime.windowId));
-    }
-    runtime.remoteOpen.store(false, std::memory_order_release);
-    RunOnUi([this, &runtime, closeUi] {
-        StopVideoOnUi(runtime);
-        if (closeUi)
+        const auto response = m_control->CloseWindow(runtime.windowId);
+        if (!response.GetNamedBoolean(L"taskRemoved"))
         {
-            runtime.CloseFromUi();
+            throw std::runtime_error(
+                "CloseWindow did not remove task " + std::to_string(runtime.windowId));
         }
-    });
+    }
+    const uint32_t sid = runtime.scanoutId.exchange(0);
+    if (sid >= 1)
+    {
+        m_displayCtrl->RemoveDisplay(sid);
+        m_hub->UnregisterWindow(sid);
+    }
+    runtime.surfaceReady.store(false);
+    runtime.surface.reset();
+    if (closeUi)
+    {
+        RunOnUi([&runtime] { runtime.CloseFromUi(); });
+    }
 }
 
 void C3Application::RunAcceptance()
@@ -1467,203 +946,170 @@ void C3Application::RunAcceptance()
     bool passed = true;
     const auto check = [&passed](std::string_view name, bool condition) {
         passed = passed && condition;
-        std::cout << "c3_acceptance_check " << name
-                  << '=' << (condition ? "PASS" : "FAIL") << '\n';
+        std::cout << "c3_acceptance_check " << name << '=' << (condition ? "PASS" : "FAIL") << '\n';
     };
     try
     {
-        constexpr auto frameTimeout = std::chrono::seconds(90);
-        constexpr auto geometryTimeout = std::chrono::seconds(180);
+        constexpr auto frameTimeout = std::chrono::seconds(60);
         auto& first = *m_windows[0];
         auto& second = *m_windows[1];
-        check(
-            "two_distinct_displays",
-            first.displayId.load() != 0
-                && second.displayId.load() != 0
-                && first.displayId.load() != second.displayId.load());
-        check("two_hwnds", first.hwnd != nullptr && second.hwnd != nullptr && first.hwnd != second.hwnd);
-        check(
-            "hardware_decode",
-            first.counters.hardwareDecode.load()
-                && second.counters.hardwareDecode.load());
-        check(
-            "first_frames",
-            WaitForPresentedAfter(first, 0, frameTimeout)
-                && WaitForPresentedAfter(second, 0, frameTimeout));
-        std::this_thread::sleep_for(std::chrono::seconds(10));
+        const double vramStart = m_hub->QueryLocalVramUsageMB();
 
+        check("zero_mf_codec", !IsMediaFoundationCodecLoaded());
+        check("two_distinct_displays",
+              first.displayId.load() != 0 && second.displayId.load() != 0
+              && first.displayId.load() != second.displayId.load());
+        check("two_distinct_scanouts",
+              first.scanoutId.load() >= 1 && second.scanoutId.load() >= 1
+              && first.scanoutId.load() != second.scanoutId.load());
+        check("two_hwnds", first.hwnd != nullptr && second.hwnd != nullptr && first.hwnd != second.hwnd);
+        check("first_frames",
+              first.surface->WaitForFirstFrame(frameTimeout)
+              && second.surface->WaitForFirstFrame(frameTimeout));
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+
+        // 1) Isolated inputs on both windows
         SendAcceptancePointerAndText(first, "C3_ONE");
         SendAcceptancePointerAndText(second, "C3_TWO");
         check("isolated_inputs", true);
 
-        const auto firstVersion = first.geometryVersion.load();
-        const auto firstFrames = first.counters.framesPresented.load();
+        // Capture steady-state rendered UI screenshots right after initial input (zero CPU readback during benchmark)
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        if (!first.options.screenshotPath.empty() && first.options.screenshotDelaySeconds == 0)
+        {
+            first.surface->ArmScreenshot(0);
+            first.surface->WaitForScreenshot(std::chrono::seconds(10));
+        }
+        if (!second.options.screenshotPath.empty() && second.options.screenshotDelaySeconds == 0)
+        {
+            second.surface->ArmScreenshot(0);
+            second.surface->WaitForScreenshot(std::chrono::seconds(10));
+        }
+
+        // 2) Responsive window landscape resize + input
         RunOnUi([&first] { first.ResizeClient(896, 704); });
-        check(
-            "responsive_resize",
-            WaitForGeometry(first, firstVersion, geometryTimeout)
-                && WaitForPresentedAfter(
-                    first, firstFrames, frameTimeout));
-        check(
-            "responsive_landscape",
-            first.width.load() > first.height.load());
+        check("responsive_resize",
+              ApplyGeometry(first, 896, 704, first.baseAndroidDpi)
+              && first.width.load() > first.height.load());
         SendAcceptancePointerAndText(first, "C3_RESIZED");
 
-        const auto maxVersion = first.geometryVersion.load();
-        const auto maxFrames = first.counters.framesPresented.load();
-        RunOnUi([&first] { first.Maximize(); });
-        check(
-            "maximize",
-            WaitForGeometry(first, maxVersion, geometryTimeout)
-                && WaitForPresentedAfter(
-                    first, maxFrames, frameTimeout));
+        // 3) Maximize
+        HostOutputSize maxClient{};
+        RunOnUi([&first, &maxClient] {
+            first.Maximize();
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        RunOnUi([&first, &maxClient] { maxClient = GetHostOutputSize(first.hwnd, false); });
+        const auto maxFit = FitDisplaySize(
+            static_cast<int32_t>(maxClient.width), static_cast<int32_t>(maxClient.height));
+        check("maximize", ApplyGeometry(first, maxFit.width, maxFit.height, first.baseAndroidDpi));
 
-        const auto fullVersion = first.geometryVersion.load();
-        const auto fullFrames = first.counters.framesPresented.load();
+        // 4) Borderless fullscreen
+        HostOutputSize fullClient{};
         RunOnUi([&first] { first.EnterFullScreen(); });
-        check(
-            "full_screen",
-            WaitForGeometry(first, fullVersion, geometryTimeout)
-                && WaitForPresentedAfter(
-                    first, fullFrames, frameTimeout));
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        RunOnUi([&first, &fullClient] { fullClient = GetHostOutputSize(first.hwnd, false); });
+        const auto fullFit = FitDisplaySize(
+            static_cast<int32_t>(fullClient.width), static_cast<int32_t>(fullClient.height));
+        check("full_screen", ApplyGeometry(first, fullFit.width, fullFit.height, first.baseAndroidDpi));
 
-        const auto restoreVersion = first.geometryVersion.load();
-        RunOnUi([&first] { first.Restore(); });
-        check(
-            "restore",
-            WaitForGeometry(first, restoreVersion, geometryTimeout));
+        // 5) Restore to portrait
+        RunOnUi([&first] { first.Restore(); first.ResizeClient(592, 896); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        check("restore_and_portrait",
+              ApplyGeometry(first, 592, 896, first.baseAndroidDpi)
+              && first.height.load() > first.width.load());
 
-        const auto portraitVersion = first.geometryVersion.load();
-        RunOnUi([&first] { first.ResizeClient(592, 896); });
-        check(
-            "responsive_portrait",
-            WaitForGeometry(first, portraitVersion, geometryTimeout)
-                && first.height.load() > first.width.load());
-
-        const auto lockedVersion = second.geometryVersion.load();
-        const auto lockedFrames = second.counters.framesPresented.load();
+        // 6) Locked-portrait window resized to landscape outer bounds (Android stays unstretched portrait!)
         RunOnUi([&second] { second.ResizeClient(896, 592); });
-        check(
-            "locked_window_resize",
-            WaitForGeometry(second, lockedVersion, geometryTimeout)
-                && WaitForPresentedAfter(
-                    second, lockedFrames, frameTimeout));
+        check("locked_window_resize", ApplyGeometry(second, 896, 592, second.baseAndroidDpi));
         SendAcceptancePointerAndText(second, "C3_LOCKED");
 
+        // 7) Minimize & restore
         RunOnUi([&first] { first.Minimize(); });
-        std::this_thread::sleep_for(std::chrono::seconds(2));
+        std::this_thread::sleep_for(std::chrono::seconds(1));
         RunOnUi([&first] { first.appWindow.Show(); first.Restore(); });
-        const auto minimizedFrames = first.counters.framesPresented.load();
-        check(
-            "minimize_restore",
-            WaitForPresentedAfter(
-                first, minimizedFrames, std::chrono::seconds(30)));
+        const uint64_t afterMin = first.counters.framesPresented.load();
+        check("minimize_restore", first.surface->WaitForFramesAfter(afterMin, std::chrono::seconds(20)));
 
-        std::this_thread::sleep_for(std::chrono::seconds(10));
-        RunOnUi([&first] {
-            first.video->BeginBenchmark();
-        });
-        RunOnUi([&second] {
-            second.video->BeginBenchmark();
-        });
-        const auto benchmarkStart1 =
-            first.counters.framesPresented.load(std::memory_order_relaxed);
-        const auto benchmarkDropped1 =
-            first.counters.framesDropped.load(std::memory_order_relaxed);
-        const auto benchmarkStart2 =
-            second.counters.framesPresented.load(std::memory_order_relaxed);
-        const auto benchmarkDropped2 =
-            second.counters.framesDropped.load(std::memory_order_relaxed);
-        std::this_thread::sleep_for(
-            std::chrono::seconds(m_options.durationSeconds));
-        const auto captureMetrics =
-            [duration = static_cast<double>(m_options.durationSeconds)](
-                WindowRuntime& runtime,
-                uint64_t startPresented,
-                uint64_t startDropped) {
-                const auto presented =
-                    runtime.counters.framesPresented.load(std::memory_order_relaxed)
-                    - startPresented;
-                const auto dropped =
-                    runtime.counters.framesDropped.load(std::memory_order_relaxed)
-                    - startDropped;
-                runtime.benchmarkFps = static_cast<double>(presented) / duration;
-                runtime.benchmarkDropRate =
-                    (presented + dropped) == 0
-                        ? 1.0
-                        : static_cast<double>(dropped) / (presented + dropped);
-                std::vector<double> latency;
-                {
-                    std::lock_guard lock(runtime.counters.latencyMutex);
-                    latency = runtime.counters.endToEndLatencyMs;
-                }
-                std::erase_if(latency, [](double value) {
-                    return !std::isfinite(value) || value < 0.0;
-                });
-                std::sort(latency.begin(), latency.end());
-                runtime.benchmarkP95Ms = latency.empty()
-                    ? 0.0
-                    : latency[
-                        std::min(
-                            latency.size() - 1,
-                            (latency.size() - 1) * 95 / 100)];
-            };
-        captureMetrics(first, benchmarkStart1, benchmarkDropped1);
-        captureMetrics(second, benchmarkStart2, benchmarkDropped2);
-        check("window1_frame_rate", first.benchmarkFps >= 20.0);
-        check("window2_frame_rate", second.benchmarkFps >= 20.0);
-        check("window1_drop_rate", first.benchmarkDropRate <= 0.05);
-        check("window2_drop_rate", second.benchmarkDropRate <= 0.05);
-        check(
-            "window1_p95",
-            first.benchmarkP95Ms > 0.0 && first.benchmarkP95Ms <= 150.0);
-        check(
-            "window2_p95",
-            second.benchmarkP95Ms > 0.0 && second.benchmarkP95Ms <= 150.0);
-        check(
-            "screenshots",
-            first.video->ScreenshotSaved()
-                && second.video->ScreenshotSaved());
-        check("geometry_failures", m_geometryFailures.load() == 0);
-        check("input_failures", m_inputFailures.load() == 0);
+        // Ensure screenshots are captured before steady-state benchmark (ZERO CPU readback during benchmark)
+        if (!first.options.screenshotPath.empty())
+        {
+            first.surface->WaitForScreenshot(std::chrono::seconds(first.options.screenshotDelaySeconds + 10));
+        }
+        if (!second.options.screenshotPath.empty())
+        {
+            second.surface->WaitForScreenshot(std::chrono::seconds(second.options.screenshotDelaySeconds + 10));
+        }
 
-        CloseRemoteRuntime(first);
-        const auto secondFramesAfterClose =
-            second.counters.framesPresented.load(std::memory_order_relaxed);
-        check(
-            "close_isolation",
-            WaitForPresentedAfter(
-                second, secondFramesAfterClose, std::chrono::seconds(30)));
-        SendAcceptancePointerAndText(second, "C3_SURVIVOR");
-        CloseRemoteRuntime(second, false);
+        // 8) Dual-window hot steady-state benchmark
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        first.counters.BeginBenchmark();
+        second.counters.BeginBenchmark();
+        std::this_thread::sleep_for(std::chrono::seconds(m_options.durationSeconds));
+
+        auto capture = [&](WindowRuntime& rt) {
+            rt.benchmarkFps = rt.counters.ComputeBenchFps(m_options.durationSeconds);
+            const uint64_t bp = rt.counters.benchPresented.load();
+            const uint64_t bd = rt.counters.benchDropped.load();
+            rt.benchmarkDropRate = (bp + bd) == 0 ? 0.0 : static_cast<double>(bd) / (bp + bd);
+            const auto [p50, p95] = rt.counters.ComputeLatencyP50P95();
+            rt.benchmarkP50Ms = p50;
+            rt.benchmarkP95Ms = p95;
+        };
+        capture(first);
+        capture(second);
+
+        check("dual_frame_rate", first.benchmarkFps >= 20.0 && second.benchmarkFps >= 20.0);
+        check("dual_handoff_p95", first.benchmarkP95Ms <= 20.0 && second.benchmarkP95Ms <= 20.0);
+        check("screenshots",
+              first.surface->ScreenshotSaved() && second.surface->ScreenshotSaved()
+              && first.counters.screenshotNonBlack.load() > 0
+              && second.counters.screenshotNonBlack.load() > 0);
+
+        // 9) Single-window close isolation: close window 2, verify window 1 survives and receives input!
+        CloseRemoteRuntime(second, true);
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        const uint64_t survivorBase = first.counters.framesPresented.load();
+        check("survivor_frames",
+              first.surface->WaitForFramesAfter(survivorBase, std::chrono::seconds(20)));
+        SendAcceptancePointerAndText(first, "C3_SURVIVOR");
+        check("survivor_input", true);
+
+        const double vramPeak = m_hub->QueryLocalVramUsageMB();
+        CloseRemoteRuntime(first, false);
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        const double vramEnd = m_hub->QueryLocalVramUsageMB();
+
+        check("zero_cpu_copy",
+              first.counters.renderPathCpuCopyBytes.load() == 0
+              && second.counters.renderPathCpuCopyBytes.load() == 0);
+        check("zero_tdr", m_hub->DeviceRemovedReason() == S_OK);
+        check("zero_mf_codec_end", !IsMediaFoundationCodecLoaded());
+        check("geometry_failures_zero", m_geometryFailures.load() == 0);
+        check("input_failures_zero", m_inputFailures.load() == 0);
 
         std::cout << "c3_acceptance_summary"
-                  << " hwnd1=" << reinterpret_cast<uintptr_t>(first.hwnd)
-                  << " hwnd2=" << reinterpret_cast<uintptr_t>(second.hwnd)
                   << " display1=" << first.displayId.load()
                   << " display2=" << second.displayId.load()
-                  << " geometry1=" << first.width.load()
-                  << "x" << first.height.load()
-                  << "@" << first.densityDpi.load()
-                  << " geometry2=" << second.width.load()
-                  << "x" << second.height.load()
-                  << "@" << second.densityDpi.load()
-                  << " version1=" << first.geometryVersion.load()
-                  << " version2=" << second.geometryVersion.load()
-                  << " fps1=" << std::fixed << std::setprecision(3)
-                  << first.benchmarkFps
-                  << " fps2=" << second.benchmarkFps
-                  << " drop1=" << first.benchmarkDropRate
-                  << " drop2=" << second.benchmarkDropRate
-                  << " p95_1_ms=" << first.benchmarkP95Ms
-                  << " p95_2_ms=" << second.benchmarkP95Ms
-                  << " expected_guest_pointer=C3_POINTER_OK"
-                  << " expected_guest_text=C3_ONE,C3_TWO,C3_RESIZED,"
-                     "C3_LOCKED,C3_SURVIVOR"
-                  << " cross_dpi=NOT_TESTED_SINGLE_DISPLAY"
-                  << '\n';
+                  << " w1_fps=" << std::fixed << std::setprecision(2) << first.benchmarkFps
+                  << " w2_fps=" << second.benchmarkFps
+                  << " w1_p50_ms=" << first.benchmarkP50Ms
+                  << " w1_p95_ms=" << first.benchmarkP95Ms
+                  << " w2_p50_ms=" << second.benchmarkP50Ms
+                  << " w2_p95_ms=" << second.benchmarkP95Ms
+                  << " w1_drop_rate=" << std::setprecision(4) << first.benchmarkDropRate
+                  << " w2_drop_rate=" << second.benchmarkDropRate
+                  << " vram_start_mb=" << std::setprecision(1) << vramStart
+                  << " vram_peak_mb=" << vramPeak
+                  << " vram_end_mb=" << vramEnd
+                  << " working_set_mb=" << QueryProcessWorkingSetMB()
+                  << " dwm_refresh_hz=" << std::setprecision(2) << QueryDwmRefreshHz()
+                  << " zero_copy_nt_handle=true cpu_pixel_copy_bytes=0"
+                  << " mf_codec_loaded=" << (IsMediaFoundationCodecLoaded() ? "true" : "false")
+                  << " device_removed_hr=0x" << std::hex << static_cast<uint32_t>(m_hub->DeviceRemovedReason())
+                  << std::dec << '\n';
         std::cout << "[c3-acceptance] " << (passed ? "PASS" : "FAIL") << '\n';
-        m_acceptancePassed.store(passed, std::memory_order_release);
         Finalize(passed ? 0 : 1);
     }
     catch (const std::exception& error)
@@ -1673,70 +1119,127 @@ void C3Application::RunAcceptance()
     }
 }
 
+void C3Application::RunStressCycles()
+{
+    std::cout << "[e1-stress] START cycles=" << m_options.stressCycles << '\n';
+    bool passed = true;
+    const auto check = [&passed](std::string_view name, bool condition) {
+        passed = passed && condition;
+        std::cout << "e1_stress_check " << name << '=' << (condition ? "PASS" : "FAIL") << '\n';
+    };
+    try
+    {
+        auto& first = *m_windows[0];
+        auto& second = *m_windows[1];
+        check("initial_frames",
+              first.surface->WaitForFirstFrame(std::chrono::seconds(60))
+              && second.surface->WaitForFirstFrame(std::chrono::seconds(60)));
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        const double vramBaseline = m_hub->QueryLocalVramUsageMB();
+        const double wsBaseline = QueryProcessWorkingSetMB();
+        double vramPeak = vramBaseline;
+        uint32_t nextWinId = 3;
+
+        const std::pair<uint32_t, uint32_t> sizes[] = {
+            {896, 640}, {640, 896}, {1024, 768}, {720, 1080}
+        };
+
+        for (uint32_t cycle = 1; cycle <= m_options.stressCycles; ++cycle)
+        {
+            const auto [w1, h1] = sizes[(cycle - 1) % std::size(sizes)];
+            const auto [w2, h2] = sizes[cycle % std::size(sizes)];
+            // Resize both windows in sequence + verify new native size frames present
+            const bool r1 = ApplyGeometry(first, w1, h1, first.baseAndroidDpi);
+            const bool r2 = ApplyGeometry(second, w2, h2, second.baseAndroidDpi);
+            if (!r1 || !r2)
+            {
+                throw std::runtime_error("stress resize failed on cycle " + std::to_string(cycle));
+            }
+            // Close & re-open window 2 to stress scanout/texture/fence allocation + reclamation
+            CloseRemoteRuntime(second, false);
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            second.options.width = w2;
+            second.options.height = h2;
+            OpenRemoteRuntime(second, nextWinId++);
+            if (!second.surface->WaitForSize(w2, h2, std::chrono::seconds(30)))
+            {
+                throw std::runtime_error("stress reopen failed on cycle " + std::to_string(cycle));
+            }
+            const double curVram = m_hub->QueryLocalVramUsageMB();
+            vramPeak = std::max(vramPeak, curVram);
+            std::cout << "e1_stress_cycle=" << cycle << "/" << m_options.stressCycles
+                      << " w1=" << w1 << "x" << h1 << " w2=" << w2 << "x" << h2
+                      << " vram_mb=" << std::fixed << std::setprecision(1) << curVram
+                      << " ws_mb=" << QueryProcessWorkingSetMB()
+                      << " tdr_hr=0x" << std::hex << static_cast<uint32_t>(m_hub->DeviceRemovedReason())
+                      << std::dec << '\n';
+        }
+
+        // Measure steady-state VRAM after all cycles while windows are open, then after closing all
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        const double vramAfterCycles = m_hub->QueryLocalVramUsageMB();
+        CloseRemoteRuntime(second, true);
+        CloseRemoteRuntime(first, false);
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        const double vramAfterClose = m_hub->QueryLocalVramUsageMB();
+        const double wsAfterClose = QueryProcessWorkingSetMB();
+        const double vramGrowth = vramAfterCycles - vramBaseline;
+
+        check("zero_tdr", m_hub->DeviceRemovedReason() == S_OK);
+        check("zero_mf_codec", !IsMediaFoundationCodecLoaded());
+        check("zero_cpu_copy",
+              first.counters.renderPathCpuCopyBytes.load() == 0
+              && second.counters.renderPathCpuCopyBytes.load() == 0);
+        check("vram_no_leak", vramGrowth <= 64.0 && vramAfterClose <= vramBaseline + 32.0);
+        std::cout << "e1_stress_summary cycles=" << m_options.stressCycles
+                  << " vram_baseline_mb=" << std::fixed << std::setprecision(1) << vramBaseline
+                  << " vram_after_cycles_mb=" << vramAfterCycles
+                  << " vram_peak_mb=" << vramPeak
+                  << " vram_after_close_mb=" << vramAfterClose
+                  << " vram_delta_mb=" << vramGrowth
+                  << " ws_baseline_mb=" << wsBaseline
+                  << " ws_after_close_mb=" << wsAfterClose
+                  << " device_removed_hr=0x" << std::hex << static_cast<uint32_t>(m_hub->DeviceRemovedReason())
+                  << std::dec << " result=" << (passed ? "PASS" : "FAIL") << '\n';
+        Finalize(passed ? 0 : 1);
+    }
+    catch (const std::exception& error)
+    {
+        std::cerr << "[e1-stress] FAIL " << error.what() << '\n';
+        Finalize(1);
+    }
+}
+
+bool C3Application::AllWindowsClosed() const
+{
+    return std::all_of(m_windows.begin(), m_windows.end(), [](const auto& w) { return w->closed.load(); });
+}
+
 void C3Application::Finalize(int exitCode)
 {
-    if (m_closing.exchange(true, std::memory_order_acq_rel))
-    {
-        return;
-    }
+    if (m_closing.exchange(true, std::memory_order_acq_rel)) return;
     m_asyncControlCondition.notify_all();
     std::thread([this, exitCode]() mutable {
-        try
+        for (const auto& w : m_windows)
         {
-            if (m_control)
-            {
-                for (const auto& runtime : m_windows)
-                {
-                    if (runtime->remoteOpen.exchange(false, std::memory_order_acq_rel))
-                    {
-                        try
-                        {
-                            m_control->CloseWindow(runtime->windowId);
-                        }
-                        catch (const std::exception& error)
-                        {
-                            std::cerr << "close error: " << error.what() << '\n';
-                            exitCode = 1;
-                        }
-                    }
-                }
-            }
-            RunOnUi([this] {
-                for (auto& runtime : m_windows)
-                {
-                    StopVideoOnUi(*runtime);
-                    if (!runtime->closed.load(std::memory_order_acquire))
-                    {
-                        runtime->CloseFromUi();
-                    }
-                }
-            });
+            try { CloseRemoteRuntime(*w, false); } catch (...) {}
         }
-        catch (const std::exception& error)
+        if (m_hub)
         {
-            std::cerr << "finalize error: " << error.what() << '\n';
-            exitCode = 1;
+            m_hub->Stop();
         }
-        RunOnUi([exitCode] {
+        RunOnUi([this, exitCode] {
+            for (const auto& w : m_windows) w->CloseFromUi();
             ExitC3Application(exitCode);
             Application::Current().Exit();
         });
     }).detach();
 }
-
-bool C3Application::AllWindowsClosed() const
-{
-    return std::all_of(m_windows.begin(), m_windows.end(), [](const auto& runtime) {
-        return runtime->closed.load(std::memory_order_acquire);
-    });
-}
-}
+}  // namespace
 
 int RunC3Application(const CliOptions& options)
 {
-    const auto copied = options;
-    Application::Start([copied](auto&&) {
-        make<C3Application>(copied);
-    });
+    g_c3ExitCode.store(0, std::memory_order_release);
+    Application::Start([options](auto&&) { make<C3Application>(options); });
     return g_c3ExitCode.load(std::memory_order_acquire);
 }

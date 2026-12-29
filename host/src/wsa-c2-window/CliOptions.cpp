@@ -45,56 +45,67 @@ std::string Narrow(std::wstring_view text)
     {
         return {};
     }
-    const int count = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
+    const int count = WideCharToMultiByte(
+        CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
     std::string result(static_cast<size_t>(count), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), result.data(), count, nullptr, nullptr);
+    WideCharToMultiByte(
+        CP_UTF8, 0, text.data(), static_cast<int>(text.size()), result.data(), count, nullptr, nullptr);
+    return result;
+}
+
+std::wstring Widen(std::string_view text)
+{
+    if (text.empty())
+    {
+        return {};
+    }
+    const int count = MultiByteToWideChar(
+        CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    std::wstring result(static_cast<size_t>(count), L'\0');
+    MultiByteToWideChar(
+        CP_UTF8, 0, text.data(), static_cast<int>(text.size()), result.data(), count);
     return result;
 }
 
 CliOptions ParseCliOptions(int argc, wchar_t** argv)
 {
     CliOptions result;
-    bool haveVm = false;
-    bool haveApk = false;
+    std::wstring hostGuid;
     bool havePackage = false;
     for (int index = 1; index < argc; ++index)
     {
         const std::wstring_view option = argv[index];
-        if (option == L"--vm-id")
+        if (option == L"--host-guid")
         {
-            const auto value = ConsumeValue(index, argc, argv, option);
-            std::wstring guidText(value);
-            if (guidText.front() != L'{')
-            {
-                guidText.insert(guidText.begin(), L'{');
-                guidText.push_back(L'}');
-            }
-            if (FAILED(IIDFromString(guidText.c_str(), &result.vmId)))
-            {
-                throw std::invalid_argument("--vm-id must be a GUID");
-            }
-            haveVm = true;
+            hostGuid = std::wstring(ConsumeValue(index, argc, argv, option));
+        }
+        else if (option == L"--control-pipe")
+        {
+            result.controlPipePath = std::wstring(ConsumeValue(index, argc, argv, option));
+        }
+        else if (option == L"--display-ctrl-pipe")
+        {
+            result.displayCtrlPipePath = std::wstring(ConsumeValue(index, argc, argv, option));
+        }
+        else if (option == L"--zerocopy-pipe")
+        {
+            result.zeroCopyPipePath = std::wstring(ConsumeValue(index, argc, argv, option));
         }
         else if (option == L"--apk")
         {
             result.apkPath = ConsumeValue(index, argc, argv, option);
-            haveApk = true;
+        }
+        else if (option == L"--skip-install")
+        {
+            result.skipInstall = true;
         }
         else if (option == L"--screenshot")
         {
             result.screenshotPath = ConsumeValue(index, argc, argv, option);
         }
-        else if (option == L"--h264-dump")
-        {
-            result.h264DumpPath = ConsumeValue(index, argc, argv, option);
-        }
         else if (option == L"--second-screenshot")
         {
             result.secondScreenshotPath = ConsumeValue(index, argc, argv, option);
-        }
-        else if (option == L"--second-h264-dump")
-        {
-            result.secondH264DumpPath = ConsumeValue(index, argc, argv, option);
         }
         else if (option == L"--package")
         {
@@ -109,17 +120,27 @@ CliOptions ParseCliOptions(int argc, wchar_t** argv)
         {
             result.networkUrl = Narrow(ConsumeValue(index, argc, argv, option));
         }
+        else if (option == L"--extra")
+        {
+            const std::string kv = Narrow(ConsumeValue(index, argc, argv, option));
+            const auto eq = kv.find('=');
+            if (eq == std::string::npos || eq == 0)
+            {
+                throw std::invalid_argument("--extra must be KEY=VALUE");
+            }
+            result.stringExtras[kv.substr(0, eq)] = kv.substr(eq + 1);
+        }
         else if (option == L"--second-activity")
         {
             result.secondActivity = Narrow(ConsumeValue(index, argc, argv, option));
         }
         else if (option == L"--width")
         {
-            result.width = ParseUInt(option, ConsumeValue(index, argc, argv, option), 1);
+            result.width = ParseUInt(option, ConsumeValue(index, argc, argv, option), 64);
         }
         else if (option == L"--height")
         {
-            result.height = ParseUInt(option, ConsumeValue(index, argc, argv, option), 1);
+            result.height = ParseUInt(option, ConsumeValue(index, argc, argv, option), 64);
         }
         else if (option == L"--density")
         {
@@ -131,11 +152,11 @@ CliOptions ParseCliOptions(int argc, wchar_t** argv)
         }
         else if (option == L"--second-width")
         {
-            result.secondWidth = ParseUInt(option, ConsumeValue(index, argc, argv, option), 1);
+            result.secondWidth = ParseUInt(option, ConsumeValue(index, argc, argv, option), 64);
         }
         else if (option == L"--second-height")
         {
-            result.secondHeight = ParseUInt(option, ConsumeValue(index, argc, argv, option), 1);
+            result.secondHeight = ParseUInt(option, ConsumeValue(index, argc, argv, option), 64);
         }
         else if (option == L"--second-density")
         {
@@ -171,6 +192,10 @@ CliOptions ParseCliOptions(int argc, wchar_t** argv)
             result.screenshotDelaySeconds =
                 ParseUInt(option, ConsumeValue(index, argc, argv, option), 0);
         }
+        else if (option == L"--stress-cycles")
+        {
+            result.stressCycles = ParseUInt(option, ConsumeValue(index, argc, argv, option), 1);
+        }
         else if (option == L"--composition-scale-test")
         {
             result.compositionScaleTest = true;
@@ -189,21 +214,41 @@ CliOptions ParseCliOptions(int argc, wchar_t** argv)
             throw std::invalid_argument("unknown argument " + Narrow(option));
         }
     }
-    if (!haveVm || !haveApk || !havePackage)
+
+    if (!hostGuid.empty())
     {
-        throw std::invalid_argument("--vm-id, --apk and --package are required");
+        if (result.controlPipePath.empty())
+        {
+            result.controlPipePath = L"\\\\.\\pipe\\" + hostGuid + L"\\vsock-guest-22355";
+        }
+        if (result.displayCtrlPipePath.empty())
+        {
+            result.displayCtrlPipePath = L"\\\\.\\pipe\\" + hostGuid + L"\\wsa-display-ctrl";
+        }
+        if (result.zeroCopyPipePath.empty())
+        {
+            result.zeroCopyPipePath = L"\\\\.\\pipe\\" + hostGuid + L"\\wsa-zerocopy";
+        }
     }
-    if (!std::filesystem::is_regular_file(result.apkPath))
+    if (!result.networkUrl.empty())
     {
-        throw std::invalid_argument("--apk does not name a regular file");
+        result.stringExtras["network_url"] = result.networkUrl;
     }
-    if (result.packageName.empty())
+
+    if (result.controlPipePath.empty() || result.displayCtrlPipePath.empty() || result.zeroCopyPipePath.empty())
     {
-        throw std::invalid_argument("--package cannot be empty");
+        throw std::invalid_argument("--host-guid (or all three --*-pipe options) are required");
     }
-    if (result.screenshotPath.empty() && result.acceptance)
+    if (!havePackage || result.packageName.empty())
     {
-        throw std::invalid_argument("--screenshot is required in acceptance mode");
+        throw std::invalid_argument("--package is required");
+    }
+    if (!result.skipInstall)
+    {
+        if (result.apkPath.empty() || !std::filesystem::is_regular_file(result.apkPath))
+        {
+            throw std::invalid_argument("--apk must name a regular file unless --skip-install is set");
+        }
     }
     if (result.acceptance && result.c3Acceptance)
     {
@@ -213,26 +258,17 @@ CliOptions ParseCliOptions(int argc, wchar_t** argv)
     {
         result.secondActivity = ".LockedActivity";
     }
-    if (result.c3Acceptance && result.screenshotPath.empty())
+    if (result.acceptance && result.screenshotPath.empty())
     {
-        throw std::invalid_argument("--screenshot is required in C3 acceptance mode");
+        throw std::invalid_argument("--screenshot is required in acceptance mode");
     }
-    if (result.c3Acceptance && result.secondScreenshotPath.empty())
+    if (result.c3Acceptance && (result.screenshotPath.empty() || result.secondScreenshotPath.empty()))
     {
-        throw std::invalid_argument("--second-screenshot is required in C3 acceptance mode");
+        throw std::invalid_argument("--screenshot and --second-screenshot are required in C3 acceptance mode");
     }
-    if (result.IsC3()
-        && ((result.width % 16) != 0
-            || (result.height % 16) != 0
-            || (result.secondWidth % 16) != 0
-            || (result.secondHeight % 16) != 0))
+    if (result.fps > 240 || result.secondFps > 240)
     {
-        throw std::invalid_argument(
-            "C3 width and height values must be multiples of 16");
-    }
-    if (result.crossDpiTest && result.IsC3())
-    {
-        throw std::invalid_argument("--cross-dpi-test is only supported in C2 mode");
+        throw std::invalid_argument("--fps and --second-fps must be <= 240");
     }
     return result;
 }
@@ -240,28 +276,29 @@ CliOptions ParseCliOptions(int argc, wchar_t** argv)
 void PrintUsage()
 {
     std::cout <<
-        "usage: wsa-c2-window --vm-id GUID --apk PATH --package NAME [options]\n"
-        "  --activity NAME          optional Android activity\n"
-        "  --network-url URL        launch string extra network_url\n"
-        "  --second-activity NAME   open a second independent Android window (C3)\n"
-        "  --width N                guest pixels (default 720)\n"
-        "  --height N               guest pixels (default 1280)\n"
-        "  --density N              density DPI (default 320)\n"
-        "  --fps N                  guest H.264 frame rate (default 30)\n"
-        "  --second-width N         second guest width (default 640)\n"
-        "  --second-height N        second guest height (default 960)\n"
-        "  --second-density N       second guest density DPI (default 320)\n"
-        "  --second-fps N           second guest frame rate (default 30)\n"
-        "  --acceptance             run focus/click/text/frame/close acceptance\n"
-        "  --c3-acceptance          run two-window geometry/lifecycle acceptance\n"
-        "  --static-app             skip animation/performance gates for static app capture\n"
-        "  --screenshot PATH        save one decoded/presented D3D11 frame as PNG\n"
-        "  --screenshot-delay-seconds N wait before saving the first PNG (default 0)\n"
-        "  --second-screenshot PATH save one frame from the second C3 window\n"
-        "  --h264-dump PATH         append received Annex-B H.264 frames for diagnosis\n"
-        "  --second-h264-dump PATH  append the second C3 Annex-B stream\n"
-        "  --duration-seconds N     acceptance observation duration (default 10)\n"
-        "  --connect-wait-seconds N total initial connection wait (default 15)\n"
-        "  --composition-scale-test verify 1.0x/1.5x/2.0x DXGI inverse transforms\n"
-        "  --cross-dpi-test          simulate physical geometry at fixed density\n";
+        "usage: wsa-c2-window --host-guid GUID --apk PATH --package NAME [options]\n"
+        "  --host-guid GUID           WHP crosvm --host-guid (auto-derives all 3 non-admin pipes)\n"
+        "  --control-pipe PATH        override WSAB control pipe path\n"
+        "  --display-ctrl-pipe PATH   override crosvm WSA_DISPLAY_CTRL_PIPE path\n"
+        "  --zerocopy-pipe PATH       override gfxstream WSA_ZEROCOPY_PIPE path\n"
+        "  --skip-install             launch already-installed package without streaming APK\n"
+        "  --activity NAME            optional Android activity\n"
+        "  --network-url URL          launch string extra network_url\n"
+        "  --extra KEY=VALUE          additional launch string extra (repeatable)\n"
+        "  --second-activity NAME     open a second independent Android window (C3)\n"
+        "  --width N --height N       guest hardware display pixels (default 720x1080)\n"
+        "  --density N                density DPI (default 320)\n"
+        "  --fps N                    guest hardware display refresh rate (1..240, default 60)\n"
+        "  --second-width/height/density/fps N  second C3 window display parameters\n"
+        "  --acceptance               run C2 zero-copy single-window acceptance\n"
+        "  --c3-acceptance            run C3 dual-window geometry/lifecycle acceptance\n"
+        "  --stress-cycles N          run E1 multi-window resize/open/close VRAM leak stress\n"
+        "  --static-app               skip frame-rate gate for static apps\n"
+        "  --screenshot PATH          save one presented D3D11 backbuffer frame as PNG\n"
+        "  --second-screenshot PATH   save one presented frame from second C3 window\n"
+        "  --screenshot-delay-seconds N wait before saving screenshot (default 0)\n"
+        "  --duration-seconds N       steady-state benchmark duration (default 10)\n"
+        "  --connect-wait-seconds N   initial boot/bridge wait timeout (default 120)\n"
+        "  --composition-scale-test   verify 1.0x/1.5x/2.0x DXGI inverse transforms\n"
+        "  --cross-dpi-test           verify physical resize at fixed density\n";
 }
