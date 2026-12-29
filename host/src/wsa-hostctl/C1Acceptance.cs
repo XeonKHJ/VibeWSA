@@ -4,8 +4,30 @@ using Wsa.Host.Bridge;
 
 namespace Wsa.Host.Control;
 
+/// <summary>Target endpoint for host bridge connections: WHP named pipe (non-admin) or legacy Hyper-V socket.</summary>
+internal readonly record struct BridgeTarget(Guid? VmId, string? PipePath)
+{
+    public bool IsPipe => !string.IsNullOrEmpty(PipePath);
+
+    public BridgeClient ConnectOnce(TimeSpan timeout) =>
+        IsPipe
+            ? BridgeClient.ConnectPipe(PipePath!, timeout)
+            : BridgeClient.Connect(VmId!.Value, timeout);
+
+    public BridgeClient ConnectAndHelloWithRetry(TimeSpan total, out JsonObject hello, Action<string>? log = null)
+    {
+        if (IsPipe)
+        {
+            return BridgeClient.ConnectPipeAndHelloWithRetry(PipePath!, total, out hello, log: log);
+        }
+        var client = BridgeClient.ConnectWithRetry(VmId!.Value, total, log);
+        hello = client.Hello();
+        return client;
+    }
+}
+
 /// <summary>
-/// Executes the C1 acceptance sequence (docs/verification.md) over the Hyper-V socket only:
+/// Executes the C1 acceptance sequence (docs/verification.md) over the host bridge only (zero ADB):
 /// handshake, install, launch, rejection of invalid windows / unknown major / oversized frames,
 /// reconnect, session replacement, and continued service afterwards.
 /// </summary>
@@ -13,16 +35,16 @@ internal sealed class C1Acceptance
 {
     private static readonly TimeSpan ReadTimeout = TimeSpan.FromSeconds(15);
 
-    private readonly Guid vmId;
+    private readonly BridgeTarget target;
     private readonly TimeSpan initialWait;
     private readonly string apkPath;
     private readonly string packageName;
     private readonly List<(string Name, bool Passed, string Detail)> checks = [];
     private readonly Dictionary<string, string> summary = new(StringComparer.Ordinal);
 
-    public C1Acceptance(Guid vmId, TimeSpan initialWait, string apkPath, string packageName)
+    public C1Acceptance(BridgeTarget target, TimeSpan initialWait, string apkPath, string packageName)
     {
-        this.vmId = vmId;
+        this.target = target;
         this.initialWait = initialWait;
         this.apkPath = apkPath;
         this.packageName = packageName;
@@ -30,8 +52,17 @@ internal sealed class C1Acceptance
 
     public int Run()
     {
-        summary["vm_id"] = vmId.ToString();
-        summary["service_id"] = HyperVSocketEndPoint.ServiceIdForVsockPort(BridgeProtocol.VsockPort).ToString();
+        if (target.IsPipe)
+        {
+            summary["transport"] = "whp-named-pipe";
+            summary["pipe_path"] = target.PipePath!;
+        }
+        else
+        {
+            summary["transport"] = "hyperv-hvsock";
+            summary["vm_id"] = target.VmId!.Value.ToString();
+            summary["service_id"] = HyperVSocketEndPoint.ServiceIdForVsockPort(BridgeProtocol.VsockPort).ToString();
+        }
         try
         {
             RunSequence();
@@ -55,13 +86,12 @@ internal sealed class C1Acceptance
     private void RunSequence()
     {
         var watch = Stopwatch.StartNew();
-        var first = BridgeClient.ConnectWithRetry(vmId, initialWait, m => Console.WriteLine($"note {m}"));
-        Record("connect", true, $"hvsock connected after {watch.Elapsed.TotalSeconds:F1}s");
+        var first = target.ConnectAndHelloWithRetry(initialWait, out var hello, m => Console.WriteLine($"note {m}"));
+        Record("connect", true, $"{(target.IsPipe ? "whp-pipe" : "hvsock")} connected after {watch.Elapsed.TotalSeconds:F1}s");
         string sessionA;
         long taskId;
         using (first)
         {
-            var hello = first.Hello();
             sessionA = (string?)hello["sessionId"] ?? "";
             Record("hello",
                 (int?)hello["major"] == 1 &&
@@ -109,8 +139,7 @@ internal sealed class C1Acceptance
         Record("disconnect", true, "host closed session A");
 
         watch.Restart();
-        using var second = BridgeClient.ConnectWithRetry(vmId, TimeSpan.FromSeconds(30));
-        var helloB = second.Hello();
+        using var second = target.ConnectAndHelloWithRetry(TimeSpan.FromSeconds(30), out var helloB);
         var sessionB = (string?)helloB["sessionId"] ?? "";
         Record("reconnect", sessionB.Length == 16 && sessionB != sessionA,
             $"new session {sessionB} after {watch.Elapsed.TotalSeconds:F1}s");
@@ -121,7 +150,7 @@ internal sealed class C1Acceptance
         var close = second.CloseWindow(1);
         Record("close-window", (bool?)close["taskRemoved"] == true, close.ToJsonString());
 
-        using (var third = BridgeClient.Connect(vmId, TimeSpan.FromSeconds(5)))
+        using (var third = target.ConnectOnce(TimeSpan.FromSeconds(5)))
         {
             var helloC = third.Hello();
             var replaced = ReadError(second);
@@ -163,8 +192,7 @@ internal sealed class C1Acceptance
         });
         Violation("hello-timeout", "TIMEOUT", ThrowIfError);
 
-        using var last = BridgeClient.Connect(vmId, TimeSpan.FromSeconds(5));
-        last.Hello();
+        using var last = target.ConnectAndHelloWithRetry(TimeSpan.FromSeconds(10), out _);
         last.Ping();
         var finalOpen = last.OpenApp(2, packageName);
         var finalClose = last.CloseWindow(2);
@@ -174,7 +202,7 @@ internal sealed class C1Acceptance
 
     private void Violation(string name, string expectedCode, Action<BridgeClient> action)
     {
-        using var client = BridgeClient.Connect(vmId, TimeSpan.FromSeconds(5));
+        using var client = target.ConnectOnce(TimeSpan.FromSeconds(5));
         try
         {
             action(client);

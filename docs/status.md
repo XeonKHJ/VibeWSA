@@ -1,8 +1,8 @@
 # 交接记录
 
-**状态：WHP 零拷贝 PoC 1–4、A3（可复现 WHP 运行时构建）、B1（WHP 非管理员直启与双盘探测）与 B2（`aosp_whp_x86_64` 产品构建、硬件 GPU 零 SwiftShader、自动 DHCP、三类 APK 与持久化）均已通过（2026-12-29）；A1、A2 基线沿用；历史 Hyper-V Gen 2 A1–D1 里程碑已归档于 `milestone/hyperv-gen2-d1-pass`。**
+**状态：WHP 零拷贝 PoC 1–4、A3（可复现 WHP 运行时构建）、B1（WHP 非管理员直启）、B2（`aosp_whp_x86_64` 硬件 GPU/APK/持久化）与 C1（非管理员 Named Pipe ↔ `AF_VSOCK` 26/26 控制面验收 + B2 回归）均已通过（2026-12-29）；A1、A2 基线沿用；历史 Hyper-V Gen 2 A1–D1 里程碑已归档于 `milestone/hyperv-gen2-d1-pass`。**
 
-**下一项：C1 — 非管理员本地控制通道（`Wsa.Host.Bridge` + `wsa-hostctl` + `docs/protocol.md`）。** 复用 A3 已内置到 `crosvm.exe` 的 `WSA_VSOCK_HOST_PORTS=22355` Named Pipe ↔ 来宾 `AF_VSOCK` `0x5753` 桥接，在 `Wsa.Host.Bridge` 与 `wsa-hostctl` 中增加非管理员 Named Pipe 传输支持，在 **Medium Integrity 普通用户令牌**下无 ADB 跑通全部 26/26 C1 验收与 B2 回归。
+**下一项：C2 — 单应用窗口跨进程零拷贝 WinUI 3 呈现（协议 v1.4）。** 彻底移除来宾 `MediaCodec` H.264 编码器 / `0x5754` 视频端口与宿主 Media Foundation MFT，改为 `WsaBridge` 绑定 `crosvm` 动态热插拔硬件显示器（`DisplayAddress.Physical.getPort() == scanoutId`），由 `wsa-c2-window` 通过 `ZeroCopyHub` + `WSA_DISPLAY_CTRL_PIPE` + 共享纹理 NT Handle + 双向 `ID3D11Fence` 直接在 WinUI 3 `SwapChainPanel` 呈现，普通用户下完成 C2 验收。
 
 | 项目 | 当前记录 |
 |---|---|
@@ -13,8 +13,23 @@
 | Windows WHP 宿主 | Windows 11 x64；`HypervisorPlatform=Enabled`（`WHvGetCapability(HypervisorPresent)=1`）；GPU `Intel(R) Arc(TM) 140V GPU (16GB)` 驱动 `32.0.101.8991` / Vulkan `1.4.356`；Rust `1.88.0`、LLVM `23.1.7`（`clang-cl`）、VS 18 Community（MSVC `14.51.36231`）、Vulkan SDK `1.4.370.0`、Windows SDK `10.0.28000.0`、.NET 10 |
 | WHP PoC 1–4 实测 | **全部通过（2026-12-29，普通用户 Medium Integrity）**：冷启动 109.1 s / 暖启动 12.5–16.1 s、SELinux `Enforcing`、真实 Intel Arc 140V Vulkan 1.4 / ANGLE GLES 3.2（零 SwiftShader）、跨进程零拷贝 WinUI 3（60 Hz `60.09 fps / P50 0.36 ms`；120 Hz **`118.51 fps / P50 0.33 ms / P95 0.46 ms`**，零 H.264、零 CPU 拷贝、零 TDR）、`libslirp` HTTP 200/301、非管理员 `AF_VSOCK` / `virtio-console` Named Pipe |
 | 历史 Gen 2 基线 | Git 标签 `milestone/hyperv-gen2-d1-pass`（`a6848e2`）：Gen 2 H.264 C2 `30.9 fps / P95 27.194 ms`，C3 双窗 `29.1–31.0 fps / P95 10.6–45.5 ms`，D1 `user` 无 ADB PASS |
-| 验收进度（WHP 路线） | A1、A2、WHP PoC 1–4、**A3、B1、B2 通过**；C1、C2、C3、D1、E1 待执行 |
+| 验收进度（WHP 路线） | A1、A2、WHP PoC 1–4、**A3、B1、B2、C1 通过**；C2、C3、D1、E1 待执行 |
 | 已知待解决项 | 夜间验收时外接 4K@120Hz 屏（`DELL S3225QC`）处于待机 `Status=Unknown`，因此 60.02/75.03 Hz 为真实 DWM vblank 锁相、120 Hz 为来宾 120 Hz VSync + 无锁零拷贝吞吐，物理 120 Hz DWM 锁相待外接屏唤醒后于 E1 复验（原 B2 `WsaNativeProbe` AHB 竞态已通过 `ResourceTracker.cpp` 互斥锁根治并通过 3/3 验收） |
+
+### C1（WHP） — 2026-12-29 — 通过
+
+- **环境：** Windows 11 x64 原生**普通用户 Medium Integrity**（`S-1-16-8192`，`BUILTIN\Administrators = deny-only`），0 个 `adb.exe` 进程；运行时为 A3 管道更新后的 `crosvm.exe`（SHA-256 `7c2e802babae597c7c818689b3d65729447b7b3f4827e2b6f6e2f44bb5757025`）+ B2 黄金镜像 `%LOCALAPPDATA%\WsaWhp\images\b2`。
+- **关键改动与上游 bug 修复：**
+  - 修复上游 Windows `crosvm` `devices/device_virtio_vsock/src/sys/windows/vsock.rs` 的 RX 包溢出缺陷：Linux 6.18 `virtio-vsock` 改用 4096 B `sk_buff` RX 描述符（扣除 `skb_shared_info` 与 headroom 后单描述符可用约 3.5 KiB），上游 `TEMP_READ_BUF_SIZE_BYTES = 4 * KB` 加 44 B 包头达 4140 B 触发 `WriteZero` 丢包；已在 [apply-whp-host-patches.py](../tools/whp/apply-whp-host-patches.py) 固化为 `3 * KB`（总包 ≤ 3116 B）。
+  - 在 [BridgeClient.cs](../host/src/Wsa.Host.Bridge/BridgeClient.cs) 中抽象 `IBridgeTransport`，新增 `NamedPipeTransport`（`NamedPipeClientStream` 异步超时读写 + `ConnectPipe` / `ConnectPipeAndHelloWithRetry`）并保留历史 `HyperVSocketTransport`；在 [Program.cs](../host/src/wsa-hostctl/Program.cs) 与 [C1Acceptance.cs](../host/src/wsa-hostctl/C1Acceptance.cs) 中新增 `--pipe` / `--host-guid` 支持，同步更新 [docs/protocol.md](protocol.md)。
+  - 新增 [whp_c1_runner.py](../tools/whp/whp_c1_runner.py) 与 [probe-whp-c1.ps1](../tools/probe-whp-c1.ps1)。
+- **实际命令与结果：**
+  - **[Windows]** `dotnet build host\src\wsa-hostctl\wsa-hostctl.csproj -c Release` → 0 警告 0 错误（3.35 s）。
+  - **[Windows 普通用户 Medium Integrity，0 ADB]** `powershell -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-c1.ps1` → 退出码 0，`result=PASS`：
+    - `transport=whp-named-pipe`，`checks_passed=26/26`（冷启建连与首握手 `19.3 s`，APK 流式安装 `0.4 s`，断线重连 `0.0 s`，会话替换 `SESSION_REPLACED`、`UNSUPPORTED_VERSION`、`HELLO_REQUIRED`、超大 JSON/Data `MESSAGE_TOO_LARGE`、`BAD_FRAME`、`TIMEOUT` 10 s 握手超时及违规后继续服务全部通过），全程总耗时 `34.3 s`。
+    - `adb_processes=0`，`guest_getenforce=Enforcing`，`wsa_bridge_avc_denials=0`，`kernel_log_bridge_avc_denials=0`，`shutdown_rc=0`。
+  - **[Windows 普通用户 Medium Integrity，B2 回归]** `powershell -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-b2.ps1 -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\c1-b2-regression"` → 退出码 0，`result=PASS`（冷启 `19.8 s`、暖启 `9.9 s`、`sf_hardware_gpu=True`、`native_vulkan_ahb_angle_3x=PASS`、`dex_run2_persistence=PASS`、`shutdown1_rc=0`、`shutdown2_rc=0`）。
+- **证据：** `%LOCALAPPDATA%\WsaWhp\logs\c1\{c1-summary.txt,hostctl-c1.stdout.log,vm\kernel_hvc0.log}` 与 `%LOCALAPPDATA%\WsaWhp\logs\c1-b2-regression\b2-summary.txt`。
 
 ### B2（WHP） — 2026-12-29 — 通过
 

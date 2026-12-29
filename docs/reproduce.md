@@ -243,6 +243,18 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-b2.ps1
 
 预期 `%LOCALAPPDATA%\WsaWhp\logs\b2\b2-summary.txt` 输出 `result=PASS`、`sf_hardware_gpu=True`、`native_vulkan_ahb_angle_3x=PASS`、`dex_run2_persistence=PASS`、`shutdown1_rc=0`、`shutdown2_rc=0`。
 
+## 4.8 C1（WHP）：非管理员命名管道控制面与 26/26 无 ADB 验收
+
+**[Windows 普通用户]** 编译 `wsa-hostctl` Release，并以 **Medium Integrity** 令牌运行 C1 验收与 B2 回归（全程不启动 `adb.exe`）：
+
+```powershell
+dotnet build host\src\wsa-hostctl\wsa-hostctl.csproj -c Release
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-c1.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-b2.ps1 -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\c1-b2-regression"
+```
+
+预期 `%LOCALAPPDATA%\WsaWhp\logs\c1\c1-summary.txt` 输出 `checks_passed=26/26`、`result=PASS`、`token_integrity=Medium(S-1-16-8192)`、`adb_processes=0`、`guest_getenforce=Enforcing`、`wsa_bridge_avc_denials=0`、`shutdown_rc=0`，且 B2 回归同样为 `result=PASS`。
+
 ## 5. B1：Hyper-V UEFI 到早期用户空间
 
 需要 A2 生成的 `out/host/linux-x86/bin/extract-ikconfig`，以及 Windows 自带的 `C:\Program Files\WSL\tools\kernel`。

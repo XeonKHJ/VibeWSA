@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.IO.Pipes;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
@@ -10,18 +11,106 @@ namespace Wsa.Host.Bridge;
 /// <summary>Host side of one bridge control connection (docs/protocol.md).</summary>
 public sealed class BridgeClient : IDisposable
 {
-    private readonly Socket socket;
+    private interface IBridgeTransport : IDisposable
+    {
+        void Send(ReadOnlySpan<byte> data);
+        int Receive(byte[] buffer, int offset, int count, TimeSpan timeout);
+    }
+
+    private sealed class HyperVSocketTransport(Socket socket) : IBridgeTransport
+    {
+        public void Send(ReadOnlySpan<byte> data)
+        {
+            try
+            {
+                var offset = 0;
+                while (offset < data.Length)
+                {
+                    var sent = socket.Send(data[offset..]);
+                    if (sent == 0)
+                    {
+                        throw new BridgeClosedException("guest closed the connection while sending");
+                    }
+                    offset += sent;
+                }
+            }
+            catch (SocketException e) when (e.SocketErrorCode is SocketError.ConnectionReset or SocketError.ConnectionAborted or SocketError.Shutdown)
+            {
+                throw new BridgeClosedException($"connection reset while sending: {e.SocketErrorCode}");
+            }
+        }
+
+        public int Receive(byte[] buffer, int offset, int count, TimeSpan timeout)
+        {
+            socket.ReceiveTimeout = (int)Math.Clamp(timeout.TotalMilliseconds, 1, int.MaxValue);
+            try
+            {
+                return socket.Receive(buffer, offset, count, SocketFlags.None);
+            }
+            catch (SocketException e) when (e.SocketErrorCode == SocketError.TimedOut)
+            {
+                throw new TimeoutException("timed out waiting for the guest", e);
+            }
+            catch (SocketException e) when (e.SocketErrorCode is SocketError.ConnectionReset or SocketError.ConnectionAborted)
+            {
+                throw new BridgeClosedException($"connection reset: {e.SocketErrorCode}");
+            }
+        }
+
+        public void Dispose() => socket.Dispose();
+    }
+
+    private sealed class NamedPipeTransport(NamedPipeClientStream pipe) : IBridgeTransport
+    {
+        public void Send(ReadOnlySpan<byte> data)
+        {
+            try
+            {
+                pipe.Write(data);
+                pipe.Flush();
+            }
+            catch (Exception e) when (e is IOException or ObjectDisposedException)
+            {
+                throw new BridgeClosedException($"named pipe closed while sending: {e.Message}");
+            }
+        }
+
+        public int Receive(byte[] buffer, int offset, int count, TimeSpan timeout)
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(Math.Clamp(timeout.TotalMilliseconds, 1, int.MaxValue)));
+            try
+            {
+                return pipe.ReadAsync(buffer.AsMemory(offset, count), cts.Token).AsTask().GetAwaiter().GetResult();
+            }
+            catch (OperationCanceledException e) when (cts.IsCancellationRequested)
+            {
+                throw new TimeoutException("timed out waiting for the guest", e);
+            }
+            catch (Exception e) when (e is IOException or ObjectDisposedException)
+            {
+                throw new BridgeClosedException($"named pipe closed: {e.Message}");
+            }
+        }
+
+        public void Dispose() => pipe.Dispose();
+    }
+
+    private readonly IBridgeTransport transport;
     private uint nextRequestId = 1;
 
-    private BridgeClient(Socket socket)
+    private BridgeClient(IBridgeTransport transport)
     {
-        this.socket = socket;
+        this.transport = transport;
     }
 
     /// <summary>Session id returned by the last successful Hello.</summary>
     public string? SessionId { get; private set; }
 
-    /// <summary>Connects once; fails after <paramref name="connectTimeout"/> if nothing listens.</summary>
+    /// <summary>Returns the WHP crosvm non-admin named pipe path for a host GUID and guest vsock port.</summary>
+    public static string PipePathForHostGuid(Guid hostGuid, uint port = BridgeProtocol.VsockPort) =>
+        $@"\\.\pipe\{hostGuid:D}\vsock-guest-{port}";
+
+    /// <summary>Connects once over Hyper-V socket; fails after <paramref name="connectTimeout"/> if nothing listens.</summary>
     public static BridgeClient Connect(Guid vmId, TimeSpan connectTimeout, uint port = BridgeProtocol.VsockPort)
     {
         var socket = new Socket(
@@ -35,12 +124,43 @@ public sealed class BridgeClient : IDisposable
                 HyperVSocketEndPoint.ConnectTimeoutOption,
                 (int)connectTimeout.TotalMilliseconds);
             socket.Connect(new HyperVSocketEndPoint(vmId, HyperVSocketEndPoint.ServiceIdForVsockPort(port)));
-            return new BridgeClient(socket);
+            return new BridgeClient(new HyperVSocketTransport(socket));
         }
         catch
         {
             socket.Dispose();
             throw;
+        }
+    }
+
+    /// <summary>Connects once over a WHP non-admin named pipe bridged by crosvm to guest AF_VSOCK.</summary>
+    public static BridgeClient ConnectPipe(string pipePath, TimeSpan connectTimeout)
+    {
+        var pipeName = NormalizePipeName(pipePath);
+        var deadline = Stopwatch.StartNew();
+        while (true)
+        {
+            var remaining = connectTimeout - deadline.Elapsed;
+            if (remaining <= TimeSpan.Zero)
+            {
+                throw new TimeoutException($"timed out connecting to named pipe {pipePath}");
+            }
+            var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
+            try
+            {
+                pipe.Connect((int)Math.Clamp(remaining.TotalMilliseconds, 1, int.MaxValue));
+                return new BridgeClient(new NamedPipeTransport(pipe));
+            }
+            catch (Exception e) when (e is IOException or TimeoutException && deadline.Elapsed < connectTimeout)
+            {
+                pipe.Dispose();
+                Thread.Sleep(50);
+            }
+            catch
+            {
+                pipe.Dispose();
+                throw;
+            }
         }
     }
 
@@ -63,6 +183,52 @@ public sealed class BridgeClient : IDisposable
                     or SocketError.ConnectionReset or SocketError.HostUnreachable or SocketError.NetworkUnreachable)
             {
                 Thread.Sleep(1000);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Retries connecting over WHP named pipe AND completing the initial Hello handshake until
+    /// WsaBridge is listening on guest AF_VSOCK or <paramref name="total"/> elapses.
+    /// </summary>
+    public static BridgeClient ConnectPipeAndHelloWithRetry(
+        string pipePath,
+        TimeSpan total,
+        out JsonObject hello,
+        int major = BridgeProtocol.Major,
+        int minor = BridgeProtocol.Minor,
+        string clientName = "wsa-hostctl",
+        Action<string>? log = null)
+    {
+        var watch = Stopwatch.StartNew();
+        var attempts = 0;
+        while (true)
+        {
+            attempts++;
+            BridgeClient? client = null;
+            try
+            {
+                var remaining = total - watch.Elapsed;
+                var stepTimeout = remaining < TimeSpan.FromSeconds(5) ? remaining : TimeSpan.FromSeconds(5);
+                if (stepTimeout <= TimeSpan.Zero)
+                {
+                    stepTimeout = TimeSpan.FromSeconds(1);
+                }
+                client = ConnectPipe(pipePath, stepTimeout);
+                hello = client.Hello(major, minor, clientName);
+                log?.Invoke($"named-pipe connected and handshaked after {attempts} attempt(s), {watch.Elapsed.TotalSeconds:F1}s");
+                return client;
+            }
+            catch (Exception e) when (watch.Elapsed < total &&
+                e is TimeoutException or IOException or BridgeClosedException)
+            {
+                client?.Dispose();
+                Thread.Sleep(500);
+            }
+            catch
+            {
+                client?.Dispose();
+                throw;
             }
         }
     }
@@ -231,19 +397,19 @@ public sealed class BridgeClient : IDisposable
         BinaryPrimitives.WriteUInt16LittleEndian(header[6..], 0);
         BinaryPrimitives.WriteUInt32LittleEndian(header[8..], requestId);
         BinaryPrimitives.WriteUInt32LittleEndian(header[12..], declaredLength ?? (uint)payload.Length);
-        socket.Send(header);
+        transport.Send(header);
         if (!payload.IsEmpty)
         {
-            socket.Send(payload);
+            transport.Send(payload);
         }
     }
 
     /// <summary>Reads one frame; returns null when the guest closed the connection between frames.</summary>
     public BridgeFrame? ReadFrame(TimeSpan timeout)
     {
-        socket.ReceiveTimeout = (int)timeout.TotalMilliseconds;
+        var watch = Stopwatch.StartNew();
         var header = new byte[BridgeProtocol.HeaderSize];
-        if (!ReceiveExactly(header, allowEof: true))
+        if (!ReceiveExactly(header, allowEof: true, timeout, watch))
         {
             return null;
         }
@@ -262,13 +428,16 @@ public sealed class BridgeClient : IDisposable
         }
 
         var payload = new byte[length];
-        ReceiveExactly(payload, allowEof: false);
+        if (length > 0)
+        {
+            ReceiveExactly(payload, allowEof: false, timeout, watch);
+        }
         return new BridgeFrame(type, requestId, payload);
     }
 
     public uint NextRequestId() => nextRequestId++;
 
-    public void Dispose() => socket.Dispose();
+    public void Dispose() => transport.Dispose();
 
     private JsonObject Exchange(ushort type, uint requestId, byte[] payload, TimeSpan timeout)
     {
@@ -308,25 +477,18 @@ public sealed class BridgeClient : IDisposable
         }
     }
 
-    private bool ReceiveExactly(byte[] buffer, bool allowEof)
+    private bool ReceiveExactly(byte[] buffer, bool allowEof, TimeSpan timeout, Stopwatch watch)
     {
         var offset = 0;
         while (offset < buffer.Length)
         {
-            int count;
-            try
+            var remaining = timeout - watch.Elapsed;
+            if (remaining <= TimeSpan.Zero)
             {
-                count = socket.Receive(buffer, offset, buffer.Length - offset, SocketFlags.None);
-            }
-            catch (SocketException e) when (e.SocketErrorCode == SocketError.TimedOut)
-            {
-                throw new TimeoutException("timed out waiting for the guest", e);
-            }
-            catch (SocketException e) when (e.SocketErrorCode is SocketError.ConnectionReset or SocketError.ConnectionAborted)
-            {
-                throw new BridgeClosedException($"connection reset: {e.SocketErrorCode}");
+                throw new TimeoutException("timed out waiting for the guest");
             }
 
+            var count = transport.Receive(buffer, offset, buffer.Length - offset, remaining);
             if (count == 0)
             {
                 if (offset == 0 && allowEof)
@@ -341,6 +503,16 @@ public sealed class BridgeClient : IDisposable
         }
 
         return true;
+    }
+
+    private static string NormalizePipeName(string pipePath)
+    {
+        const string Prefix = @"\\.\pipe\";
+        if (pipePath.StartsWith(Prefix, StringComparison.OrdinalIgnoreCase))
+        {
+            return pipePath[Prefix.Length..];
+        }
+        return pipePath;
     }
 
     private static byte[] Json(JsonObject value) => Encoding.UTF8.GetBytes(value.ToJsonString());

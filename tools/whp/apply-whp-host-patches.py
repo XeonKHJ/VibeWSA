@@ -272,6 +272,14 @@ pub fn create_multi_instance_server_pipe(
 
     # 3. Add host->guest AF_VSOCK Named Pipe support + host EOF OP_SHUTDOWN fix in vsock.rs
     vsock_path = crosvm_root / "devices" / "device_virtio_vsock" / "src" / "sys" / "windows" / "vsock.rs"
+    # Fix upstream Windows crosvm RX packet overflow: Linux 6.x virtio-vsock allocates 4096B sk_buff RX
+    # descriptors minus skb_shared_info/headroom (~3648B writable), so 4096B payload + 44B header fails with WriteZero.
+    replace_once(
+        vsock_path,
+        "const TEMP_READ_BUF_SIZE_BYTES: usize = 4 * KB;",
+        "const TEMP_READ_BUF_SIZE_BYTES: usize = 3 * KB;",
+        "crosvm vsock.rs cap TEMP_READ_BUF_SIZE_BYTES to 3KB for Linux 6.x sk_buff RX descriptors",
+    )
     replace_once(
         vsock_path,
         """use std::sync::Arc;""",

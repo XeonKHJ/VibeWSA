@@ -33,7 +33,7 @@ A2 已提供 [测试夹具](../aosp-overlays/wsa-tests/README.md)。未裁剪的
 
 ## C. 非管理员宿主桥与跨进程零拷贝多窗口
 
-- [ ] **C1：非管理员本地控制通道（协议 v2.0 / v1.4）。** 将 `WsaBridge`、`Wsa.Host.Bridge`、`wsa-hostctl` 与 [宿主桥协议](protocol.md) 同步迁移至 WHP 非管理员本地传输（来宾主动连接 `AF_VSOCK` `VMADDR_CID_HOST=2` 映射宿主 Named Pipe `\\.\pipe\<host-guid>\vsock-22355`，或独立命名管道方案），在**普通用户（Medium Integrity）**下跑通全部 26/26 无 ADB 控制验收（握手、安装、启动、关闭、会话接管、错误拒绝、重连）且 Bridge AVC 拒绝为 0，重跑 B2 回归。依赖：B2。验收：C1。
+- [x] **C1：非管理员本地控制通道（WHP Named Pipe ↔ `AF_VSOCK` `0x5753`）。** 将 `Wsa.Host.Bridge`、`wsa-hostctl` 与 [宿主桥协议](protocol.md) 同步迁移至 WHP 非管理员本地传输（`crosvm` `WSA_VSOCK_HOST_PORTS=22355` 暴露用户态多实例命名管道 `\\.\pipe\<host-guid>\vsock-guest-22355` 并修复上游 Windows `vsock.rs` 3 KiB RX 描述符上限与 `OP_SHUTDOWN`），在**普通用户（Medium Integrity，`S-1-16-8192`）**、0 个 `adb.exe` 进程下跑通全部 **26/26** 控制验收（握手、安装 0.4 s、启动、关闭、会话接管、错误拒绝、重连），SELinux `Enforcing` 且 `wsa_bridge_app` AVC 拒绝为 0，同运行时重跑 B2 回归 PASS（冷启 19.8 s / 暖启 9.9 s）。证据见 [交接记录](status.md#c1whp--2026-12-29--通过)。依赖：B2。验收：C1。
 - [ ] **C2：单应用窗口跨进程零拷贝 WinUI 3 呈现。** 重构 `host/src/wsa-c2-window` 与 `WsaBridge`：
   - 彻底移除来宾 `MediaCodec` H.264 编码器、视频流 `0x5754` socket 和宿主 Media Foundation H.264 MFT；
   - 改由 `crosvm` + `gfxstream` `WsaZeroCopySink` 通过 Win32 共享纹理 NT Handle + 双向 `ID3D11Fence` 时间线信号量直接将独立硬件显示器的 GPU 帧零拷贝同步到 WinUI 3 `SwapChainPanel`；

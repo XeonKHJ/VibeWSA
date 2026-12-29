@@ -4,20 +4,20 @@ Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBrid
 
 ## 传输
 
-- 来宾控制面在 `AF_VSOCK` 端口 **`0x5753`（22355）** 上监听，C2/C3 画面流在端口 **`0x5754`（22356）** 上监听，地址都为 `VMADDR_CID_ANY`。
-- 宿主用 `AF_HYPERV`（`HV_PROTOCOL_RAW`）连接 `(VmId, ServiceId)`。`VmId` 是 Hyper-V VM 的 GUID（`(Get-VM).Id`）；`ServiceId` 由 vsock 端口按 Linux `hv_sock` 规则映射：GUID 的 Data1 为端口号，其余固定为 `facb-11e6-bd58-64006a7986d3`。端口 `0x5753` 对应 **`00005753-facb-11e6-bd58-64006a7986d3`**。
-- 控制连接只携带控制与输入消息。每个窗口的画面使用 `0x5754` 的独立连接，不与控制复用。
-- 不经过网络栈，不依赖 ADB。
+- 来宾控制面在 `AF_VSOCK` 端口 **`0x5753`（22355）** 上监听，地址为 `VMADDR_CID_ANY`。
+- **WHP 非管理员传输（活跃主线）：** 宿主 `crosvm` 进程通过 `--host-guid <GUID>` 与 `WSA_VSOCK_HOST_PORTS=22355` 以当前普通用户令牌（Medium Integrity，拒绝远程客户端）创建多实例命名管道 **`\\.\pipe\<host-guid>\vsock-guest-22355`**，将每条宿主命名管道连接独立桥接到一条 `virtio-vsock` 流至来宾端口 `0x5753`。宿主客户端无需管理员权限即可直连；主机关闭管道时 `crosvm` 向来宾发送 `VIRTIO_VSOCK_OP_SHUTDOWN`（来宾 `read` 返回 0 EOF）；来宾尚未开始监听时 `crosvm` 收到 `VIRTIO_VSOCK_OP_RST` 后关闭管道，宿主在启动等待期间对“连接 + `Hello`”组合重试。
+- **Hyper-V Gen 2 历史传输（只读对照，`milestone/hyperv-gen2-d1-pass`）：** 宿主用管理员令牌经 `AF_HYPERV`（`HV_PROTOCOL_RAW`）连接 `(VmId, ServiceId)`，端口 `0x5753` 对应 **`00005753-facb-11e6-bd58-64006a7986d3`**；历史上 C2/C3 H.264 画面流使用端口 `0x5754`。
+- 控制连接只携带控制与输入消息，不经过网络栈，不依赖 ADB。
 
-实测行为（2026-12-25，Windows 11 宿主 + 本项目 Hyper-V 内核，`tools/vsock-echo.c` 与 Python `socket.AF_HYPERV` 探针）：
+实测行为（历史 Hyper-V Gen 2 `AF_HYPERV` 与现行 WHP 命名管道对比）：
 
-| 情况 | 结果 |
-|---|---|
-| 宿主连接来宾监听端口 | 无需在宿主注册表 `GuestCommunicationServices` 下注册服务 GUID；约 2 ms 建立连接。来宾 `accept` 看到 `peer_cid=2`（`VMADDR_CID_HOST`），本端 CID 为 `VMADDR_CID_ANY` |
-| 来宾端口无人监听 | 不会立即被拒绝，而是等到 `HVSOCKET_CONNECT_TIMEOUT` 后报 `WSAETIMEDOUT (10060)`。宿主轮询时把单次连接超时设为 3 秒并重试 |
-| 宿主关闭连接 | 来宾 `read` 返回 0（EOF） |
-| 来宾关闭连接或来宾进程退出 | 宿主 `recv` 返回 0（EOF） |
-| 非管理员令牌连接 | 立即报 `WSAEACCES (10013)`；宿主侧只有管理员级进程能连接 VM 的 Hyper-V Socket |
+| 情况 | Hyper-V `AF_HYPERV`（历史） | WHP 命名管道 `\\.\pipe\<host-guid>\vsock-guest-22355`（活跃） |
+|---|---|---|
+| 宿主连接来宾监听端口 | 无需注册 `GuestCommunicationServices`；约 2 ms 建连；来宾见 `peer_cid=2` | 普通用户直接连接命名管道；`crosvm` 发起 `OP_REQUEST` 并收到来宾 `OP_RESPONSE` 后建连；来宾见 `peer_cid=2` |
+| 来宾端口无人监听 | 等到 `HVSOCKET_CONNECT_TIMEOUT` 后报 `WSAETIMEDOUT (10060)` | 管道先被 `crosvm` 接受，随后收到来宾 `OP_RST` 立即关闭（宿主在 `Hello` 收到 EOF 并重试） |
+| 宿主关闭连接 | 来宾 `read` 返回 0（EOF） | `crosvm` 发送 `VIRTIO_VSOCK_OP_SHUTDOWN` (`flags=3`)，来宾 `read` 返回 0（EOF） |
+| 来宾关闭连接或进程退出 | 宿主 `recv` 返回 0（EOF） | `crosvm` 关闭该条管道实例，宿主 `Read` 返回 0（EOF）或 `ERROR_BROKEN_PIPE` |
+| 非管理员令牌连接 | 立即报 `WSAEACCES (10013)`（需管理员） | **Medium Integrity（`S-1-16-8192`）正常连接与通信，无需管理员权限** |
 
 ## 帧
 
