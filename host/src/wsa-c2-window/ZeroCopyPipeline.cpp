@@ -236,8 +236,8 @@ ZeroCopyWindowSurface::ZeroCopyWindowSurface(
           std::chrono::steady_clock::now() + std::chrono::seconds(screenshotDelaySeconds))
 {
     DXGI_SWAP_CHAIN_DESC1 desc{};
-    desc.Width = m_swapW;
-    desc.Height = m_swapH;
+    desc.Width = m_swapW.load(std::memory_order_relaxed);
+    desc.Height = m_swapH.load(std::memory_order_relaxed);
     desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     desc.SampleDesc.Count = 1;
     desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
@@ -251,7 +251,7 @@ ZeroCopyWindowSurface::ZeroCopyWindowSurface(
     check_hresult(m_hub.Factory()->CreateSwapChainForComposition(
         m_hub.Device(), &desc, nullptr, sc1.put()));
     m_swapChain = sc1.as<IDXGISwapChain2>();
-    SetSwapChainTransform(m_panel.CompositionScaleX(), m_panel.CompositionScaleY());
+    UpdateCompositionScale();
 
     auto native = m_panel.as<ISwapChainPanelNative>();
     check_hresult(native->SetSwapChain(m_swapChain.get()));
@@ -322,10 +322,32 @@ void ZeroCopyWindowSurface::SetSwapChainTransform(float scaleX, float scaleY)
 
 void ZeroCopyWindowSurface::UpdateCompositionScale()
 {
-    if (m_panel)
+    if (!m_panel || !m_swapChain)
     {
-        SetSwapChainTransform(m_panel.CompositionScaleX(), m_panel.CompositionScaleY());
+        return;
     }
+    const double panelW = m_panel.ActualWidth();
+    const double panelH = m_panel.ActualHeight();
+    if (panelW >= 1.0 && panelH >= 1.0)
+    {
+        m_panelDipW.store(panelW, std::memory_order_release);
+        m_panelDipH.store(panelH, std::memory_order_release);
+    }
+    const uint32_t swapW = m_swapW.load(std::memory_order_acquire);
+    const uint32_t swapH = m_swapH.load(std::memory_order_acquire);
+    if (panelW >= 1.0 && panelH >= 1.0 && swapW >= 64 && swapH >= 64)
+    {
+        // Map (swapW, swapH) swapchain pixels exactly onto (ActualWidth, ActualHeight) DIPs.
+        // When swapW == physicalW && swapH == physicalH this equals 1 / CompositionScale (1:1 physical pixels);
+        // when clamped (e.g. >1920x1080 on 4K), 8px-aligned, or mid-drag, it fills edge-to-edge with 0 black borders.
+        DXGI_MATRIX_3X2_F mat{};
+        mat._11 = static_cast<float>(panelW / static_cast<double>(swapW));
+        mat._22 = static_cast<float>(panelH / static_cast<double>(swapH));
+        std::lock_guard d3dLk(m_hub.D3dContextMutex());
+        check_hresult(m_swapChain->SetMatrixTransform(&mat));
+        return;
+    }
+    SetSwapChainTransform(m_panel.CompositionScaleX(), m_panel.CompositionScaleY());
 }
 
 void ZeroCopyWindowSurface::RunCompositionScaleTest()
@@ -353,10 +375,10 @@ void ZeroCopyWindowSurface::RunCompositionScaleTest()
     }
     catch (...)
     {
-        SetSwapChainTransform(actualScaleX, actualScaleY);
+        UpdateCompositionScale();
         throw;
     }
-    SetSwapChainTransform(actualScaleX, actualScaleY);
+    UpdateCompositionScale();
     std::cout << "composition_scale_test restored=" << actualScaleX << "x" << actualScaleY
               << " result=PASS\n";
 }
@@ -545,17 +567,28 @@ void ZeroCopyWindowSurface::PresentLoop()
 
         try
         {
-            if (surf->width != m_swapW || surf->height != m_swapH)
+            const uint32_t curSwapW = m_swapW.load(std::memory_order_acquire);
+            const uint32_t curSwapH = m_swapH.load(std::memory_order_acquire);
+            if (surf->width != curSwapW || surf->height != curSwapH)
             {
                 std::lock_guard d3dLk(m_hub.D3dContextMutex());
-                m_swapW = surf->width;
-                m_swapH = surf->height;
+                m_swapW.store(surf->width, std::memory_order_release);
+                m_swapH.store(surf->height, std::memory_order_release);
                 check_hresult(m_swapChain->ResizeBuffers(
                     3,
-                    m_swapW,
-                    m_swapH,
+                    surf->width,
+                    surf->height,
                     DXGI_FORMAT_B8G8R8A8_UNORM,
                     0));
+                const double dipW = m_panelDipW.load(std::memory_order_acquire);
+                const double dipH = m_panelDipH.load(std::memory_order_acquire);
+                if (dipW >= 1.0 && dipH >= 1.0 && surf->width >= 64 && surf->height >= 64)
+                {
+                    DXGI_MATRIX_3X2_F mat{};
+                    mat._11 = static_cast<float>(dipW / static_cast<double>(surf->width));
+                    mat._22 = static_cast<float>(dipH / static_cast<double>(surf->height));
+                    check_hresult(m_swapChain->SetMatrixTransform(&mat));
+                }
                 m_dispatcher.TryEnqueue([this] {
                     try
                     {

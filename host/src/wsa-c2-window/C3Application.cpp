@@ -100,6 +100,7 @@ struct WindowRuntime
     std::atomic<bool> remoteOpen{};
     std::atomic<bool> surfaceReady{};
     std::atomic<bool> geometryTransition{};
+    std::atomic<bool> geometryPending{};
     std::atomic<bool> closed{};
     std::atomic<bool> focused{};
     std::atomic<uint64_t> geometryRequestToken{};
@@ -239,11 +240,25 @@ void WindowRuntime::ConfigureEvents()
     appWindow.Changed([this](AppWindow const&, AppWindowChangedEventArgs const& args) {
         if (args.DidSizeChange() || args.DidPresenterChange() || args.DidVisibilityChange())
         {
+            if (surface)
+            {
+                surface->UpdateCompositionScale();
+            }
             RequestGeometry();
         }
     });
     root.SizeChanged([this](IInspectable const&, SizeChangedEventArgs const&) {
+        if (surface)
+        {
+            surface->UpdateCompositionScale();
+        }
         RequestGeometry();
+    });
+    panel.SizeChanged([this](IInspectable const&, SizeChangedEventArgs const&) {
+        if (surface)
+        {
+            surface->UpdateCompositionScale();
+        }
     });
     panel.CompositionScaleChanged([this](IInspectable const&, IInspectable const&) {
         if (surface)
@@ -401,10 +416,14 @@ void WindowRuntime::SendPointer(
     payload.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"pointer"));
     payload.SetNamedValue(L"action", JsonValue::CreateStringValue(phase));
     payload.SetNamedValue(L"pointerId", JsonValue::CreateNumberValue(args.Pointer().PointerId()));
+    const uint32_t curW = width.load(std::memory_order_acquire);
+    const uint32_t curH = height.load(std::memory_order_acquire);
+    const double maxX = std::max(0.0, static_cast<double>(curW) - 1.0);
+    const double maxY = std::max(0.0, static_cast<double>(curH) - 1.0);
     payload.SetNamedValue(L"x", JsonValue::CreateNumberValue(
-        std::clamp(point.Position().X / actualWidth * width.load(), 0.0, static_cast<double>(width.load()))));
+        std::clamp(point.Position().X / actualWidth * curW, 0.0, maxX)));
     payload.SetNamedValue(L"y", JsonValue::CreateNumberValue(
-        std::clamp(point.Position().Y / actualHeight * height.load(), 0.0, static_cast<double>(height.load()))));
+        std::clamp(point.Position().Y / actualHeight * curH, 0.0, maxY)));
     payload.SetNamedValue(L"pressure", JsonValue::CreateNumberValue(point.Properties().Pressure()));
     payload.SetNamedValue(L"button", JsonValue::CreateNumberValue(
         point.Properties().IsLeftButtonPressed() ? 1 : 0));
@@ -667,7 +686,12 @@ void C3Application::QueueControl(std::function<void()> action)
 
 void C3Application::QueueGeometry(WindowRuntime& runtime)
 {
-    if (!runtime.hwnd || runtime.closed.load() || runtime.geometryTransition.load()) return;
+    if (!runtime.hwnd || runtime.closed.load()) return;
+    if (runtime.geometryTransition.load())
+    {
+        runtime.geometryPending.store(true, std::memory_order_release);
+        return;
+    }
     HostOutputSize client{};
     try { client = GetHostOutputSize(runtime.hwnd, false); } catch (...) { return; }
     if (client.width < 64 || client.height < 64) return;
@@ -728,12 +752,37 @@ bool C3Application::ApplyGeometry(
                   << '\n';
         const bool ok =
             runtime.surface && runtime.surface->WaitForSize(actualW, actualH, std::chrono::seconds(20));
+        runtime.queuedGeometryKey.store(0, std::memory_order_release);
         runtime.geometryTransition.store(false, std::memory_order_release);
+        if (runtime.dispatcher)
+        {
+            runtime.dispatcher.TryEnqueue([this, &runtime] {
+                if (runtime.surface && !runtime.closed.load())
+                {
+                    runtime.surface->UpdateCompositionScale();
+                }
+                if (runtime.geometryPending.exchange(false, std::memory_order_acq_rel)
+                    && !runtime.closed.load())
+                {
+                    QueueGeometry(runtime);
+                }
+            });
+        }
         return ok;
     }
     catch (const std::exception& error)
     {
+        runtime.queuedGeometryKey.store(0, std::memory_order_release);
         runtime.geometryTransition.store(false, std::memory_order_release);
+        if (runtime.geometryPending.exchange(false, std::memory_order_acq_rel) && runtime.dispatcher)
+        {
+            runtime.dispatcher.TryEnqueue([this, &runtime] {
+                if (!runtime.closed.load())
+                {
+                    QueueGeometry(runtime);
+                }
+            });
+        }
         m_geometryFailures.fetch_add(1, std::memory_order_relaxed);
         ReportError(runtime, "UpdateGeometry failed: " + std::string(error.what()));
         return false;

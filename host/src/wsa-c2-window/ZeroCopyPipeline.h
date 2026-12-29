@@ -140,8 +140,10 @@ private:
 
     winrt::com_ptr<IDXGISwapChain2> m_swapChain;
     HANDLE m_frameWaitable = nullptr;
-    uint32_t m_swapW = 0;
-    uint32_t m_swapH = 0;
+    std::atomic<uint32_t> m_swapW{0};
+    std::atomic<uint32_t> m_swapH{0};
+    std::atomic<double> m_panelDipW{0.0};
+    std::atomic<double> m_panelDipH{0.0};
 
     std::mutex m_surfMutex;
     std::shared_ptr<SharedSurfaceSet> m_surface;

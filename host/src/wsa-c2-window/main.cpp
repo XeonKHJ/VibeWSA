@@ -112,6 +112,7 @@ struct C2Application : ApplicationT<C2Application>
     std::atomic<uint32_t> m_height{};
     std::atomic<uint32_t> m_densityDpi{};
     std::atomic<bool> m_geometryTransition{};
+    std::atomic<bool> m_geometryPending{};
     std::atomic<uint64_t> m_queuedGeometryKey{};
     std::atomic<uint64_t> m_geometryRequestToken{};
     bool m_geometryEventsArmed{};
@@ -212,11 +213,25 @@ struct C2Application : ApplicationT<C2Application>
         m_appWindow.Changed([this](AppWindow const&, AppWindowChangedEventArgs const& args) {
             if (args.DidSizeChange() || args.DidPresenterChange() || args.DidVisibilityChange())
             {
+                if (m_surface)
+                {
+                    m_surface->UpdateCompositionScale();
+                }
                 RequestGeometry();
             }
         });
         m_root.SizeChanged([this](IInspectable const&, SizeChangedEventArgs const&) {
+            if (m_surface)
+            {
+                m_surface->UpdateCompositionScale();
+            }
             RequestGeometry();
+        });
+        m_panel.SizeChanged([this](IInspectable const&, SizeChangedEventArgs const&) {
+            if (m_surface)
+            {
+                m_surface->UpdateCompositionScale();
+            }
         });
         m_panel.CompositionScaleChanged([this](IInspectable const&, IInspectable const&) {
             try
@@ -328,9 +343,13 @@ struct C2Application : ApplicationT<C2Application>
 
     void QueueGeometry()
     {
-        if (!m_hwnd || m_closing.load(std::memory_order_acquire)
-            || m_geometryTransition.load(std::memory_order_acquire))
+        if (!m_hwnd || m_closing.load(std::memory_order_acquire))
         {
+            return;
+        }
+        if (m_geometryTransition.load(std::memory_order_acquire))
+        {
+            m_geometryPending.store(true, std::memory_order_release);
             return;
         }
         HostOutputSize client{};
@@ -424,12 +443,37 @@ struct C2Application : ApplicationT<C2Application>
             // 3. Wait for gfxstream WsaZeroCopySink to re-attach & present the new native-size texture
             const bool sizePresented =
                 m_surface && m_surface->WaitForSize(actualWidth, actualHeight, std::chrono::seconds(20));
+            m_queuedGeometryKey.store(0, std::memory_order_release);
             m_geometryTransition.store(false, std::memory_order_release);
+            if (m_dispatcher)
+            {
+                m_dispatcher.TryEnqueue([this] {
+                    if (m_surface && !m_closing.load(std::memory_order_acquire))
+                    {
+                        m_surface->UpdateCompositionScale();
+                    }
+                    if (m_geometryPending.exchange(false, std::memory_order_acq_rel)
+                        && !m_closing.load(std::memory_order_acquire))
+                    {
+                        QueueGeometry();
+                    }
+                });
+            }
             return sizePresented;
         }
         catch (const std::exception& error)
         {
+            m_queuedGeometryKey.store(0, std::memory_order_release);
             m_geometryTransition.store(false, std::memory_order_release);
+            if (m_geometryPending.exchange(false, std::memory_order_acq_rel) && m_dispatcher)
+            {
+                m_dispatcher.TryEnqueue([this] {
+                    if (!m_closing.load(std::memory_order_acquire))
+                    {
+                        QueueGeometry();
+                    }
+                });
+            }
             ReportError("UpdateGeometry failed: " + std::string(error.what()));
             return false;
         }
@@ -646,7 +690,23 @@ struct C2Application : ApplicationT<C2Application>
                 down.SetNamedValue(L"y", JsonValue::CreateNumberValue(clickY));
                 down.SetNamedValue(L"button", JsonValue::CreateNumberValue(1));
                 down.SetNamedValue(L"pressure", JsonValue::CreateNumberValue(1.0));
-                m_control->Input(down);
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                for (int attempt = 0;; ++attempt)
+                {
+                    try
+                    {
+                        m_control->Input(down);
+                        break;
+                    }
+                    catch (const std::exception& e)
+                    {
+                        if (attempt >= 5 || std::string_view(e.what()).find("INPUT_REJECTED") == std::string_view::npos)
+                        {
+                            throw;
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                    }
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
                 JsonObject up(down);
                 up.SetNamedValue(L"action", JsonValue::CreateStringValue(L"up"));
@@ -801,10 +861,12 @@ struct C2Application : ApplicationT<C2Application>
         }
         const uint32_t currentWidth = m_width.load(std::memory_order_acquire);
         const uint32_t currentHeight = m_height.load(std::memory_order_acquire);
+        const double maxX = std::max(0.0, static_cast<double>(currentWidth) - 1.0);
+        const double maxY = std::max(0.0, static_cast<double>(currentHeight) - 1.0);
         payload.SetNamedValue(L"x", JsonValue::CreateNumberValue(
-            std::clamp(point.Position().X / width * currentWidth, 0.0, static_cast<double>(currentWidth))));
+            std::clamp(point.Position().X / width * currentWidth, 0.0, maxX)));
         payload.SetNamedValue(L"y", JsonValue::CreateNumberValue(
-            std::clamp(point.Position().Y / height * currentHeight, 0.0, static_cast<double>(currentHeight))));
+            std::clamp(point.Position().Y / height * currentHeight, 0.0, maxY)));
         payload.SetNamedValue(L"pressure", JsonValue::CreateNumberValue(point.Properties().Pressure()));
         payload.SetNamedValue(L"button", JsonValue::CreateNumberValue(
             point.Properties().IsLeftButtonPressed() ? 1 : 0));
