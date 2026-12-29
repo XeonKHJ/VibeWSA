@@ -74,6 +74,8 @@ struct HostOutputSize
 };
 
 HostOutputSize GetHostOutputSize(HWND hwnd, bool log = true);
+uint32_t QueryWindowAndroidDpi(HWND hwnd);
+uint32_t QueryMonitorMaxRefreshHz(HWND hwnd);
 double QueryDwmRefreshHz();
 bool IsMediaFoundationCodecLoaded();
 double QueryProcessWorkingSetMB();

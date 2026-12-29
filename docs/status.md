@@ -1,20 +1,45 @@
 # 交接记录
 
-**状态：WHP + `crosvm` + `virtio-gpu / gfxstream` 跨进程零拷贝 WinUI 3 全路线（PoC 1–4、A3、B1、B2、C1、C2、C3、D1 与终点 E1）已全部通过实机验收（2026-12-29）；A1、A2 基线沿用；历史 Hyper-V Gen 2 A1–D1 里程碑归档于 `milestone/hyperv-gen2-d1-pass`。**
+**状态：WHP + `crosvm` + `virtio-gpu / gfxstream` 跨进程零拷贝 WinUI 3 首版全路线（PoC 1–4、A3、B1、B2、C1、C2、C3、D1、E1）及 v1.1 桌面体验打磨（F1，协议 v1.5）已全部通过实机验收（2026-12-30）；A1、A2 基线沿用；历史 Hyper-V Gen 2 A1–D1 里程碑归档于 `milestone/hyperv-gen2-d1-pass`。**
 
-**下一项：首版 WHP 路线（A1–E1）已全部完成并达成收口。** 后续若扩展音频、剪贴板、文件共享或物理 120 Hz DWM 锁相复验，可在首版基线之上另行立项。
+**下一项：F2（软件体系结构整改与多显卡 `AdapterLuid` 对齐）**，随后按 [实施计划](implementation.md#f-体验打磨架构整改与常驻子系统v11) 推进 F3（常驻 `wsa-daemon` + `virtio-balloon` 空闲内存回收）与 F4（原生多点触控与触控笔）。
 
 | 项目 | 当前记录 |
 |---|---|
 | AOSP 源码 | WSL 的 `~/aosp/src`；`android-17.0.0_r2`；1,086 个项目；约 177 GiB（未手工修改） |
 | 锁定 manifest | [android-17.0.0_r2.lock.xml](../manifests/android-17.0.0_r2.lock.xml)；SHA-256 `b8f54f6ecc2b72bbff2cc0a1295c6fd3763ea64aa267d46ffb926f32aaf09fee` |
 | Cuttlefish 对照 | `aosp_cf_x86_64_only_phone-cp4a-userdebug`；平台 17；Build ID `CP4A.261205.010`；安全补丁 `2026-12-05` |
-| WSL 2 构建环境 | Ubuntu 26.04 LTS x86_64；WSL 30 GiB RAM / 20 GiB swap；源码和输出均在 ext4；必需工具检查通过 |
-| Windows WHP 宿主 | Windows 11 x64；`HypervisorPlatform=Enabled`（`WHvGetCapability(HypervisorPresent)=1`）；GPU `Intel(R) Arc(TM) 140V GPU (16GB)` 驱动 `32.0.101.8991` / Vulkan `1.4.356`；Rust `1.88.0`、LLVM `23.1.7`（`clang-cl`）、VS 18 Community（MSVC `14.51.36231`）、Vulkan SDK `1.4.370.0`、Windows SDK `10.0.28000.0`、.NET 10 |
+| WSL 2 构建环境 | Ubuntu 26.04 LTS x86_64；WSL 30 GiB RAM / 20 GiB swap；源码和输出均在 ext4；必需工具检查通过（已清理旧 Gen 2 内核与无用产品输出释放 ~30 GiB） |
+| Windows WHP 宿主 | Windows 11 x64；`HypervisorPlatform=Enabled`（`WHvGetCapability(HypervisorPresent)=1`）；GPU `Intel(R) Arc(TM) 140V GPU (16GB)` 驱动 `32.0.101.8991` / Vulkan `1.4.356`；活动显示器 `DELL S3225QC`（`3840×2160`，支持 `120 Hz` 且启用 Windows 11 DRR 动态刷新率）；Rust `1.88.0`、LLVM `23.1.7`（`clang-cl`）、VS 18 Community（MSVC `14.51.36231`）、Vulkan SDK `1.4.370.0`、Windows SDK `10.0.28000.0`、.NET 10 |
+| WHP 运行时（F1） | `%LOCALAPPDATA%\WsaWhp\runtime\`：`crosvm.exe`（`9,287,168 B`，SHA-256 `55c4519427a2234a6ee048ee40144d664eead1b853ca750a4dde64ff90435709`）、`gfxstream_backend.dll`（`312cdd90c29726d6...`）、`libslirp-0.dll`（`af8f2ed82fa4d3bd...`） |
 | WHP PoC 1–4 实测 | **全部通过（2026-12-29，普通用户 Medium Integrity）**：冷启动 109.1 s / 暖启动 12.5–16.1 s、SELinux `Enforcing`、真实 Intel Arc 140V Vulkan 1.4 / ANGLE GLES 3.2（零 SwiftShader）、跨进程零拷贝 WinUI 3（60 Hz `60.09 fps / P50 0.36 ms`；120 Hz **`118.51 fps / P50 0.33 ms / P95 0.46 ms`**，零 H.264、零 CPU 拷贝、零 TDR）、`libslirp` HTTP 200/301、非管理员 `AF_VSOCK` / `virtio-console` Named Pipe |
 | 历史 Gen 2 基线 | Git 标签 `milestone/hyperv-gen2-d1-pass`（`a6848e2`）：Gen 2 H.264 C2 `30.9 fps / P95 27.194 ms`，C3 双窗 `29.1–31.0 fps / P95 10.6–45.5 ms`，D1 `user` 无 ADB PASS |
-| 验收进度（WHP 路线） | **A1、A2、WHP PoC 1–4、A3、B1、B2、C1、C2、C3、D1、E1 全部通过（首版收口）** |
-| 已知未验证边界 | 1) 验收机当前仅单活动显示器且工作在 `3840×2160@60Hz`（DWM `60.00 Hz`），因此 60 Hz 为真实 DWM 60 Hz 锁相，120 Hz 为来宾 120 Hz VSync 到宿主 Flip-Discard 跨进程零拷贝全速吞吐（`120.000–120.001 fps`），物理 120 Hz DWM 锁相与真实跨多 DPI 显示器拖动保持“未验证”；2) D1 使用仓库外自有校验密钥生成 `dev-keys` raw 构建，正式对外发布须替换为受保护外部密钥签名产生 `release-keys`。 |
+| 验收进度（WHP 路线） | **A1、A2、WHP PoC 1–4、A3、B1、B2、C1、C2、C3、D1、E1、F1 全部通过** |
+| 已知未验证边界 | 1) 活动显示器 `DELL S3225QC`（`3840×2160`、最大 `120 Hz`）开启了 Windows 11 DRR（动态刷新率），空闲测量时 `DwmGetCompositionTimingInfo` 报告 `60.00 Hz`（脚本未调用 `SetDisplayConfig` 强改刷新率），因此 120 Hz 实测仍为来宾 120 Hz VSync 到宿主 Flip-Discard 全速零拷贝吞吐（`119.690–120.001 fps`），固定非 DRR 物理 120 Hz DWM 锁相与真实跨多 DPI 显示器拖动保持“未验证”；2) D1 使用仓库外自有校验密钥生成 `dev-keys` raw 构建，正式对外发布须替换为受保护外部密钥签名产生 `release-keys`；3) 当前仅在 Intel Arc 140V 实机验收，NVIDIA/AMD 单双卡兼容性待 F2 补齐 `AdapterLuid` 对齐后实机验证。 |
+
+### F1（WHP） — 2026-12-30 — 通过
+
+- **环境与构建：**
+  - **[Windows 原生]** `tools\whp\build-whp-runtime.ps1 -SkipGfxstream` 重建 `crosvm.exe`（`9,287,168 B`，SHA-256 `55c4519427a2234a6ee048ee40144d664eead1b853ca750a4dde64ff90435709`），启用 Windows 4K UHD 软上限（`3840×2160`）并在 `edid.rs` 修复 `3840×2160@120Hz`（`1166.88 MHz`）超出 16-bit 基础 DTD 时钟上限的溢出（改发 VESA Dummy Descriptor `0x10` 并转由 24-bit DisplayID Type I 时序块承载）；同时升级 `build-whp-runtime.ps1` 自动探测 VS 内置与独立 LLVM；
+  - **[Windows 原生]** `dotnet build host\src\wsa-hostctl\wsa-hostctl.csproj -c Release`（协议 v1.5）与 MSBuild `host\src\wsa-c2-window\wsa-c2-window.vcxproj`（x64 Release）零警告构建通过；
+  - **[WSL]** `aosp_whp_x86_64-cp4a-userdebug` 完整构建并打包至 `%LOCALAPPDATA%\WsaWhp\images\c2`（含 `WsaBridge` v0.5.0 / 协议 v1.5 / 无界面 `WsaImeService` 与补齐 Android 17 `OnBackInvokedCallback` 的 `WsaDexProbe`；`os.img` SHA-256 `91cabce84447dac7...`），`tools/verify-aosp-tree.sh` 全部 PASS。
+- **关键试错与修复：**
+  1. **WinUI 3 无 `App.xaml` 承载 `TextBox` 抛出 `0xC000027B`（`E_FAIL`）**：新增隐藏 `TextBox` 后首次 `m_window.Activate()` 在 `Microsoft.UI.Xaml.dll` 崩退。根因是纯代码 `ApplicationT<App>` 未实现 `IXamlMetadataProvider` 且未合并 `XamlControlsResources`。补齐 `XamlControlsXamlMetaDataProvider::Initialize()` + `Resources().MergedDictionaries().Append(XamlControlsResources())` 后 `C2Application` 与 `C3Application` 均一次稳定运行；
+  2. **Android 17 Predictive Back 拦截 `KEYCODE_BACK`**：`WsaDexProbe` 原只覆写 `onKeyDown`，在 Android 17 上发送 `KEYCODE_BACK` 会直接被系统 Predictive Back 结束 Activity，导致后续 4K 画面无前景层。为 `WsaDexProbe` 在 `keep_open_on_back=true` 时注册 `OnBackInvokedCallback` 后，`F1_BACK_OK` 与后续 2K/4K/恢复全链路一次通过。
+- **实际命令与结果（全部为 Windows 普通用户 Medium Integrity `S-1-16-8192`、0 个 `adb.exe`）：**
+  - **F1 专项验收**：`powershell -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-f1.ps1 -SkipBuild` → 退出码 0，`result=PASS`（总耗时 `7.7 s`，`boot_sec=28.2`）：
+    - `protocol=1.5`、`guest_default_ime=org.wsa.bridge/.WsaImeService`、`auto_android_dpi=240`、`auto_max_refresh_hz=120`（`DELL S3225QC` DRR 空闲 `dwm_refresh_hz=60.00` 下安全识别最大 `120 Hz`）；
+    - `guest_scroll_ok=PASS`（`F1_SCROLL_OK displayId=2 vScroll=-3.0/2.0`）、`guest_back_ok=PASS`（`F1_BACK_OK displayId=2`）、`guest_chinese_ime_text_ok=PASS`（`C2_TEXT=你好WSA世界2026`，无软键盘弹窗）；
+    - `guest_2k_geometry_ok=PASS`（`2560×1440@120Hz` 零拷贝 `gen=3`）、`guest_4k_geometry_ok=PASS`（原生 4K UHD `3840×2160@120Hz` 零拷贝 `gen=4`，证明 24-bit DisplayID EDID 生效）、`screenshot_4k=PASS`（`f1-native-4k.png`，`8,294,400 / 8,294,400` 非黑像素，目检确认清晰呈现 `你好WSA世界2026` 与 `size=3840x2160px densityDpi=480`）、`native_restore=PASS`（恢复 `960×720`）；
+    - `vram_start_mb=10.8` → `vram_4k_peak_mb=206.3` → `vram_end_mb=17.8`、`zero_copy_nt_handle=true`、`cpu_pixel_copy_bytes=0`、`mf_codec_loaded=false`、`pe_mf_codec_imports=0`、`device_removed_hr=0x0`、`guest_remaining_secondary_displays=0`、`guest_getenforce=Enforcing`、`wsa_bridge_avc_denials=0`、`shutdown_rc=0`。
+  - **C1 协议 v1.5 回归（必跑）**：`tools\probe-whp-c1.ps1 -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f1-c1-reg"` → **`checks_passed=26/26`、`result=PASS`**，`server=org.wsa.bridge/0.5.0`、`unsupported_version_reply` 报告 `{"major":1,"minor":5}`、`guest_getenforce=Enforcing`、`wsa_bridge_avc_denials=0`。
+  - **C2 单窗回归**：`tools\probe-whp-c2.ps1 -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f1-c2-reg"` → **`result=PASS`**（`31.603 fps`、0 丢帧、P50 `0.41 ms` / P95 `0.60 ms`、`non_black=777600/777600`、`cpu_pixel_copy_bytes=0`、0 AVC）。
+  - **C3 双窗回归（含真实 4K 最大化与无边框全屏）**：`tools\probe-whp-c3.ps1 -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f1-c3-reg"` → **`result=PASS`**（实测最大化 `3840×2054` 与全屏 **`3840×2160`** 零拷贝均 PASS；双窗稳态 `w1_fps=56.79` / `w2_fps=56.79`、P95 `0.46 / 0.37 ms`、0 丢帧、输入零串窗、`vram_end_mb=13.9`、0 AVC）。
+  - **E1 60/120 Hz 3D 复测（活动 `DELL S3225QC` DRR 屏）**：`tools\probe-whp-e1.ps1 -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f1-e1-120hz"` → **`result=PASS`**（60 Hz `59.988 fps` / P95 `0.54 ms` / 0 丢帧；120 Hz `119.690 fps` / P95 `0.39 ms` / 0 丢帧；6 轮双窗 3D 显存 `39.2 -> 43.5 -> 13.8 MB` 无泄漏、`device_removed_hr=0x0`、`mf_codec_loaded=false`、0 AVC；注：DRR 启用下空闲观测 `dwm_refresh_hz=60.00`，未强改显示配置）。
+- **证据位置（不提交仓库）：**
+  - `%LOCALAPPDATA%\WsaWhp\logs\f1\`：`f1-summary.txt`、`f1-native-4k.png`、`window-f1.stdout.log`、`guest_logcat.txt`；
+  - `%LOCALAPPDATA%\WsaWhp\logs\{f1-c1-reg,f1-c2-reg,f1-c3-reg,f1-e1-120hz}\`：四套回归摘要与日志。
+- **下一步：** F2 — 抽取 `host/core/` 并合并 `main.cpp` 与 `C3Application.cpp`、补齐跨显卡 `AdapterLuid` 对齐、清理已归档旧 Hyper-V Gen 2 遗留并规范化 `.patch` 补丁集、拆分 `BridgeSession.java` 与分离高频异步输入流。
 
 ### E1（WHP） — 2026-12-29 — 通过
 

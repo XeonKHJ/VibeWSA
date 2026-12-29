@@ -16,8 +16,10 @@ import android.text.InputType;
 import android.text.TextWatcher;
 import android.util.DisplayMetrics;
 import android.util.Log;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.ViewGroup;
+import android.window.OnBackInvokedDispatcher;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -54,6 +56,7 @@ public class MainActivity extends Activity {
     private int releaseRun;
     private boolean networkExpected;
     private Boolean networkPassed;
+    private boolean keepOpenOnBack;
     private final Runnable animate =
             new Runnable() {
                 @Override
@@ -74,6 +77,23 @@ public class MainActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         int padding = (int) (16 * getResources().getDisplayMetrics().density);
         root.setPadding(padding, padding, padding, padding);
+        root.setOnGenericMotionListener(
+                (view, event) -> {
+                    if (event.getActionMasked() == MotionEvent.ACTION_SCROLL) {
+                        float vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL);
+                        float hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL);
+                        Log.i(
+                                TAG,
+                                "F1_SCROLL_OK displayId="
+                                        + getDisplay().getDisplayId()
+                                        + " vScroll="
+                                        + vScroll
+                                        + " hScroll="
+                                        + hScroll);
+                        return true;
+                    }
+                    return false;
+                });
 
         pointerTarget = new Button(this);
         pointerTarget.setText("C2 pointer target");
@@ -161,7 +181,30 @@ public class MainActivity extends Activity {
             networkPassed = false;
             testNetwork(networkUrl);
         }
+        keepOpenOnBack =
+                "true".equalsIgnoreCase(getIntent().getStringExtra("keep_open_on_back"));
+        if (keepOpenOnBack) {
+            getOnBackInvokedDispatcher()
+                    .registerOnBackInvokedCallback(
+                            OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                            () ->
+                                    Log.i(
+                                            TAG,
+                                            "F1_BACK_OK displayId="
+                                                    + getDisplay().getDisplayId()));
+        }
         updateReleaseMarker();
+    }
+
+    @Override
+    public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            Log.i(TAG, "F1_BACK_OK displayId=" + getDisplay().getDisplayId());
+            if (keepOpenOnBack) {
+                return true;
+            }
+        }
+        return super.onKeyDown(keyCode, event);
     }
 
     @Override

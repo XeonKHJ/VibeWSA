@@ -32,6 +32,7 @@ final class BridgeSession implements Runnable {
         final int taskId;
         final int displayId;
         final int targetUid;
+        final String packageName;
         final HardwareDisplayWindow displayWindow;
         final InputInjector.State inputState = new InputInjector.State();
         int width;
@@ -40,8 +41,9 @@ final class BridgeSession implements Runnable {
         int geometryVersion = 1;
         boolean focused;
 
-        WindowRecord(AppOperations.LaunchResult result,
+        WindowRecord(String packageName, AppOperations.LaunchResult result,
                 HardwareDisplayWindow.DisplaySpec displaySpec) {
+            this.packageName = packageName;
             taskId = result.taskId;
             displayId = result.displayId;
             targetUid = result.targetUid;
@@ -322,7 +324,7 @@ final class BridgeSession implements Runnable {
                             + " is already bound to window " + entry.getKey(), false);
                 }
             }
-            windows.put(windowId, new WindowRecord(result, displaySpec));
+            windows.put(windowId, new WindowRecord(packageName, result, displaySpec));
         }
         Log.i(TAG, label() + " window " + windowId + " -> task " + result.taskId + " display "
                 + result.displayId + " (" + result.component + ")");
@@ -505,6 +507,10 @@ final class BridgeSession implements Runnable {
         if (request.has("coalesced") && !(request.opt("coalesced") instanceof Boolean)) {
             throw BridgeError.badRequest("coalesced must be a boolean");
         }
+        String kind = request.optString("kind", "");
+        if (("scroll".equals(kind) || "text".equals(kind)) && protocolMinor < 5) {
+            throw BridgeError.badRequest("input kind " + kind + " requires protocol minor 5");
+        }
         int windowId = boundWindow(request);
         WindowRecord record;
         synchronized (windows) {
@@ -535,6 +541,7 @@ final class BridgeSession implements Runnable {
                         request,
                         record.displayId,
                         record.targetUid,
+                        record.packageName,
                         record.width,
                         record.height,
                         record.inputState,

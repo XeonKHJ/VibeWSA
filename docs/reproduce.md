@@ -358,6 +358,49 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass `
 - 6 轮双窗并发 3D 高频 resize（`896×640 / 640×896 / 1024×768 / 720×1080`）+ 关闭/重开压测（门控 `vram_no_leak=PASS`、`device_removed_hr=0x0`、`mf_codec_loaded=false`、`cpu_pixel_copy_bytes=0`）；
 - 运行结束自动清理临时稀疏工作盘，摘要与 3D 截图保存至 `%LOCALAPPDATA%\WsaWhp\logs\{e1-userdebug,e1-release}\`。
 
+## 4.12 F1（WHP）：原生 4K UHD、自动 DPI/高刷与桌面键鼠/中文输入法（协议 v1.5）
+
+1. **[Windows 原生]** 重新应用 WHP 宿主补丁并增量构建 `crosvm.exe`（`build-whp-runtime.ps1` 自动探测 VS 内置 `VC\Tools\Llvm\x64\bin` 或独立 `C:\Program Files\LLVM\bin` 中同时具备 `clang-cl.exe` 与 `libclang.dll` 的路径）：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File tools\whp\build-whp-runtime.ps1 -SkipGfxstream
+dotnet build host\src\wsa-hostctl\wsa-hostctl.csproj -c Release
+```
+
+2. **[WSL]** 暂存包含 `WsaBridge` v0.5.0（协议 v1.5 + 无界面 `WsaImeService`）与 `WsaDexProbe` 的 overlay，校树并构建打包 `aosp_whp_x86_64-cp4a-userdebug`：
+
+```bash
+export AOSP_SOURCE_ROOT=~/aosp/src
+bash "$WSA_REPO/tools/stage-aosp-overlays.sh"
+bash "$WSA_REPO/tools/verify-aosp-tree.sh"
+
+cd ~/aosp/src
+source build/envsetup.sh
+lunch aosp_whp_x86_64-cp4a-userdebug
+export GOMEMLIMIT=10GiB GOGC=50
+m -j8 WsaBridge WsaDexProbe droid
+OUTPUT_DIRECTORY=/mnt/c/Users/<you>/AppData/Local/WsaWhp/images/c2 \
+  WSA_PACKAGE_OVERWRITE=1 bash "$WSA_REPO/tools/package-whp-aosp.sh"
+```
+
+3. **[Windows 普通用户 Medium Integrity，0 ADB]** 关闭 WSL 后执行 F1 专项验收（自动编译 `wsa-c2-window.exe` 并校验原生 4K `3840×2160@120Hz` 零拷贝与截图、2K `2560×1440`、`--density auto`、`--fps auto`、滚轮 `scroll`、`KEYCODE_BACK`、无弹窗 `WsaImeService` 中文直传与 SELinux 0 AVC），并重跑协议 v1.5 必跑的 C1（26/26）及 C2/C3/E1 回归：
+
+```powershell
+wsl --shutdown
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-f1.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-c1.ps1 `
+  -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f1-c1-reg"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-c2.ps1 `
+  -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f1-c2-reg"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-c3.ps1 `
+  -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f1-c3-reg"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-e1.ps1 `
+  -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f1-e1-120hz"
+```
+
+预期 `%LOCALAPPDATA%\WsaWhp\logs\f1\f1-summary.txt` 输出 `result=PASS`、`protocol=1.5`、`guest_default_ime=org.wsa.bridge/.WsaImeService`、`guest_scroll_ok=PASS`、`guest_back_ok=PASS`、`guest_chinese_ime_text_ok=PASS`、`guest_4k_geometry_ok=PASS`、`screenshot_pixels=8294400/8294400`、`wsa_bridge_avc_denials=0`；且 C1（`26/26`）、C2、C3（含 4K 最大化/全屏）与 E1 回归全部 `result=PASS`。
+
 ## 5. B1：Hyper-V UEFI 到早期用户空间
 
 需要 A2 生成的 `out/host/linux-x86/bin/extract-ikconfig`，以及 Windows 自带的 `C:\Program Files\WSL\tools\kernel`。

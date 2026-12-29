@@ -1,4 +1,4 @@
-# 宿主桥协议 v1.4
+# 宿主桥协议 v1.5
 
 Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBridge](../aosp-overlays/wsa-bridge/README.md)，宿主 [Wsa.Host.Bridge](../host/README.md)。本文是两端的共同规范；改协议时两端与本文同一提交更新。
 
@@ -39,16 +39,16 @@ Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBrid
 
 | type | 名称 | 方向 | 负载 | 成功响应负载 |
 |---|---|---|---|---|
-| `0x0001` | `Hello` | 宿主→来宾 | `{"major":1,"minor":N,"client":"..."}` | `{"major":1,"minor":min(N,4),"server":"...","sessionId":"<16 hex>","maxJson":65536,"maxData":1048576,"sdk":37,"fingerprint":"...","buildType":"user|userdebug","buildTags":"dev-keys|release-keys|test-keys","secure":true,"debuggable":false,"selinuxEnforced":true,"adbTcpPort":-1}` |
+| `0x0001` | `Hello` | 宿主→来宾 | `{"major":1,"minor":N,"client":"..."}` | `{"major":1,"minor":min(N,5),"server":"...","sessionId":"<16 hex>","maxJson":65536,"maxData":1048576,"sdk":37,"fingerprint":"...","buildType":"user|userdebug","buildTags":"dev-keys|release-keys|test-keys","secure":true,"debuggable":false,"selinuxEnforced":true,"adbTcpPort":-1}` |
 | `0x0002` | `Ping` | 宿主→来宾 | 空 | `{}` |
 | `0x0010` | `InstallBegin` | 宿主→来宾 | `{"packageName":"...","size":N,"sha256":"<64 hex>"}` | `{}` |
 | `0x0011` | `InstallData` | 宿主→来宾 | APK 字节片段 | 无（出错时回 `Error`） |
 | `0x0012` | `InstallCommit` | 宿主→来宾 | `{}` | `{"packageName":"...","versionCode":N}` |
-| `0x0020` | `OpenApp` | 宿主→来宾 | C1：`{"windowId":W,"packageName":"...","activity":"可选"}`；可选 `stringExtras` 最多 8 项；v1.4 WHP 零拷贝窗口：再加 `scanoutId`（1..15）、`width`、`height`、`densityDpi` 与可选 `fps`（1..240） | C1：原响应（`displayId=0`）；v1.4 零拷贝窗口：再含 `scanoutId`、`width`、`height`、`densityDpi`、`fps`、`geometryVersion`、`zeroCopy:true`（`displayId!=0`） |
+| `0x0020` | `OpenApp` | 宿主→来宾 | C1：`{"windowId":W,"packageName":"...","activity":"可选"}`；可选 `stringExtras` 最多 8 项；v1.4/v1.5 WHP 零拷贝窗口：再加 `scanoutId`（1..15）、`width`、`height`（最高 4K `3840×2160`，总像素 ≤ 8,847,360）、`densityDpi` 与可选 `fps`（1..240） | C1：原响应（`displayId=0`）；v1.4/v1.5 零拷贝窗口：再含 `scanoutId`、`width`、`height`、`densityDpi`、`fps`、`geometryVersion`、`zeroCopy:true`（`displayId!=0`） |
 | `0x0021` | `CloseWindow` | 宿主→来宾 | `{"windowId":W}` | `{"windowId":W,"taskRemoved":true,"streamClosed":false,"displayReleased":bool}` |
-| `0x0022` | `UpdateGeometry` | 宿主→来宾 | v1.4：`{"windowId":W,"width":X,"height":Y,"densityDpi":D,"expectedGeometryVersion":G}` | `{"windowId":W,"width":X,"height":Y,"densityDpi":D,"displayId":N,"geometryVersion":G2,"streamReset":false}` |
+| `0x0022` | `UpdateGeometry` | 宿主→来宾 | v1.4/v1.5：`{"windowId":W,"width":X,"height":Y,"densityDpi":D,"expectedGeometryVersion":G}` | `{"windowId":W,"width":X,"height":Y,"densityDpi":D,"displayId":N,"geometryVersion":G2,"streamReset":false}` |
 | `0x0023` | `SetFocus` | 宿主→来宾 | `{"windowId":W,"focused":true}` | `{"windowId":W,"focused":true}` |
-| `0x0024` | `Input` | 宿主→来宾 | `{"windowId":W,"geometryVersion":G,"kind":"pointer|key",...}`；合并后的 pointer `move` 可加 `coalesced:true` | `{"windowId":W,"accepted":true,"kind":"..."}` |
+| `0x0024` | `Input` | 宿主→来宾 | `{"windowId":W,"geometryVersion":G,"kind":"pointer|scroll|key|text",...}`；合并后的 pointer `move` 可加 `coalesced:true`；v1.5 新增 `scroll`（`x`,`y`,`vScroll`,`hScroll`）与 `text`（UTF-8 `text` 1..4096 字符） | `{"windowId":W,"accepted":true,"kind":"..."}` |
 | `0x8000 \| type` | 响应 | 来宾→宿主 | 见上 | |
 | `0xFFFF` | `Error` | 来宾→宿主 | `{"code":"...","message":"...","fatal":bool}` | |
 
@@ -101,6 +101,13 @@ WHP 路线彻底移除来宾 `MediaCodec` H.264 编码器、私有 `VirtualDispl
 2. **原地动态几何变更：** 宿主窗口缩放/最大化/全屏时，先经 `WSA_DISPLAY_CTRL_PIPE` 发送 `{"cmd":"resize","scanout_id":S,"width":W,"height":H,"dpi":D,"refresh_rate":FPS}` 触发 `virtio-gpu` DRM 热插拔与 `ranchu HWC3` 原地 `updateParameters`（保留 `displayId` 与 Android `Task`），再向 `WsaBridge` 发送 `UpdateGeometry`。`WsaBridge` 等待 `DisplayManager.getDisplay(displayId)` 的真实尺寸同步为 `W x H`、更新 `densityDpi`、递增 `geometryVersion` 并返回 `streamReset: false`。`gfxstream` `WsaZeroCopySink` 在下一帧自动以新尺寸重附着 3 槽共享 D3D11 NT Handle 纹理环与双时间线 Fence，无需重建任何连接。
 3. **关闭回收：** 宿主先调用 `CloseWindow` 让来宾移除 `Task` 并清除强制 DPI 覆写，再经 `WSA_DISPLAY_CTRL_PIPE` 发送 `{"cmd":"remove","scanout_id":S}` 触发 `crosvm` 移除硬件 scanout 并回调 `gfxstream_wsa_remove_scanout(S)` 释放该窗口全部 Vulkan/D3D11 共享显存。
 4. **C1 兼容：** 未指定 `scanoutId` 与几何的 `OpenApp` 保持 C1 行为在默认显示器（`displayId = 0`）启动。
+
+### v1.5 原生 4K 显示上限与桌面输入扩展（滚轮 / IME UTF-8 文本直传）
+
+1. **原生 4K 像素上限：** `OpenApp` 与 `UpdateGeometry` 的单窗口总像素上限从 4,194,304 提升至 **8,847,360**（`4096×2160`，覆盖完整 4K UHD `3840×2160 = 8,294,400`），与 `crosvm` 4K UHD 软上限及 24-bit DisplayID Type I EDID 时序对齐。
+2. **鼠标滚轮输入（`kind: "scroll"`）：** `{"windowId":W,"geometryVersion":G,"kind":"scroll","x":X,"y":Y,"vScroll":V,"hScroll":H,"metaState":M}`，其中 `x/y` 在 `0..width`/`0..height` 内，`vScroll`/`hScroll` 为有限浮点数（`-100..100`，至少一项非 0，正值向上/右，与 Android `MotionEvent.AXIS_VSCROLL`/`AXIS_HSCROLL` 同号）。来宾以 `InputDevice.SOURCE_MOUSE`、`MotionEvent.ACTION_SCROLL` 精准路由至该窗口的 `displayId` 与目标应用 UID。
+3. **UTF-8 / 中文 IME 文本直传（`kind: "text"`）：** `{"windowId":W,"geometryVersion":G,"kind":"text","text":"..."}`（UTF-8 字符串，长度 `1..4096`）。来宾内置无弹窗输入法服务 `org.wsa.bridge/.WsaImeService`（`onEvaluateInputViewShown() == false`），核验当前活动 `EditorInfo.packageName` 属于目标窗口包名后调用 `InputConnection.commitText(text, 1)`，支持中文、日韩文、符号与 Emoji 直传到 `EditText` / `WebView` / Jetpack Compose；无活动文本输入框时，ASCII 文本自动回退到 `KeyCharacterMap.VIRTUAL_KEYBOARD` 按键注入，非 ASCII 返回非致命 `INPUT_REJECTED`。
+4. **返回键与侧键：** 宿主可将鼠标右键、鼠标侧键 `XButton1`、`Alt+Left` 或 `BrowserBack` 映射为标准 `kind: "key"` 的 `KEYCODE_BACK`（`keyCode=4`）注入当前聚焦窗口。
 
 ### v1.3 发行观察扩展
 

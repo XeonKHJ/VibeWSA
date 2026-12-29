@@ -8,9 +8,9 @@ using winrt::Windows::Data::Json::JsonValue;
 DisplaySize FitDisplaySize(int32_t width, int32_t height)
 {
     constexpr uint32_t minimum = 64;
-    // Match crosvm Windows WinDisplayMode soft limits (1920x1080) and gfxstream 8-pixel width alignment.
-    constexpr uint32_t maximumWidth = 1920;
-    constexpr uint32_t maximumHeight = 1080;
+    // Match crosvm Windows 4K UHD WinDisplayMode limits (3840x2160) and gfxstream 8-pixel width alignment.
+    constexpr uint32_t maximumWidth = 3840;
+    constexpr uint32_t maximumHeight = 2160;
     width = std::max<int32_t>(width, static_cast<int32_t>(minimum));
     height = std::max<int32_t>(height, static_cast<int32_t>(minimum));
     const double scale = std::min({
@@ -566,19 +566,22 @@ std::unique_ptr<ControlClient> ControlClient::ConnectAndHelloWithRetry(
 
 std::string ControlClient::Hello(uint32_t requiredMinor)
 {
+    const uint32_t advertisedMinor = std::max(requiredMinor, 5u);
     JsonObject payload;
     payload.SetNamedValue(L"major", JsonValue::CreateNumberValue(1));
-    payload.SetNamedValue(L"minor", JsonValue::CreateNumberValue(requiredMinor));
+    payload.SetNamedValue(L"minor", JsonValue::CreateNumberValue(advertisedMinor));
     payload.SetNamedValue(L"client", JsonValue::CreateStringValue(L"wsa-c2-window-whp"));
     const auto response = Request(kHello, payload);
+    const uint32_t negotiatedMinor = static_cast<uint32_t>(response.GetNamedNumber(L"minor"));
     if (static_cast<uint32_t>(response.GetNamedNumber(L"major")) != 1 ||
-        static_cast<uint32_t>(response.GetNamedNumber(L"minor")) < requiredMinor)
+        negotiatedMinor < requiredMinor)
     {
         throw std::runtime_error(
             "guest negotiated protocol 1." +
-            std::to_string(static_cast<uint32_t>(response.GetNamedNumber(L"minor"))) +
+            std::to_string(negotiatedMinor) +
             ", but this client requires 1." + std::to_string(requiredMinor));
     }
+    m_negotiatedMinor = negotiatedMinor;
     m_sessionId = ToUtf8(response.GetNamedString(L"sessionId").c_str());
     if (m_sessionId.size() != 16)
     {

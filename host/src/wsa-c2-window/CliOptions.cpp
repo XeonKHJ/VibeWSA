@@ -144,11 +144,27 @@ CliOptions ParseCliOptions(int argc, wchar_t** argv)
         }
         else if (option == L"--density")
         {
-            result.densityDpi = ParseUInt(option, ConsumeValue(index, argc, argv, option), 72);
+            const auto val = ConsumeValue(index, argc, argv, option);
+            if (val == L"auto")
+            {
+                result.autoDensity = true;
+            }
+            else
+            {
+                result.densityDpi = ParseUInt(option, val, 72);
+            }
         }
         else if (option == L"--fps")
         {
-            result.fps = ParseUInt(option, ConsumeValue(index, argc, argv, option), 1);
+            const auto val = ConsumeValue(index, argc, argv, option);
+            if (val == L"auto")
+            {
+                result.autoFps = true;
+            }
+            else
+            {
+                result.fps = ParseUInt(option, val, 1);
+            }
         }
         else if (option == L"--second-width")
         {
@@ -174,6 +190,10 @@ CliOptions ParseCliOptions(int argc, wchar_t** argv)
         else if (option == L"--c3-acceptance")
         {
             result.c3Acceptance = true;
+        }
+        else if (option == L"--f1-acceptance")
+        {
+            result.f1Acceptance = true;
         }
         else if (option == L"--static-app")
         {
@@ -250,15 +270,16 @@ CliOptions ParseCliOptions(int argc, wchar_t** argv)
             throw std::invalid_argument("--apk must name a regular file unless --skip-install is set");
         }
     }
-    if (result.acceptance && result.c3Acceptance)
+    if ((result.acceptance && result.c3Acceptance)
+        || (result.f1Acceptance && (result.acceptance || result.c3Acceptance)))
     {
-        throw std::invalid_argument("--acceptance and --c3-acceptance are mutually exclusive");
+        throw std::invalid_argument("--acceptance, --c3-acceptance and --f1-acceptance are mutually exclusive");
     }
     if (result.c3Acceptance && result.secondActivity.empty())
     {
         result.secondActivity = ".LockedActivity";
     }
-    if (result.acceptance && result.screenshotPath.empty())
+    if ((result.acceptance || result.f1Acceptance) && result.screenshotPath.empty())
     {
         throw std::invalid_argument("--screenshot is required in acceptance mode");
     }
@@ -287,11 +308,12 @@ void PrintUsage()
         "  --extra KEY=VALUE          additional launch string extra (repeatable)\n"
         "  --second-activity NAME     open a second independent Android window (C3)\n"
         "  --width N --height N       guest hardware display pixels (default 720x1080)\n"
-        "  --density N                density DPI (default 320)\n"
-        "  --fps N                    guest hardware display refresh rate (1..240, default 60)\n"
+        "  --density N|auto           density DPI (default 320; 'auto' follows Windows monitor DPI)\n"
+        "  --fps N|auto               guest display refresh rate (1..240 or 'auto' max monitor Hz)\n"
         "  --second-width/height/density/fps N  second C3 window display parameters\n"
         "  --acceptance               run C2 zero-copy single-window acceptance\n"
         "  --c3-acceptance            run C3 dual-window geometry/lifecycle acceptance\n"
+        "  --f1-acceptance            run F1 native 4K + wheel scroll + Back + Chinese IME acceptance\n"
         "  --stress-cycles N          run E1 multi-window resize/open/close VRAM leak stress\n"
         "  --static-app               skip frame-rate gate for static apps\n"
         "  --screenshot PATH          save one presented D3D11 backbuffer frame as PNG\n"

@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="org.wsa.bridge"
-    android:versionCode="4"
-    android:versionName="0.4.0">
+    android:versionCode="5"
+    android:versionName="0.5.0">
 
     <uses-permission android:name="android.permission.INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.REAL_GET_TASKS" />
@@ -24,5 +24,18 @@
         android:name=".BridgeApplication"
         android:allowBackup="false"
         android:label="WSA Bridge"
-        android:persistent="true" />
+        android:persistent="true">
+        <service
+            android:name=".WsaImeService"
+            android:exported="true"
+            android:label="WSA Host IME"
+            android:permission="android.permission.BIND_INPUT_METHOD">
+            <intent-filter>
+                <action android:name="android.view.InputMethod" />
+            </intent-filter>
+            <meta-data
+                android:name="android.view.im"
+                android:resource="@xml/wsa_ime" />
+        </service>
+    </application>
 </manifest>

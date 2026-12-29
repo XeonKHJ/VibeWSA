@@ -122,12 +122,14 @@ public:
     winrt::Windows::Data::Json::JsonObject Input(const winrt::Windows::Data::Json::JsonObject& payload);
 
     const std::string& SessionId() const noexcept { return m_sessionId; }
+    uint32_t NegotiatedMinor() const noexcept { return m_negotiatedMinor; }
 
 private:
     std::mutex m_requestMutex;
     BridgePipeStream m_stream;
     uint32_t m_nextRequestId = 1;
     std::string m_sessionId;
+    uint32_t m_negotiatedMinor = 0;
 
     winrt::Windows::Data::Json::JsonObject Request(
         uint16_t type,

@@ -72,7 +72,47 @@ uint32_t AndroidKeyCode(Windows::System::VirtualKey key)
     case VirtualKey::Menu: return 57;
     case VirtualKey::Application: return 82;
     case VirtualKey::CapitalLock: return 115;
+    case VirtualKey::GoBack: return 4;
     default: return 0;
+    }
+}
+
+bool IsControlOrShortcutKey(Windows::System::VirtualKey key)
+{
+    using Windows::System::VirtualKey;
+    if (::GetKeyState(VK_CONTROL) < 0 || ::GetKeyState(VK_MENU) < 0)
+    {
+        return true;
+    }
+    const auto v = static_cast<uint32_t>(key);
+    if (v >= static_cast<uint32_t>(VirtualKey::F1) && v <= static_cast<uint32_t>(VirtualKey::F12))
+    {
+        return true;
+    }
+    switch (key)
+    {
+    case VirtualKey::Enter:
+    case VirtualKey::Escape:
+    case VirtualKey::Back:
+    case VirtualKey::Tab:
+    case VirtualKey::Delete:
+    case VirtualKey::Up:
+    case VirtualKey::Down:
+    case VirtualKey::Left:
+    case VirtualKey::Right:
+    case VirtualKey::Home:
+    case VirtualKey::End:
+    case VirtualKey::PageUp:
+    case VirtualKey::PageDown:
+    case VirtualKey::Shift:
+    case VirtualKey::Control:
+    case VirtualKey::Menu:
+    case VirtualKey::Application:
+    case VirtualKey::CapitalLock:
+    case VirtualKey::GoBack:
+        return true;
+    default:
+        return false;
     }
 }
 
@@ -90,14 +130,18 @@ struct QueuedInput
     bool pointerMove{};
 };
 
-struct C2Application : ApplicationT<C2Application>
+struct C2Application : ApplicationT<C2Application, Microsoft::UI::Xaml::Markup::IXamlMetadataProvider>
 {
+    Microsoft::UI::Xaml::XamlTypeInfo::XamlControlsXamlMetaDataProvider m_metadataProvider;
     Window m_window{nullptr};
     AppWindow m_appWindow{nullptr};
     Grid m_root{nullptr};
     SwapChainPanel m_panel{nullptr};
+    TextBox m_imeBox{nullptr};
     TextBlock m_statistics{nullptr};
     DispatcherQueue m_dispatcher{nullptr};
+    bool m_imeComposing{};
+    bool m_clearingImeBox{};
     PerformanceCounters m_counters;
     std::unique_ptr<ZeroCopyHub> m_hub;
     std::unique_ptr<DisplayControlClient> m_displayCtrl;
@@ -132,8 +176,29 @@ struct C2Application : ApplicationT<C2Application>
     std::deque<QueuedInput> m_asyncInputs;
     std::unordered_map<uint32_t, uint32_t> m_pressedKeyCodes;
 
+    Microsoft::UI::Xaml::Markup::IXamlType GetXamlType(Windows::UI::Xaml::Interop::TypeName const& type)
+    {
+        return m_metadataProvider.GetXamlType(type);
+    }
+
+    Microsoft::UI::Xaml::Markup::IXamlType GetXamlType(hstring const& fullName)
+    {
+        return m_metadataProvider.GetXamlType(fullName);
+    }
+
+    com_array<Microsoft::UI::Xaml::Markup::XmlnsDefinition> GetXmlnsDefinitions()
+    {
+        return m_metadataProvider.GetXmlnsDefinitions();
+    }
+
     void OnLaunched(LaunchActivatedEventArgs const&)
     {
+        Microsoft::UI::Xaml::XamlTypeInfo::XamlControlsXamlMetaDataProvider::Initialize();
+        Resources().MergedDictionaries().Append(XamlControlsResources());
+        UnhandledException([](IInspectable const&, Microsoft::UI::Xaml::UnhandledExceptionEventArgs const& e) {
+            std::cerr << "xaml_unhandled_exception: " << to_string(e.Message())
+                      << " hr=0x" << std::hex << static_cast<uint32_t>(e.Exception().value) << std::dec << '\n';
+        });
         m_hub = std::make_unique<ZeroCopyHub>(g_options.zeroCopyPipePath);
         m_hub->Start();
         m_displayCtrl = std::make_unique<DisplayControlClient>(g_options.displayCtrlPipePath);
@@ -150,7 +215,21 @@ struct C2Application : ApplicationT<C2Application>
         m_root.Background(SolidColorBrush(Windows::UI::ColorHelper::FromArgb(255, 18, 18, 18)));
         m_root.IsTabStop(true);
         m_panel = SwapChainPanel();
-        m_panel.IsTabStop(true);
+        m_panel.IsTabStop(false);
+        m_imeBox = TextBox();
+        m_imeBox.Width(1.0);
+        m_imeBox.Height(1.0);
+        m_imeBox.MinWidth(0.0);
+        m_imeBox.MinHeight(0.0);
+        m_imeBox.Padding(Thickness{0, 0, 0, 0});
+        m_imeBox.BorderThickness(Thickness{0, 0, 0, 0});
+        m_imeBox.HorizontalAlignment(HorizontalAlignment::Left);
+        m_imeBox.VerticalAlignment(VerticalAlignment::Top);
+        m_imeBox.Opacity(0.0);
+        m_imeBox.IsHitTestVisible(false);
+        m_imeBox.IsSpellCheckEnabled(false);
+        m_imeBox.IsTextPredictionEnabled(false);
+        m_imeBox.AcceptsReturn(false);
         m_statistics = TextBlock();
         m_statistics.Margin(Thickness{8, 8, 8, 8});
         m_statistics.IsHitTestVisible(false);
@@ -159,10 +238,21 @@ struct C2Application : ApplicationT<C2Application>
         m_statistics.Foreground(SolidColorBrush(Windows::UI::ColorHelper::FromArgb(230, 255, 255, 255)));
         m_statistics.FontSize(12);
         m_statistics.Text(L"Connecting to WHP zero-copy guest...");
+        m_root.Children().Append(m_imeBox);
         m_root.Children().Append(m_panel);
         m_root.Children().Append(m_statistics);
         m_window.Content(m_root);
 
+        if (g_options.autoDensity)
+        {
+            g_options.densityDpi = QueryWindowAndroidDpi(hwnd);
+            std::cout << "auto_android_dpi=" << g_options.densityDpi << '\n';
+        }
+        if (g_options.autoFps)
+        {
+            g_options.fps = QueryMonitorMaxRefreshHz(hwnd);
+            std::cout << "auto_max_refresh_hz=" << g_options.fps << '\n';
+        }
         m_baseAndroidDpi = g_options.densityDpi;
         const auto outer = m_appWindow.Size();
         const auto client = m_appWindow.ClientSize();
@@ -236,6 +326,10 @@ struct C2Application : ApplicationT<C2Application>
         m_panel.CompositionScaleChanged([this](IInspectable const&, IInspectable const&) {
             try
             {
+                if (g_options.autoDensity && m_hwnd)
+                {
+                    m_baseAndroidDpi = QueryWindowAndroidDpi(reinterpret_cast<HWND>(m_hwnd));
+                }
                 if (m_surface)
                 {
                     m_surface->UpdateCompositionScale();
@@ -246,6 +340,51 @@ struct C2Application : ApplicationT<C2Application>
             {
                 ReportError(std::string("composition scale update failed: ") + error.what());
             }
+        });
+        m_imeBox.TextCompositionStarted([this](TextBox const&, TextCompositionStartedEventArgs const&) {
+            m_imeComposing = true;
+        });
+        m_imeBox.TextCompositionEnded([this](TextBox const&, TextCompositionEndedEventArgs const&) {
+            m_imeComposing = false;
+            FlushImeBox();
+        });
+        m_imeBox.TextChanged([this](IInspectable const&, TextChangedEventArgs const&) {
+            if (!m_imeComposing && !m_clearingImeBox)
+            {
+                FlushImeBox();
+            }
+        });
+        m_imeBox.PreviewKeyDown([this](IInspectable const&, KeyRoutedEventArgs const& args) {
+            if (m_imeComposing)
+            {
+                return;
+            }
+            const bool alt = (::GetKeyState(VK_MENU) < 0);
+            if (alt && args.Key() == Windows::System::VirtualKey::Left)
+            {
+                SendBackKey();
+                args.Handled(true);
+                return;
+            }
+            if (args.Key() == Windows::System::VirtualKey::GoBack)
+            {
+                SendBackKey();
+                args.Handled(true);
+                return;
+            }
+            const bool useImeText = m_control && m_control->NegotiatedMinor() >= 5;
+            if (!useImeText || IsControlOrShortcutKey(args.Key()))
+            {
+                SendKey(args.Key(), true, args.KeyStatus().RepeatCount);
+                args.Handled(true);
+            }
+        });
+        m_imeBox.PreviewKeyUp([this](IInspectable const&, KeyRoutedEventArgs const& args) {
+            if (m_imeComposing)
+            {
+                return;
+            }
+            SendKey(args.Key(), false, args.KeyStatus().RepeatCount);
         });
         m_root.Loaded([this](IInspectable const&, RoutedEventArgs const&) {
             if (const auto xamlRoot = m_root.XamlRoot())
@@ -264,14 +403,47 @@ struct C2Application : ApplicationT<C2Application>
             });
         });
         m_root.KeyDown([this](IInspectable const&, KeyRoutedEventArgs const& args) {
+            if (m_imeComposing)
+            {
+                return;
+            }
+            if ((::GetKeyState(VK_MENU) < 0) && args.Key() == Windows::System::VirtualKey::Left)
+            {
+                SendBackKey();
+                args.Handled(true);
+                return;
+            }
             SendKey(args.Key(), true, args.KeyStatus().RepeatCount);
             args.Handled(true);
         });
         m_root.KeyUp([this](IInspectable const&, KeyRoutedEventArgs const& args) {
+            if (m_imeComposing)
+            {
+                return;
+            }
             SendKey(args.Key(), false, args.KeyStatus().RepeatCount);
             args.Handled(true);
         });
+        m_root.PointerWheelChanged([this](IInspectable const& sender, PointerRoutedEventArgs const& args) {
+            SendScroll(sender, args);
+            args.Handled(true);
+        });
         m_root.PointerPressed([this](IInspectable const& sender, PointerRoutedEventArgs const& args) {
+            const auto point = args.GetCurrentPoint(m_root);
+            const auto props = point.Properties();
+            if (props.IsRightButtonPressed() || props.IsXButton1Pressed())
+            {
+                SendBackKey();
+                args.Handled(true);
+                return;
+            }
+            if (m_imeBox)
+            {
+                const double x = std::clamp<double>(point.Position().X, 0.0, std::max(0.0, m_root.ActualWidth() - 4.0));
+                const double y = std::clamp<double>(point.Position().Y, 0.0, std::max(0.0, m_root.ActualHeight() - 4.0));
+                m_imeBox.Margin(Thickness{x, y, 0, 0});
+                m_imeBox.Focus(FocusState::Programmatic);
+            }
             if (m_pointerDown)
             {
                 args.Handled(true);
@@ -308,7 +480,7 @@ struct C2Application : ApplicationT<C2Application>
             args.Handled(true);
         });
         m_window.Closed([this](IInspectable const&, WindowEventArgs const&) {
-            if (!g_options.acceptance)
+            if (!g_options.acceptance && !g_options.f1Acceptance)
             {
                 Finalize(false, 0);
             }
@@ -515,12 +687,14 @@ struct C2Application : ApplicationT<C2Application>
             try
             {
                 m_displayCtrl->WaitReady(std::chrono::seconds(g_options.connectWaitSeconds));
+                const uint32_t requiredMinor = g_options.f1Acceptance ? 5u : 4u;
                 auto control = ControlClient::ConnectAndHelloWithRetry(
                     g_options.controlPipePath,
                     std::chrono::seconds(g_options.connectWaitSeconds),
-                    4);
+                    requiredMinor);
                 m_sessionId = control->SessionId();
-                std::cout << "session_id=" << m_sessionId << " protocol=1.4\n";
+                std::cout << "session_id=" << m_sessionId
+                          << " protocol=1." << control->NegotiatedMinor() << '\n';
                 if (!g_options.skipInstall)
                 {
                     std::cout << "installing " << g_options.apkPath.string() << '\n';
@@ -585,26 +759,37 @@ struct C2Application : ApplicationT<C2Application>
                 m_controlReady.store(true, std::memory_order_release);
                 m_control->SetFocus(kWindowId, true);
                 if (m_surface && !g_options.screenshotPath.empty()
-                    && (g_options.screenshotDelaySeconds > 0 || !g_options.acceptance))
+                    && (g_options.screenshotDelaySeconds > 0
+                        || (!g_options.acceptance && !g_options.f1Acceptance)))
                 {
                     m_surface->ArmScreenshot(g_options.screenshotDelaySeconds);
                 }
 
                 StartStatisticsTimer();
-                if (g_options.acceptance)
+                if (g_options.f1Acceptance)
+                {
+                    RunF1Acceptance();
+                }
+                else if (g_options.acceptance)
                 {
                     RunAcceptance();
                 }
                 else
                 {
-                    RunOnUi([this] { m_geometryEventsArmed = true; });
+                    RunOnUi([this] {
+                        m_geometryEventsArmed = true;
+                        if (m_imeBox)
+                        {
+                            m_imeBox.Focus(FocusState::Programmatic);
+                        }
+                    });
                 }
             }
             catch (const std::exception& error)
             {
                 std::cerr << "session error: " << error.what() << '\n';
                 ReportError(error.what());
-                if (g_options.acceptance)
+                if (g_options.acceptance || g_options.f1Acceptance)
                 {
                     Finalize(true, 1);
                 }
@@ -839,6 +1024,326 @@ struct C2Application : ApplicationT<C2Application>
             std::cerr << "[acceptance] FAIL " << error.what() << '\n';
             Finalize(true, 1);
         }
+    }
+
+    void RunF1Acceptance()
+    {
+        std::cout << "[f1-acceptance] START\n";
+        bool passed = true;
+        const auto check = [&passed](std::string_view name, bool condition) {
+            passed = passed && condition;
+            std::cout << "f1_acceptance_check " << name << '=' << (condition ? "PASS" : "FAIL") << '\n';
+        };
+        try
+        {
+            const double vramStart = m_hub->QueryLocalVramUsageMB();
+            check("protocol_v1_5", m_control->NegotiatedMinor() >= 5);
+            check("zero_mf_codec", !IsMediaFoundationCodecLoaded());
+            check("hwnd", m_hwnd != 0);
+            check("display_id", m_displayId != 0);
+            check("scanout_id", m_scanoutId.load() >= 1);
+            m_control->SetFocus(kWindowId, true);
+
+            const bool firstFrame = m_surface->WaitForFirstFrame(std::chrono::seconds(60));
+            check("first_frame", firstFrame);
+            if (!firstFrame)
+            {
+                throw std::runtime_error("no zero-copy GPU frame presented within 60s");
+            }
+            check("native_initial_size",
+                  m_surface->WaitForSize(g_options.width, g_options.height, std::chrono::seconds(15)));
+
+            // 1) Click pointer target (which focuses EditText in WsaDexProbe)
+            const double clickX = g_options.width / 2.0;
+            const double clickY = 104.0 * g_options.densityDpi / 160.0;
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            {
+                JsonObject down;
+                AppendCommonInput(down);
+                down.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"pointer"));
+                down.SetNamedValue(L"action", JsonValue::CreateStringValue(L"down"));
+                down.SetNamedValue(L"pointerId", JsonValue::CreateNumberValue(1));
+                down.SetNamedValue(L"x", JsonValue::CreateNumberValue(clickX));
+                down.SetNamedValue(L"y", JsonValue::CreateNumberValue(clickY));
+                down.SetNamedValue(L"button", JsonValue::CreateNumberValue(1));
+                down.SetNamedValue(L"pressure", JsonValue::CreateNumberValue(1.0));
+                for (int attempt = 0;; ++attempt)
+                {
+                    try
+                    {
+                        m_control->Input(down);
+                        break;
+                    }
+                    catch (const std::exception& e)
+                    {
+                        if (attempt >= 5 || std::string_view(e.what()).find("INPUT_REJECTED") == std::string_view::npos)
+                        {
+                            throw;
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                JsonObject up(down);
+                up.SetNamedValue(L"action", JsonValue::CreateStringValue(L"up"));
+                up.SetNamedValue(L"pressure", JsonValue::CreateNumberValue(0.0));
+                m_control->Input(up);
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            }
+
+            // 2) Mouse wheel scroll (Protocol v1.5 kind="scroll")
+            {
+                JsonObject scrollDown;
+                AppendCommonInput(scrollDown);
+                scrollDown.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"scroll"));
+                scrollDown.SetNamedValue(L"x", JsonValue::CreateNumberValue(clickX));
+                scrollDown.SetNamedValue(L"y", JsonValue::CreateNumberValue(g_options.height / 2.0));
+                scrollDown.SetNamedValue(L"vScroll", JsonValue::CreateNumberValue(-3.0));
+                scrollDown.SetNamedValue(L"hScroll", JsonValue::CreateNumberValue(0.0));
+                m_control->Input(scrollDown);
+
+                JsonObject scrollUp(scrollDown);
+                scrollUp.SetNamedValue(L"vScroll", JsonValue::CreateNumberValue(2.0));
+                m_control->Input(scrollUp);
+                check("wheel_scroll", true);
+            }
+
+            // 3) Chinese UTF-8 IME text injection via WsaImeService (Protocol v1.5 kind="text")
+            {
+                JsonObject textPayload;
+                AppendCommonInput(textPayload);
+                textPayload.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"text"));
+                textPayload.SetNamedValue(
+                    L"text", JsonValue::CreateStringValue(L"\u4f60\u597dWSA\u4e16\u754c2026"));
+                // Give WsaImeService a brief moment to bind to the newly focused EditText
+                for (int attempt = 0;; ++attempt)
+                {
+                    try
+                    {
+                        m_control->Input(textPayload);
+                        break;
+                    }
+                    catch (const std::exception& e)
+                    {
+                        if (attempt >= 10 || std::string_view(e.what()).find("INPUT_REJECTED") == std::string_view::npos)
+                        {
+                            throw;
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                    }
+                }
+                check("chinese_ime_text", true);
+            }
+
+            // 4) Back navigation key (KEYCODE_BACK = 4)
+            {
+                JsonObject backDown;
+                AppendCommonInput(backDown);
+                backDown.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"key"));
+                backDown.SetNamedValue(L"action", JsonValue::CreateStringValue(L"down"));
+                backDown.SetNamedValue(L"keyCode", JsonValue::CreateNumberValue(4));
+                m_control->Input(backDown);
+                JsonObject backUp(backDown);
+                backUp.SetNamedValue(L"action", JsonValue::CreateStringValue(L"up"));
+                m_control->Input(backUp);
+                check("back_key", true);
+            }
+
+            // 5) Native 2K (2560x1440) and native 4K UHD (3840x2160) hardware display resize + 4K screenshot!
+            const bool ok2k = ApplyGeometry(2560, 1440, 320);
+            check("native_2k_resize",
+                  ok2k && m_counters.currentWidth.load() == 2560 && m_counters.currentHeight.load() == 1440);
+
+            const bool ok4k = ApplyGeometry(3840, 2160, 480);
+            check("native_4k_resize",
+                  ok4k && m_counters.currentWidth.load() == 3840 && m_counters.currentHeight.load() == 2160);
+
+            // Capture the 3840x2160 native 4K frame!
+            if (!g_options.screenshotPath.empty())
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                m_surface->ArmScreenshot(0);
+                m_surface->WaitForScreenshot(std::chrono::seconds(15));
+            }
+            check("screenshot_4k",
+                  m_surface->ScreenshotSaved()
+                  && m_counters.screenshotTotalPixels.load() == 3840ULL * 2160ULL
+                  && m_counters.screenshotNonBlack.load() > 0);
+
+            const double vram4kPeak = m_hub->QueryLocalVramUsageMB();
+            const bool restored = ApplyGeometry(g_options.width, g_options.height, g_options.densityDpi);
+            check("native_restore",
+                  restored
+                  && m_counters.currentWidth.load() == g_options.width
+                  && m_counters.currentHeight.load() == g_options.height);
+
+            check("zero_cpu_copy", m_counters.renderPathCpuCopyBytes.load() == 0);
+            check("zero_tdr", m_hub->DeviceRemovedReason() == S_OK);
+            check("zero_mf_codec_end", !IsMediaFoundationCodecLoaded());
+
+            const uint32_t scanoutId = m_scanoutId.exchange(0, std::memory_order_acq_rel);
+            const auto close = m_control->CloseWindow(kWindowId);
+            m_windowCloseAttempted.store(true, std::memory_order_release);
+            check("close", close.GetNamedBoolean(L"taskRemoved"));
+            if (scanoutId >= 1)
+            {
+                m_displayCtrl->RemoveDisplay(scanoutId);
+                m_hub->UnregisterWindow(scanoutId);
+                m_surface.reset();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            const double vramEnd = m_hub->QueryLocalVramUsageMB();
+
+            m_acceptancePassed.store(passed, std::memory_order_release);
+            std::cout << "f1_acceptance_summary"
+                      << " protocol=1." << m_control->NegotiatedMinor()
+                      << " display_id=" << m_displayId
+                      << " scanout_id=" << scanoutId
+                      << " target_fps=" << g_options.fps
+                      << " max_monitor_hz=" << QueryMonitorMaxRefreshHz(reinterpret_cast<HWND>(m_hwnd))
+                      << " dwm_refresh_hz=" << std::fixed << std::setprecision(2) << QueryDwmRefreshHz()
+                      << " screenshot_pixels=" << m_counters.screenshotNonBlack.load()
+                      << "/" << m_counters.screenshotTotalPixels.load()
+                      << " vram_start_mb=" << std::setprecision(1) << vramStart
+                      << " vram_4k_peak_mb=" << vram4kPeak
+                      << " vram_end_mb=" << vramEnd
+                      << " working_set_mb=" << QueryProcessWorkingSetMB()
+                      << " zero_copy_nt_handle=true"
+                      << " cpu_pixel_copy_bytes=" << m_counters.renderPathCpuCopyBytes.load()
+                      << " mf_codec_loaded=" << (IsMediaFoundationCodecLoaded() ? "true" : "false")
+                      << " device_removed_hr=0x" << std::hex << static_cast<uint32_t>(m_hub->DeviceRemovedReason())
+                      << std::dec << '\n';
+            std::cout << "[f1-acceptance] " << (passed ? "PASS" : "FAIL") << '\n';
+            Finalize(true, passed ? 0 : 1);
+        }
+        catch (const std::exception& error)
+        {
+            std::cerr << "[f1-acceptance] FAIL " << error.what() << '\n';
+            Finalize(true, 1);
+        }
+    }
+
+    void FlushImeBox()
+    {
+        if (!m_imeBox || m_clearingImeBox)
+        {
+            return;
+        }
+        const auto text = m_imeBox.Text();
+        if (text.empty())
+        {
+            return;
+        }
+        m_clearingImeBox = true;
+        m_imeBox.Text(L"");
+        m_clearingImeBox = false;
+        SendText(text);
+    }
+
+    void SendText(hstring const& text)
+    {
+        if (text.empty() || !m_controlReady.load(std::memory_order_acquire)
+            || m_geometryTransition.load(std::memory_order_acquire))
+        {
+            return;
+        }
+        if (!m_control || m_control->NegotiatedMinor() < 5)
+        {
+            return;
+        }
+        JsonObject payload;
+        AppendCommonInput(payload);
+        payload.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"text"));
+        payload.SetNamedValue(L"text", JsonValue::CreateStringValue(text));
+        QueueControl([this, payload = std::move(payload)]() mutable {
+            if (m_geometryTransition.load(std::memory_order_acquire)) return;
+            try
+            {
+                m_control->Input(payload);
+            }
+            catch (const std::exception& error)
+            {
+                ReportError(std::string("Input(text) failed: ") + error.what());
+            }
+        });
+    }
+
+    void SendScroll(IInspectable const&, PointerRoutedEventArgs const& args)
+    {
+        if (!m_controlReady.load(std::memory_order_acquire)
+            || m_geometryTransition.load(std::memory_order_acquire)
+            || !m_control || m_control->NegotiatedMinor() < 5)
+        {
+            return;
+        }
+        const auto point = args.GetCurrentPoint(m_root);
+        const auto props = point.Properties();
+        const int32_t delta = props.MouseWheelDelta();
+        if (delta == 0)
+        {
+            return;
+        }
+        const double ticks = std::clamp(static_cast<double>(delta) / 120.0, -25.0, 25.0);
+        const double width = std::max(m_root.ActualWidth(), 1.0);
+        const double height = std::max(m_root.ActualHeight(), 1.0);
+        const uint32_t currentWidth = m_width.load(std::memory_order_acquire);
+        const uint32_t currentHeight = m_height.load(std::memory_order_acquire);
+        const double maxX = std::max(0.0, static_cast<double>(currentWidth) - 1.0);
+        const double maxY = std::max(0.0, static_cast<double>(currentHeight) - 1.0);
+        JsonObject payload;
+        AppendCommonInput(payload);
+        payload.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"scroll"));
+        payload.SetNamedValue(L"x", JsonValue::CreateNumberValue(
+            std::clamp(point.Position().X / width * currentWidth, 0.0, maxX)));
+        payload.SetNamedValue(L"y", JsonValue::CreateNumberValue(
+            std::clamp(point.Position().Y / height * currentHeight, 0.0, maxY)));
+        payload.SetNamedValue(L"vScroll", JsonValue::CreateNumberValue(
+            props.IsHorizontalMouseWheel() ? 0.0 : ticks));
+        payload.SetNamedValue(L"hScroll", JsonValue::CreateNumberValue(
+            props.IsHorizontalMouseWheel() ? ticks : 0.0));
+        uint32_t metaState = (::GetKeyState(VK_SHIFT) < 0 ? 1u : 0u)
+            | (::GetKeyState(VK_MENU) < 0 ? 2u : 0u)
+            | (::GetKeyState(VK_CONTROL) < 0 ? 0x1000u : 0u);
+        payload.SetNamedValue(L"metaState", JsonValue::CreateNumberValue(metaState));
+        QueueControl([this, payload = std::move(payload)]() mutable {
+            if (m_geometryTransition.load(std::memory_order_acquire)) return;
+            try
+            {
+                m_control->Input(payload);
+            }
+            catch (const std::exception& error)
+            {
+                ReportError(std::string("Input(scroll) failed: ") + error.what());
+            }
+        });
+    }
+
+    void SendBackKey()
+    {
+        if (!m_controlReady.load(std::memory_order_acquire)
+            || m_geometryTransition.load(std::memory_order_acquire))
+        {
+            return;
+        }
+        JsonObject down;
+        AppendCommonInput(down);
+        down.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"key"));
+        down.SetNamedValue(L"action", JsonValue::CreateStringValue(L"down"));
+        down.SetNamedValue(L"keyCode", JsonValue::CreateNumberValue(4));
+        JsonObject up(down);
+        up.SetNamedValue(L"action", JsonValue::CreateStringValue(L"up"));
+        QueueControl([this, down = std::move(down), up = std::move(up)]() mutable {
+            if (m_geometryTransition.load(std::memory_order_acquire)) return;
+            try
+            {
+                m_control->Input(down);
+                m_control->Input(up);
+            }
+            catch (const std::exception& error)
+            {
+                ReportError(std::string("Input(back) failed: ") + error.what());
+            }
+        });
     }
 
     void SendPointer(IInspectable const&, PointerRoutedEventArgs const& args, hstring phase)

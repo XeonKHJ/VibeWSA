@@ -77,14 +77,28 @@ if (-not (Test-Path (Join-Path $SrcRoot "crosvm\Cargo.toml")) -or
     throw "Exported sources missing in $SrcRoot. Run WSL tools/whp/export-whp-host-sources.sh first."
 }
 
+function Find-LlvmBin([string]$VsRoot) {
+    $candidates = [System.Collections.Generic.List[string]]::new()
+    if ($env:LIBCLANG_PATH -and (Test-Path $env:LIBCLANG_PATH)) { $candidates.Add($env:LIBCLANG_PATH) }
+    if ($VsRoot) {
+        $candidates.Add((Join-Path $VsRoot "VC\Tools\Llvm\x64\bin"))
+    }
+    $candidates.Add("C:\Program Files\LLVM\bin")
+    $clangCmd = Get-Command clang-cl.exe -ErrorAction SilentlyContinue
+    if ($clangCmd) { $candidates.Add((Split-Path -Parent $clangCmd.Source)) }
+    foreach ($dir in ($candidates | Select-Object -Unique)) {
+        if ((Test-Path (Join-Path $dir "clang-cl.exe")) -and (Test-Path (Join-Path $dir "libclang.dll"))) {
+            return (Resolve-Path $dir).Path
+        }
+    }
+    throw "Could not find LLVM bin containing both clang-cl.exe and libclang.dll (checked VS VC\Tools\Llvm\x64\bin, C:\Program Files\LLVM\bin, and LIBCLANG_PATH)."
+}
+
 $vcvars = Find-VsDevCmd
 $vsRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $vcvars))
 $cmakeBin = Join-Path $vsRoot "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin"
 $ninjaBin = Join-Path $vsRoot "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
-$llvmBin = "C:\Program Files\LLVM\bin"
-if (-not (Test-Path (Join-Path $llvmBin "clang-cl.exe"))) {
-    throw "LLVM clang-cl.exe not found in $llvmBin"
-}
+$llvmBin = Find-LlvmBin $vsRoot
 $protocExe = Find-Protoc $ProtocPath
 $protocSha = Get-Sha256Hex $protocExe
 $expectedProtocSha = "6edb2a02f51f65b3e2e8086a643aac5254b11d71d7d9f55387b475af696c76e5"

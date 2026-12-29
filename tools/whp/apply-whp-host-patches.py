@@ -799,6 +799,59 @@ impl DisplayInfo {
 }""",
         "crosvm edid.rs omit synthetic standard timings so only exact requested mode is advertised",
     )
+    replace_once(
+        edid_path,
+        """    let htotal = info.width() + (info.horizontal_blanking as u32);
+    let vtotal = info.height() + (info.vertical_blanking as u32);
+    let mut clock: u16 = ((info.refresh_rate * htotal * vtotal) / 10000) as u16;
+    // Round to nearest 10khz.
+    clock = ((clock + 5) / 10) * 10;
+    edid_block[0..2].copy_from_slice(&clock.to_le_bytes());""",
+        """    let htotal = info.width() + (info.horizontal_blanking as u32);
+    let vtotal = info.height() + (info.vertical_blanking as u32);
+    let clock_u64 = ((info.refresh_rate as u64) * (htotal as u64) * (vtotal as u64)) / 10000;
+    if clock_u64 > 65530 || info.width() > 4095 || info.height() > 4095 {
+        // Mode exceeds 18-byte legacy DTD 16-bit pixel clock (e.g. 3840x2160@120Hz = 1166.88 MHz).
+        // Emit a valid VESA Dummy Descriptor (tag 0x10) so DRM selects the 24-bit DisplayID Type I timing block.
+        edid_block.fill(0);
+        edid_block[3] = 0x10;
+        return;
+    }
+    let mut clock: u16 = clock_u64 as u16;
+    // Round to nearest 10khz.
+    clock = ((clock + 5) / 10) * 10;
+    edid_block[0..2].copy_from_slice(&clock.to_le_bytes());""",
+        "crosvm edid.rs guard legacy 16-bit DTD clock overflow for 4K@120Hz",
+    )
+    replace_once(
+        edid_path,
+        """    let htotal = info.width() + (info.horizontal_blanking as u32);
+    let vtotal = info.height() + (info.vertical_blanking as u32);
+    let clock = info
+        .refresh_rate
+        .checked_mul(htotal)
+        .and_then(|x| x.checked_mul(vtotal))
+        .map(|x| x / 10000)""",
+        """    let htotal = info.width() + (info.horizontal_blanking as u32);
+    let vtotal = info.height() + (info.vertical_blanking as u32);
+    let clock = (info.refresh_rate as u64)
+        .checked_mul(htotal as u64)
+        .and_then(|x| x.checked_mul(vtotal as u64))
+        .map(|x| (x / 10000) as u32)""",
+        "crosvm edid.rs use u64 pixel clock math in DisplayID Type I timing block",
+    )
+    vm_gpu_win_path = crosvm_root / "vm_control" / "src" / "sys" / "windows" / "gpu.rs"
+    replace_once(
+        vm_gpu_win_path,
+        """    fn get_virtual_display_size(&self) -> (u32, u32) {
+        self.get_virtual_display_size_4k_uhd(vm_control_product::is_4k_uhd_enabled())
+    }""",
+        """    fn get_virtual_display_size(&self) -> (u32, u32) {
+        // Enable native 4K UHD (3840x2160) soft maximum for Windows WHP high-DPI displays.
+        self.get_virtual_display_size_4k_uhd(true)
+    }""",
+        "crosvm vm_control windows gpu.rs enable native 4K UHD (3840x2160) soft maximum",
+    )
 
     # 5. Multi-scanout zero-copy routing + dynamic resize/add/list helpers in virtio_gpu.rs
     vgpu_path = crosvm_root / "devices" / "src" / "virtio" / "gpu" / "virtio_gpu.rs"

@@ -67,7 +67,47 @@ uint32_t AndroidKeyCode(Windows::System::VirtualKey key)
     case VirtualKey::Menu: return 57;
     case VirtualKey::Application: return 82;
     case VirtualKey::CapitalLock: return 115;
+    case VirtualKey::GoBack: return 4;
     default: return 0;
+    }
+}
+
+bool IsControlOrShortcutKey(Windows::System::VirtualKey key)
+{
+    using Windows::System::VirtualKey;
+    if (::GetKeyState(VK_CONTROL) < 0 || ::GetKeyState(VK_MENU) < 0)
+    {
+        return true;
+    }
+    const auto v = static_cast<uint32_t>(key);
+    if (v >= static_cast<uint32_t>(VirtualKey::F1) && v <= static_cast<uint32_t>(VirtualKey::F12))
+    {
+        return true;
+    }
+    switch (key)
+    {
+    case VirtualKey::Enter:
+    case VirtualKey::Escape:
+    case VirtualKey::Back:
+    case VirtualKey::Tab:
+    case VirtualKey::Delete:
+    case VirtualKey::Up:
+    case VirtualKey::Down:
+    case VirtualKey::Left:
+    case VirtualKey::Right:
+    case VirtualKey::Home:
+    case VirtualKey::End:
+    case VirtualKey::PageUp:
+    case VirtualKey::PageDown:
+    case VirtualKey::Shift:
+    case VirtualKey::Control:
+    case VirtualKey::Menu:
+    case VirtualKey::Application:
+    case VirtualKey::CapitalLock:
+    case VirtualKey::GoBack:
+        return true;
+    default:
+        return false;
     }
 }
 
@@ -82,8 +122,11 @@ struct WindowRuntime
     AppWindow appWindow{nullptr};
     Grid root{nullptr};
     SwapChainPanel panel{nullptr};
+    TextBox imeBox{nullptr};
     TextBlock statistics{nullptr};
     DispatcherQueue dispatcher{nullptr};
+    bool imeComposing{};
+    bool clearingImeBox{};
     HWND hwnd{};
     uint32_t baseAndroidDpi = 320;
     RectInt32 savedOuterRect{};
@@ -127,13 +170,18 @@ struct WindowRuntime
     void Minimize();
     void CloseFromUi();
     void SendPointer(IInspectable const& sender, PointerRoutedEventArgs const& args, hstring phase);
+    void SendScroll(IInspectable const& sender, PointerRoutedEventArgs const& args);
+    void SendBackKey();
+    void FlushImeBox();
+    void SendText(hstring const& text);
     void SendKey(Windows::System::VirtualKey key, bool down, uint32_t repeat);
 };
 
-struct C3Application : ApplicationT<C3Application>
+struct C3Application : ApplicationT<C3Application, Microsoft::UI::Xaml::Markup::IXamlMetadataProvider>
 {
     explicit C3Application(CliOptions options) : m_options(std::move(options)) {}
 
+    Microsoft::UI::Xaml::XamlTypeInfo::XamlControlsXamlMetaDataProvider m_metadataProvider;
     CliOptions m_options;
     std::vector<std::shared_ptr<WindowRuntime>> m_windows;
     DispatcherQueue m_uiDispatcher{nullptr};
@@ -153,6 +201,21 @@ struct C3Application : ApplicationT<C3Application>
     std::mutex m_asyncControlMutex;
     std::condition_variable m_asyncControlCondition;
     std::deque<std::function<void()>> m_asyncControls;
+
+    Microsoft::UI::Xaml::Markup::IXamlType GetXamlType(Windows::UI::Xaml::Interop::TypeName const& type)
+    {
+        return m_metadataProvider.GetXamlType(type);
+    }
+
+    Microsoft::UI::Xaml::Markup::IXamlType GetXamlType(hstring const& fullName)
+    {
+        return m_metadataProvider.GetXamlType(fullName);
+    }
+
+    com_array<Microsoft::UI::Xaml::Markup::XmlnsDefinition> GetXmlnsDefinitions()
+    {
+        return m_metadataProvider.GetXmlnsDefinitions();
+    }
 
     void OnLaunched(LaunchActivatedEventArgs const&);
     void StartControlWorker();
@@ -192,7 +255,21 @@ void WindowRuntime::Initialize(int32_t x, int32_t y)
     root.Background(SolidColorBrush(Windows::UI::ColorHelper::FromArgb(255, 18, 18, 18)));
     root.IsTabStop(true);
     panel = SwapChainPanel();
-    panel.IsTabStop(true);
+    panel.IsTabStop(false);
+    imeBox = TextBox();
+    imeBox.Width(1.0);
+    imeBox.Height(1.0);
+    imeBox.MinWidth(0.0);
+    imeBox.MinHeight(0.0);
+    imeBox.Padding(Thickness{0, 0, 0, 0});
+    imeBox.BorderThickness(Thickness{0, 0, 0, 0});
+    imeBox.HorizontalAlignment(HorizontalAlignment::Left);
+    imeBox.VerticalAlignment(VerticalAlignment::Top);
+    imeBox.Opacity(0.0);
+    imeBox.IsHitTestVisible(false);
+    imeBox.IsSpellCheckEnabled(false);
+    imeBox.IsTextPredictionEnabled(false);
+    imeBox.AcceptsReturn(false);
     statistics = TextBlock();
     statistics.Margin(Thickness{8, 8, 8, 8});
     statistics.IsHitTestVisible(false);
@@ -201,10 +278,19 @@ void WindowRuntime::Initialize(int32_t x, int32_t y)
     statistics.Foreground(SolidColorBrush(Windows::UI::ColorHelper::FromArgb(230, 255, 255, 255)));
     statistics.FontSize(12);
     statistics.Text(L"Connecting to WHP zero-copy guest...");
+    root.Children().Append(imeBox);
     root.Children().Append(panel);
     root.Children().Append(statistics);
     window.Content(root);
 
+    if (options.autoDensity)
+    {
+        options.densityDpi = QueryWindowAndroidDpi(hwnd);
+    }
+    if (options.autoFps)
+    {
+        options.fps = QueryMonitorMaxRefreshHz(hwnd);
+    }
     baseAndroidDpi = options.densityDpi;
     const auto outer = appWindow.Size();
     const auto client = appWindow.ClientSize();
@@ -261,21 +347,79 @@ void WindowRuntime::ConfigureEvents()
         }
     });
     panel.CompositionScaleChanged([this](IInspectable const&, IInspectable const&) {
+        if (options.autoDensity && hwnd)
+        {
+            baseAndroidDpi = QueryWindowAndroidDpi(hwnd);
+        }
         if (surface)
         {
             surface->UpdateCompositionScale();
         }
         RequestGeometry();
     });
+    imeBox.TextCompositionStarted([this](TextBox const&, TextCompositionStartedEventArgs const&) {
+        imeComposing = true;
+    });
+    imeBox.TextCompositionEnded([this](TextBox const&, TextCompositionEndedEventArgs const&) {
+        imeComposing = false;
+        FlushImeBox();
+    });
+    imeBox.TextChanged([this](IInspectable const&, TextChangedEventArgs const&) {
+        if (!imeComposing && !clearingImeBox)
+        {
+            FlushImeBox();
+        }
+    });
+    imeBox.PreviewKeyDown([this](IInspectable const&, KeyRoutedEventArgs const& args) {
+        if (imeComposing) return;
+        if (((::GetKeyState(VK_MENU) < 0) && args.Key() == Windows::System::VirtualKey::Left)
+            || args.Key() == Windows::System::VirtualKey::GoBack)
+        {
+            SendBackKey();
+            args.Handled(true);
+            return;
+        }
+        const bool useImeText = application->m_control && application->m_control->NegotiatedMinor() >= 5;
+        if (!useImeText || IsControlOrShortcutKey(args.Key()))
+        {
+            SendKey(args.Key(), true, args.KeyStatus().RepeatCount);
+            args.Handled(true);
+        }
+    });
+    imeBox.PreviewKeyUp([this](IInspectable const&, KeyRoutedEventArgs const& args) {
+        if (imeComposing) return;
+        SendKey(args.Key(), false, args.KeyStatus().RepeatCount);
+    });
     root.KeyDown([this](IInspectable const&, KeyRoutedEventArgs const& args) {
+        if (imeComposing) return;
         SendKey(args.Key(), true, args.KeyStatus().RepeatCount);
         args.Handled(true);
     });
     root.KeyUp([this](IInspectable const&, KeyRoutedEventArgs const& args) {
+        if (imeComposing) return;
         SendKey(args.Key(), false, args.KeyStatus().RepeatCount);
         args.Handled(true);
     });
+    root.PointerWheelChanged([this](IInspectable const& sender, PointerRoutedEventArgs const& args) {
+        SendScroll(sender, args);
+        args.Handled(true);
+    });
     root.PointerPressed([this](IInspectable const& sender, PointerRoutedEventArgs const& args) {
+        const auto point = args.GetCurrentPoint(root);
+        const auto props = point.Properties();
+        if (props.IsRightButtonPressed() || props.IsXButton1Pressed())
+        {
+            SendBackKey();
+            args.Handled(true);
+            return;
+        }
+        if (imeBox)
+        {
+            const double x = std::clamp<double>(point.Position().X, 0.0, std::max(0.0, root.ActualWidth() - 4.0));
+            const double y = std::clamp<double>(point.Position().Y, 0.0, std::max(0.0, root.ActualHeight() - 4.0));
+            imeBox.Margin(Thickness{x, y, 0, 0});
+            imeBox.Focus(FocusState::Programmatic);
+        }
         if (pointerDown) { args.Handled(true); return; }
         pointerDown = true;
         root.CapturePointer(args.Pointer());
@@ -430,6 +574,90 @@ void WindowRuntime::SendPointer(
     application->SendInput(*this, payload);
 }
 
+void WindowRuntime::FlushImeBox()
+{
+    if (!imeBox || clearingImeBox) return;
+    const auto text = imeBox.Text();
+    if (text.empty()) return;
+    clearingImeBox = true;
+    imeBox.Text(L"");
+    clearingImeBox = false;
+    SendText(text);
+}
+
+void WindowRuntime::SendText(hstring const& text)
+{
+    if (text.empty()
+        || !application->m_controlReady.load(std::memory_order_acquire)
+        || !focused.load(std::memory_order_acquire)
+        || geometryTransition.load(std::memory_order_acquire)
+        || !application->m_control || application->m_control->NegotiatedMinor() < 5)
+    {
+        return;
+    }
+    JsonObject payload;
+    payload.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(windowId));
+    payload.SetNamedValue(L"geometryVersion", JsonValue::CreateNumberValue(geometryVersion.load()));
+    payload.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"text"));
+    payload.SetNamedValue(L"text", JsonValue::CreateStringValue(text));
+    application->SendInput(*this, payload);
+}
+
+void WindowRuntime::SendScroll(IInspectable const&, PointerRoutedEventArgs const& args)
+{
+    if (!application->m_controlReady.load(std::memory_order_acquire)
+        || !focused.load(std::memory_order_acquire)
+        || geometryTransition.load(std::memory_order_acquire)
+        || !application->m_control || application->m_control->NegotiatedMinor() < 5)
+    {
+        return;
+    }
+    const auto point = args.GetCurrentPoint(root);
+    const auto props = point.Properties();
+    const int32_t delta = props.MouseWheelDelta();
+    if (delta == 0) return;
+    const double ticks = std::clamp(static_cast<double>(delta) / 120.0, -25.0, 25.0);
+    const double actualWidth = std::max(root.ActualWidth(), 1.0);
+    const double actualHeight = std::max(root.ActualHeight(), 1.0);
+    const uint32_t curW = width.load(std::memory_order_acquire);
+    const uint32_t curH = height.load(std::memory_order_acquire);
+    const double maxX = std::max(0.0, static_cast<double>(curW) - 1.0);
+    const double maxY = std::max(0.0, static_cast<double>(curH) - 1.0);
+    JsonObject payload;
+    payload.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(windowId));
+    payload.SetNamedValue(L"geometryVersion", JsonValue::CreateNumberValue(geometryVersion.load()));
+    payload.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"scroll"));
+    payload.SetNamedValue(L"x", JsonValue::CreateNumberValue(
+        std::clamp(point.Position().X / actualWidth * curW, 0.0, maxX)));
+    payload.SetNamedValue(L"y", JsonValue::CreateNumberValue(
+        std::clamp(point.Position().Y / actualHeight * curH, 0.0, maxY)));
+    payload.SetNamedValue(L"vScroll", JsonValue::CreateNumberValue(
+        props.IsHorizontalMouseWheel() ? 0.0 : ticks));
+    payload.SetNamedValue(L"hScroll", JsonValue::CreateNumberValue(
+        props.IsHorizontalMouseWheel() ? ticks : 0.0));
+    application->SendInput(*this, payload);
+}
+
+void WindowRuntime::SendBackKey()
+{
+    if (!application->m_controlReady.load(std::memory_order_acquire)
+        || !focused.load(std::memory_order_acquire)
+        || geometryTransition.load(std::memory_order_acquire))
+    {
+        return;
+    }
+    JsonObject down;
+    down.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(windowId));
+    down.SetNamedValue(L"geometryVersion", JsonValue::CreateNumberValue(geometryVersion.load()));
+    down.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"key"));
+    down.SetNamedValue(L"action", JsonValue::CreateStringValue(L"down"));
+    down.SetNamedValue(L"keyCode", JsonValue::CreateNumberValue(4));
+    JsonObject up(down);
+    up.SetNamedValue(L"action", JsonValue::CreateStringValue(L"up"));
+    application->SendInput(*this, down);
+    application->SendInput(*this, up);
+}
+
 void WindowRuntime::SendKey(Windows::System::VirtualKey key, bool down, uint32_t repeat)
 {
     if (key == Windows::System::VirtualKey::F11 && down && repeat <= 1)
@@ -476,6 +704,12 @@ void WindowRuntime::SendKey(Windows::System::VirtualKey key, bool down, uint32_t
 
 void C3Application::OnLaunched(LaunchActivatedEventArgs const&)
 {
+    Microsoft::UI::Xaml::XamlTypeInfo::XamlControlsXamlMetaDataProvider::Initialize();
+    Resources().MergedDictionaries().Append(XamlControlsResources());
+    UnhandledException([](IInspectable const&, Microsoft::UI::Xaml::UnhandledExceptionEventArgs const& e) {
+        std::cerr << "xaml_unhandled_exception: " << to_string(e.Message())
+                  << " hr=0x" << std::hex << static_cast<uint32_t>(e.Exception().value) << std::dec << '\n';
+    });
     m_hub = std::make_unique<ZeroCopyHub>(m_options.zeroCopyPipePath);
     m_hub->Start();
     m_displayCtrl = std::make_unique<DisplayControlClient>(m_options.displayCtrlPipePath);

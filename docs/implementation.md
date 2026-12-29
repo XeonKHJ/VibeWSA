@@ -60,3 +60,30 @@ A2 已提供 [测试夹具](../aosp-overlays/wsa-tests/README.md)。未裁剪的
   - **端到端零拷贝与安全终审：** `wsa-c2-window.exe` PE 导入 10 个系统 DLL（**0 个 Media Foundation 编解码器 DLL**），运行期 `mf_codec_loaded=false`、`cpu_pixel_copy_bytes=0`，`WsaBridge` 源码 0 处 `MediaCodec`/`video/avc`/`0x5754`，0 个 `adb.exe`，`SELinux=Enforcing` 且 `wsa_bridge_avc_denials=0`，临时工作盘与进程已全量清理，已产出与历史 Hyper-V Gen 2 C3 基线的量化对比表。证据见 [交接记录](status.md#e1whp--2026-12-29--通过)。依赖：D1。验收：E1。
 
 音频、剪贴板、宿主文件共享、ARM 转译、GMS 与蓝牙外设代理保持在首版 E1 范围之外。
+
+---
+
+## F. 体验打磨、架构整改与常驻子系统（v1.1+）
+
+在 E1 首版基线之上，按低风险演进顺序推进桌面日常体验打磨、代码结构收敛与常驻子系统化（不推倒重来，保持全程普通用户 Medium Integrity、零 ADB 与跨进程 GPU 零拷贝核心架构不变）。
+
+- [x] **F1：桌面体验打磨（原生 4K、自动 DPI/高刷、桌面键鼠与中文输入法）。** 依赖：E1。验收：F1 + C1/C2/C3/E1 回归。
+  - **原生 4K UHD 与 24-bit DisplayID 高刷 EDID**：`crosvm` Windows 软上限、WsaBridge 像素预算（`4096×2160`）与 WinUI 3 `FitDisplaySize` 全部提升至原生 `3840×2160`（8 像素宽度对齐），修复 `3840×2160@120Hz` 下 16-bit 基础 DTD 时钟溢出（超限时发射 VESA Dummy Descriptor `0x10` 并转由 24-bit DisplayID Type I 时序块承载）；新增 `--density auto`（实测自动识别 `240 dpi`）与 DRR 安全 `--fps auto`（读取显示器最大刷新率 `120 Hz` 而非空闲瞬时 DWM 频率）；
+  - **桌面输入与无弹窗中文 IME（协议 v1.5 / `WsaBridge 0.5.0`）**：新增滚轮事件（`kind: "scroll"` → `MotionEvent.ACTION_SCROLL` `SOURCE_MOUSE`）、右键/鼠标侧键 `XButton1`/`Alt+Left` 映射 `KEYCODE_BACK`，以及 WinUI 3 隐藏 `TextBox`（补齐 `IXamlMetadataProvider` + `XamlControlsResources`）接管 Windows 原生 TSF 中文/Unicode 输入法直传来宾无界面 `WsaImeService`（`onEvaluateInputViewShown() == false`，包隔离 `commitText`）；
+  - **实测通过与全量回归（2026-12-30，普通用户 Medium Integrity、0 ADB）**：F1 全量 PASS（`3840×2160@120Hz` 零拷贝与 4K 截图 `8,294,400/8,294,400` 非黑像素、2K `2560×1440`、滚轮 `vScroll=-3.0/2.0`、`KEYCODE_BACK`、中文 `你好WSA世界2026` 直传、`vram 10.8 -> 206.3 -> 17.8 MB`、0 AVC 拒绝）；同构建回归 C1 **26/26 PASS**、C2 PASS、C3 PASS（含真实 `3840×2054` 最大化与 `3840×2160` 无边框全屏零拷贝，双窗 `56.79 fps` / P95 `0.37–0.46 ms`）、E1 PASS（60 Hz `59.988 fps` / 120 Hz `119.690 fps` / P95 `0.39–0.54 ms` / 6 轮 3D 显存无泄漏）。证据见 [交接记录](status.md#f1whp--2026-12-30--通过)。
+
+- [ ] **F2：软件体系结构整改与跨厂商/多显卡适配。** 依赖：F1。
+  - **抽取共享底座 `host/core/` 并合并统一窗口宿主 `wsa-window-host`**：将 `host/src/wsa-c2-window/main.cpp` 与 `C3Application.cpp` 合并重构为统一多窗口宿主（单窗口即 `N = 1`），把协议编解码、跨进程零拷贝原语与独立的跨通道 resize 状态机（`GeometryTxEngine`）沉淀到 `host/core/`（为 F3 的 `wsa-daemon` 直接复用，避免二次搬迁）；窗口层拆分为极薄的 `AndroidWindow` / `ZeroCopySurface` / `InputCapture`，并将 C2/C3/E1/F1 验收逻辑剥离到外置 `host/tests/` 驱动；
+  - **跨进程 GPU `AdapterLuid` 对齐（兼容 NVIDIA/AMD 单卡与核显+独显双卡机）**：在零拷贝握手阶段交换 `VkPhysicalDeviceIDProperties::deviceLUID` 与 `DXGI_ADAPTER_DESC::AdapterLuid`，由 `IDXGIFactory4::EnumAdapterByLuid` 强制 D3D11 与 Vulkan 落在同一张 GPU 上，彻底避免 Optimus / 双显卡设备跨卡导入 NT Handle 失败；
+  - **历史遗留清理与补丁规范化**：清理主分支中已归档于标签 `milestone/hyperv-gen2-d1-pass` 的旧 Hyper-V Gen 2 文件（保留标签供随时回溯）；将 `tools/whp/apply-whp-host-patches.py` 中的内联源码替换逐步迁为 `runtime-patches/` 下的标准 `.patch` 补丁集以支持三方合并与静态检查；
+  - **来宾拆分、控制/输入双通道分离与构建提速**：将 `BridgeSession.java` 拆分为 `WindowRegistry`、`DisplayCoordinator`、`TaskController`、`InputRouter`；将低频控制 RPC（可靠 JSON）与高频输入流（`pointer move` / `scroll`，单向无应答异步二进制流 + VSync 合并）分离以降低延迟与 Java GC 抖动；支持 `userdebug` 与 `user` 分离 `OUT_DIR` 避免切换变体触发数万目标重建。
+
+- [ ] **F3：常驻宿主守护进程（`wsa-daemon`）、应用启动器与 WHP 空闲内存回收。** 依赖：F2。
+  - **单一宿主守护进程 `wsa-daemon`（普通用户权限）**：直接复用 F2 抽出的 `host/core/`，内置 `VmSupervisor`（托管 `crosvm.exe` 启停、异常自愈与安全关机落盘）、`GeometryTxEngine`（统一编排 `scanoutId ↔ displayId ↔ 共享纹理环` 事务）与 `BridgeGateway`（独占 `WsaBridge` 唯一长连接）；对外提供统一本机 RPC，供 `wsa-window-host`、托盘/应用启动器与极薄 CLI `wsa-ctl` 共用，彻底消除 C# / C++ / Python 三套重复协议实现；
+  - **WHP 空闲内存回收（`MemoryGovernor` + `virtio-balloon`）**：核验并按需打包 GKI 6.18 `virtio_balloon` 驱动，利用 `crosvm` Windows WHPX 已实现的 `WHvUnmapGpaRange` + `OfferVirtualMemory(..., VmOfferPriorityBelowNormal)`（归还空闲物理页给 Windows 且免写页面文件）与 `ReclaimVirtualMemory` + `RtlZeroMemory` + `WHvMapGpaRange`（打开应用时即时放气归还）能力，结合 `--init-mem`、`balloon_stats` 与 `VIRTIO_BALLOON_F_DEFLATE_ON_OOM` 实现类似 WSL2 的空闲内存自动回收策略；明确不盲目开启未适配 WHPX 解映射语义的 `--balloon-page-reporting`（若需内核自动页上报，则在 WHPX 中新增基于 `DiscardVirtualMemory` 且保留 GPA 映射的独立分支）；
+  - **日常可用启动体验**：提供托盘状态入口与已安装 Android 应用列表启动器，支持关窗不关机、秒开新 App 与拖放安装 APK。
+
+- [ ] **F4：原生多点触控与触控笔（Touch / Pen）支持。** 依赖：F2。
+  - **Windows WinUI 3 多指与压感采集**：区分 `PointerDeviceType::Touch`、`Pen` 与 `Mouse`，在窗口内维护活跃触点表（多指 `PointerId`、压感 `Pressure`、接触椭圆 `ContactRect`、笔尖倾角与橡皮擦键），支持完整多指手势（双指捏合缩放、多指并行按压/滑动）并抑制冲突的宿主默认手势；失焦或最小化时自动补发 `ACTION_CANCEL` 避免卡住触点；
+  - **协议与来宾 `InputInjector` 多指注入**：扩展宿主桥协议支持单帧多指 `pointers[]` 快照（含 `toolType`：`TOOL_TYPE_FINGER` / `TOOL_TYPE_STYLUS`、`actionIndex`、压感与接触尺寸），复用 F2 的高频异步输入流低延迟送达来宾；来宾端构造真实 `SOURCE_TOUCHSCREEN` / `SOURCE_STYLUS` 的多指 `MotionEvent`（`ACTION_POINTER_DOWN` / `ACTION_MOVE` / `ACTION_POINTER_UP`）并按 `(displayId, targetUid, geometryVersion)` 隔离注入；
+  - **触控专项验收**：在触控屏设备或模拟多指注入下验证单指滑动、双指捏合缩放（WebView/图片/地图类场景）、多指并发触控、触控与键鼠无缝切换及窗口间零串触。

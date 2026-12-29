@@ -310,12 +310,14 @@ final class AppOperations {
         throw new BridgeError("LAUNCH_FAILED", "no task appeared for " + component, false);
     }
 
-    void injectInput(org.json.JSONObject request, int displayId, int targetUid, int width,
-            int height, InputInjector.State state, boolean fastPointerMoves) throws BridgeError {
+    void injectInput(org.json.JSONObject request, int displayId, int targetUid, String targetPackage,
+            int width, int height, InputInjector.State state, boolean fastPointerMoves)
+            throws BridgeError {
         inputInjector.inject(
                 request,
                 displayId,
                 targetUid,
+                targetPackage,
                 width,
                 height,
                 state,

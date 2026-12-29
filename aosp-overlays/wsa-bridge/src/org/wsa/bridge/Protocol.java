@@ -1,12 +1,12 @@
 package org.wsa.bridge;
 
-/** Wire constants of the host bridge protocol, version 1.4 (docs/protocol.md). */
+/** Wire constants of the host bridge protocol, version 1.5 (docs/protocol.md). */
 final class Protocol {
     static final int VSOCK_PORT = 0x5753;
     static final int MAGIC = 0x42415357;
     static final int HEADER_SIZE = 16;
     static final int MAJOR = 1;
-    static final int MINOR = 4;
+    static final int MINOR = 5;
 
     static final int MAX_JSON = 64 * 1024;
     static final int MAX_DATA = 1024 * 1024;
@@ -26,9 +26,10 @@ final class Protocol {
     static final int MAX_SCANOUT_ID = 15;
     static final int MIN_DISPLAY_DIMENSION = 64;
     static final int MAX_DISPLAY_DIMENSION = 4096;
-    static final long MAX_DISPLAY_PIXELS = 4L * 1024 * 1024;
+    static final long MAX_DISPLAY_PIXELS = 4096L * 2160L;
     static final int MIN_DISPLAY_DENSITY = 72;
     static final int MAX_DISPLAY_DENSITY = 640;
+    static final int MAX_INPUT_TEXT_LENGTH = 4096;
 
     static final int HELLO = 0x0001;
     static final int PING = 0x0002;

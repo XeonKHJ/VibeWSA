@@ -183,6 +183,76 @@ HostOutputSize GetHostOutputSize(HWND hwnd, bool log)
     return output;
 }
 
+uint32_t QueryWindowAndroidDpi(HWND hwnd)
+{
+    UINT dpi = hwnd ? ::GetDpiForWindow(hwnd) : 0;
+    if (dpi == 0 && hwnd)
+    {
+        const auto monitor = ::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        UINT dpiX = USER_DEFAULT_SCREEN_DPI;
+        UINT dpiY = USER_DEFAULT_SCREEN_DPI;
+        if (monitor && SUCCEEDED(::GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &dpiX, &dpiY)))
+        {
+            dpi = dpiX;
+        }
+    }
+    if (dpi == 0)
+    {
+        dpi = USER_DEFAULT_SCREEN_DPI;
+    }
+    // Map Windows 96 DPI (100%) -> Android 160 mdpi, 144 (150%) -> 240 hdpi, 192 (200%) -> 320 xhdpi.
+    return std::clamp<uint32_t>(
+        static_cast<uint32_t>(std::lround(static_cast<double>(dpi) * 160.0 / 96.0)),
+        120u,
+        640u);
+}
+
+uint32_t QueryMonitorMaxRefreshHz(HWND hwnd)
+{
+    // Query the monitor's highest supported refresh rate at its current resolution (DRR-safe:
+    // does not get fooled when Windows Dynamic Refresh Rate idles down to 60 Hz).
+    const HMONITOR monitor = hwnd
+        ? ::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        : ::MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    if (monitor)
+    {
+        MONITORINFOEXW mi{};
+        mi.cbSize = sizeof(mi);
+        if (::GetMonitorInfoW(monitor, &mi))
+        {
+            DEVMODEW cur{};
+            cur.dmSize = sizeof(cur);
+            if (::EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &cur))
+            {
+                uint32_t bestHz = cur.dmDisplayFrequency;
+                DEVMODEW mode{};
+                mode.dmSize = sizeof(mode);
+                for (DWORD idx = 0; ::EnumDisplaySettingsW(mi.szDevice, idx, &mode); ++idx)
+                {
+                    if (mode.dmPelsWidth == cur.dmPelsWidth
+                        && mode.dmPelsHeight == cur.dmPelsHeight
+                        && mode.dmBitsPerPel == cur.dmBitsPerPel
+                        && mode.dmDisplayFrequency > bestHz
+                        && mode.dmDisplayFrequency <= 240)
+                    {
+                        bestHz = mode.dmDisplayFrequency;
+                    }
+                }
+                if (bestHz >= 60 && bestHz <= 240)
+                {
+                    return bestHz;
+                }
+            }
+        }
+    }
+    const double dwmHz = QueryDwmRefreshHz();
+    if (dwmHz >= 55.0 && dwmHz <= 245.0)
+    {
+        return static_cast<uint32_t>(std::lround(dwmHz));
+    }
+    return 60u;
+}
+
 double QueryDwmRefreshHz()
 {
     DWM_TIMING_INFO ti{};

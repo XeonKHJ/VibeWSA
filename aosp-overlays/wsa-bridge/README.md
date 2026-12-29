@@ -1,6 +1,6 @@
 # WsaBridge（来宾代理）
 
-Android 侧的宿主桥服务，实现 [宿主桥协议](../../docs/protocol.md)（v1.4）。由 `tools/stage-aosp-overlays.sh` 暂存到 `vendor/wsa/wsa-bridge`，并由 `aosp_whp_x86_64` 产品预装到 `system_ext`。
+Android 侧的宿主桥服务，实现 [宿主桥协议](../../docs/protocol.md)（v1.5，服务版本 `0.5.0`）。由 `tools/stage-aosp-overlays.sh` 暂存到 `vendor/wsa/wsa-bridge`，并由 `aosp_whp_x86_64` 产品预装到 `system_ext`。
 
 | 项目 | 选择 | 原因 |
 |---|---|---|
@@ -11,8 +11,8 @@ Android 侧的宿主桥服务，实现 [宿主桥协议](../../docs/protocol.md)
 | 安装 | PackageInstaller 会话，`setAppPackageName` 约束包名；APK 字节只来自宿主连接 | PackageInstaller 默认（`fw.revocable_fd=false`）经 system_server 的 FileBridge 写入暂存文件，应用域无需写 `apk_tmp_file` |
 | 启动 | `getLaunchIntentForPackage` 或已导出的指定 Activity，`FLAG_ACTIVITY_NEW_TASK`（C2/C3 附加 `FLAG_ACTIVITY_MULTIPLE_TASK`）；C2/C3 由 `ActivityOptions.setLaunchDisplayId` 投递到对应硬件 `displayId` | 支持同包多窗独立任务与显示器；目标硬件显示器失败不回退 |
 | C2/C3 显示 | 零编解码、零虚拟显示器：`HardwareDisplayWindow` 通过 `DisplayAddress.Physical.getPort() == scanoutId` 绑定宿主热插拔的 `virtio-gpu` 硬件显示器（`displayId != 0`） | 画面由 SurfaceFlinger + `ranchu HWC3` + `gfxstream` 跨进程零拷贝共享 GPU 纹理直出到 WinUI 3 `SwapChainPanel`，无 `MediaCodec` H.264 与 `0x5754` |
-| C2/C3 输入 | `SetFocus` 门控 + `InputManager.injectInputEvent(..., targetUid)` | 事件同时限定 `displayId` 和目标 UID；`coalesced` drag move 只等待注入结果，关键输入仍等待分发完成 |
-| 动态几何 | 宿主经 `WSA_DISPLAY_CTRL_PIPE` 热更新 `virtio-gpu` scanout 分辨率/刷新率；`UpdateGeometry` 在原地等待 HWC3 同步并同步 DPI，返回 `streamReset=false` | 保留 `displayId` 与 Android Task，不重建连接与虚拟显示器 |
+| C2/C3/F1 输入与 IME | `SetFocus` 门控 + `InputManager.injectInputEvent(..., targetUid)` + 无界面 `WsaImeService` | 事件同时限定 `displayId` 和目标 UID；支持 `pointer`、滚轮 `scroll`（`ACTION_SCROLL`）、`key`（含 `KEYCODE_BACK`）及 UTF-8 `text`（通过 `WsaImeService.commitText` 包隔离直传，不弹软键盘，ASCII 支持 `KeyCharacterMap` 回退）；`coalesced` drag move 只等待注入结果，关键输入仍等待分发完成 |
+| 动态几何 | 宿主经 `WSA_DISPLAY_CTRL_PIPE` 热更新 `virtio-gpu` scanout 分辨率/刷新率（支持至原生 4K `3840×2160`，像素上限 `4096×2160`）；`UpdateGeometry` 在原地等待 HWC3 同步并同步 DPI，返回 `streamReset=false` | 保留 `displayId` 与 Android Task，不重建连接与虚拟显示器 |
 | 发行观察 | `Hello` 报告 build/debuggable/SELinux/ADB-port；`OpenApp.stringExtras` 仅转为 Activity string extra | v1.3/v1.4；D1 不开放 ADB/shell |
 
 日志标签 `WsaBridge`：监听端口、会话建立/替换/结束、安装与硬件显示器窗口映射、被拒绝的请求。

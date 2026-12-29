@@ -7,6 +7,7 @@ public final class BridgeApplication extends Application {
     @Override
     public void onCreate() {
         super.onCreate();
+        WsaImeService.ensureEnabledAndSelected(this);
         new BridgeServer(this).start();
     }
 }

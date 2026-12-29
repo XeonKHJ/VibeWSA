@@ -1,4 +1,4 @@
-# C2/C3/E1 Windows WHP Zero-Copy Host Window
+# C2/C3/E1/F1 Windows WHP Zero-Copy Host Window
 
 This directory contains the unpackaged, self-contained x64 C++/WinRT WinUI 3 host window
 for **Windows 11 x64 Hyper-V WHP (`crosvm --hypervisor whpx` + `virtio-gpu / gfxstream`)**.
@@ -21,12 +21,19 @@ pixel copy** on the render path.
     bound to a WinUI 3 `SwapChainPanel`.
 - **Dynamic hardware display control (`DisplayControlClient`)**:
   - Speaks JSON lines over `--display-ctrl-pipe` (`\\.\pipe\<guid>\wsa-display-ctrl`) to add,
-    resize, and remove hardware `virtio-gpu` scanouts (`scanoutId 1..15`) at 60/120 Hz.
-- **Control channel (`ControlClient`)**:
-  - Speaks [Protocol v1.4](../../../docs/protocol.md) over `--control-pipe`
+    resize, and remove hardware `virtio-gpu` scanouts (`scanoutId 1..15`) up to native 4K UHD
+    (`3840×2160`) at 60/120 Hz.
+  - Supports `--density auto` (tracks monitor DPI via `QueryWindowAndroidDpi`) and `--fps auto`
+    (DRR-safe maximum monitor refresh rate via `EnumDisplaySettingsW`).
+- **Control channel (`ControlClient`) & desktop input**:
+  - Speaks [Protocol v1.5](../../../docs/protocol.md) over `--control-pipe`
     (`\\.\pipe\<guid>\vsock-guest-22355`), opening each app directly on its hardware display
     (`scanoutId`) and keeping task/display identity across in-place `UpdateGeometry`
     (`streamReset: false`).
+  - Forwards pointer, mouse wheel (`kind: "scroll"`), Back navigation (right-click / `XButton1` /
+    `Alt+Left` / `BrowserBack`), and Windows native TSF Chinese/Unicode IME commits via an
+    invisible `TextBox` (`kind: "text"` → guest headless `WsaImeService`), with backwards
+    compatibility when connected to v1.4 guests.
 
 ## Build
 
@@ -44,3 +51,4 @@ Output: `host\src\wsa-c2-window\bin\Release\x64\wsa-c2-window.exe`.
 - **C3 dual-window lifecycle acceptance**: `tools\probe-whp-c3.ps1`
 - **D1 release `user` zero-ADB acceptance**: `tools\probe-whp-d1.ps1`
 - **E1 60/120 Hz + 3D multi-window VRAM stress**: `tools\probe-whp-e1.ps1`
+- **F1 native 4K UHD, auto-DPI/FPS, scroll, Back, and Chinese IME**: `tools\probe-whp-f1.ps1`

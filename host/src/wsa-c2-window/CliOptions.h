@@ -17,12 +17,15 @@ struct CliOptions
     uint32_t height = 1080;
     uint32_t densityDpi = 320;
     uint32_t fps = 60;
+    bool autoDensity = false;
+    bool autoFps = false;
     uint32_t secondWidth = 640;
     uint32_t secondHeight = 960;
     uint32_t secondDensityDpi = 320;
     uint32_t secondFps = 60;
     bool acceptance = false;
     bool c3Acceptance = false;
+    bool f1Acceptance = false;
     bool staticApp = false;
     bool skipInstall = false;
     uint32_t durationSeconds = 10;

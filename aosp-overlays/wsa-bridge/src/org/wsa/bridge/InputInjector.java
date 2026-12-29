@@ -6,13 +6,14 @@ import android.os.InputEventInjectionSync;
 import android.os.SystemClock;
 import android.view.InputDevice;
 import android.view.InputEvent;
+import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 
 import org.json.JSONException;
 import org.json.JSONObject;
 
-/** Injects host keyboard and pointer input into one window's target display and UID. */
+/** Injects host pointer, scroll, keyboard, and IME UTF-8 text input into one window's display and UID. */
 final class InputInjector {
     static final class State {
         private long downTime;
@@ -33,23 +34,30 @@ final class InputInjector {
         }
     }
 
-    void inject(JSONObject request, int displayId, int targetUid, int width, int height,
-            State state, boolean fastPointerMoves) throws BridgeError {
+    void inject(JSONObject request, int displayId, int targetUid, String targetPackage,
+            int width, int height, State state, boolean fastPointerMoves) throws BridgeError {
+        String kind = request.optString("kind", "");
+        if ("text".equals(kind)) {
+            injectText(request, displayId, targetUid, targetPackage);
+            return;
+        }
         long previousDownTime = state.downTime;
         boolean previousPointerDown = state.pointerDown;
-        String kind = request.optString("kind", "");
         InputEvent event;
         boolean pointer = "pointer".equals(kind);
-        if ("pointer".equals(kind)) {
+        boolean scroll = "scroll".equals(kind);
+        if (pointer) {
             event = pointerEvent(request, displayId, width, height, state);
+        } else if (scroll) {
+            event = scrollEvent(request, displayId, width, height);
         } else if ("key".equals(kind)) {
             event = keyEvent(request, displayId);
         } else {
-            throw BridgeError.badRequest("input kind must be pointer or key");
+            throw BridgeError.badRequest("input kind must be pointer, scroll, key or text");
         }
         try {
-            int syncMode = fastPointerMoves && pointer
-                    && "move".equals(request.optString("action", ""))
+            int syncMode = (scroll || (fastPointerMoves && pointer
+                    && "move".equals(request.optString("action", ""))))
                     ? InputEventInjectionSync.WAIT_FOR_RESULT
                     : InputEventInjectionSync.WAIT_FOR_FINISHED;
             boolean injected = inputManager.injectInputEvent(
@@ -80,6 +88,113 @@ final class InputInjector {
         } finally {
             event.recycle();
         }
+    }
+
+    private void injectText(JSONObject request, int displayId, int targetUid, String targetPackage)
+            throws BridgeError {
+        String text = request.optString("text", "");
+        if (text.isEmpty() || text.length() > Protocol.MAX_INPUT_TEXT_LENGTH) {
+            throw BridgeError.badRequest(
+                    "text must be 1.." + Protocol.MAX_INPUT_TEXT_LENGTH + " characters");
+        }
+        // Primary path: headless WsaImeService commits full Unicode (Chinese, emoji, symbols) directly.
+        if (WsaImeService.commitText(targetPackage, text)) {
+            return;
+        }
+        // Fallback when no Android InputConnection is active (e.g. non-text custom canvas):
+        // synthesize physical KeyEvents for ASCII characters routed to (displayId, targetUid).
+        KeyCharacterMap kcm = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
+        KeyEvent[] events = kcm.getEvents(text.toCharArray());
+        if (events == null || events.length == 0) {
+            throw new BridgeError(
+                    "INPUT_REJECTED",
+                    "no active text InputConnection for non-ASCII text on display " + displayId,
+                    false);
+        }
+        long now = SystemClock.uptimeMillis();
+        for (KeyEvent src : events) {
+            KeyEvent ev = KeyEvent.obtain(
+                    now,
+                    now,
+                    src.getAction(),
+                    src.getKeyCode(),
+                    src.getRepeatCount(),
+                    src.getMetaState(),
+                    src.getDeviceId(),
+                    src.getScanCode(),
+                    src.getFlags(),
+                    InputDevice.SOURCE_KEYBOARD,
+                    displayId,
+                    null);
+            try {
+                boolean ok = inputManager.injectInputEvent(
+                        ev, InputEventInjectionSync.WAIT_FOR_FINISHED, targetUid);
+                if (!ok) {
+                    throw new BridgeError("INPUT_REJECTED",
+                            "InputManager rejected text key fallback on display " + displayId,
+                            false);
+                }
+            } catch (SecurityException | IllegalArgumentException | IllegalStateException e) {
+                throw new BridgeError("INPUT_REJECTED",
+                        "cannot inject text fallback on display " + displayId + ": "
+                                + e.getMessage(),
+                        false);
+            } finally {
+                ev.recycle();
+            }
+        }
+    }
+
+    private static MotionEvent scrollEvent(JSONObject request, int displayId, int width,
+            int height) throws BridgeError {
+        double x;
+        double y;
+        try {
+            x = request.getDouble("x");
+            y = request.getDouble("y");
+        } catch (JSONException e) {
+            throw BridgeError.badRequest("scroll x and y are required");
+        }
+        if (!Double.isFinite(x) || !Double.isFinite(y) || x < 0 || y < 0
+                || x > width || y > height) {
+            throw BridgeError.badRequest(
+                    "scroll coordinate must be within 0..width and 0..height");
+        }
+        double vScroll = request.optDouble("vScroll", 0.0);
+        double hScroll = request.optDouble("hScroll", 0.0);
+        if (!Double.isFinite(vScroll) || !Double.isFinite(hScroll)
+                || Math.abs(vScroll) > 100.0 || Math.abs(hScroll) > 100.0
+                || (vScroll == 0.0 && hScroll == 0.0)) {
+            throw BridgeError.badRequest(
+                    "scroll requires finite non-zero vScroll or hScroll within -100..100");
+        }
+        MotionEvent.PointerProperties prop = new MotionEvent.PointerProperties();
+        prop.id = 0;
+        prop.toolType = MotionEvent.TOOL_TYPE_MOUSE;
+        MotionEvent.PointerCoords coord = new MotionEvent.PointerCoords();
+        coord.x = (float) x;
+        coord.y = (float) y;
+        coord.pressure = 0.0f;
+        coord.size = 0.0f;
+        coord.setAxisValue(MotionEvent.AXIS_VSCROLL, (float) vScroll);
+        coord.setAxisValue(MotionEvent.AXIS_HSCROLL, (float) hScroll);
+        long now = SystemClock.uptimeMillis();
+        return MotionEvent.obtain(
+                now,
+                now,
+                MotionEvent.ACTION_SCROLL,
+                1,
+                new MotionEvent.PointerProperties[] {prop},
+                new MotionEvent.PointerCoords[] {coord},
+                request.optInt("metaState", 0),
+                0,
+                1.0f,
+                1.0f,
+                0,
+                0,
+                InputDevice.SOURCE_MOUSE,
+                displayId,
+                0);
     }
 
     private static MotionEvent pointerEvent(JSONObject request, int displayId, int width,
