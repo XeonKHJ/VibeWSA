@@ -51,10 +51,12 @@ A2 已提供 [测试夹具](../aosp-overlays/wsa-tests/README.md)。未裁剪的
 
 ## E. 高刷压测与端到端零拷贝审计（首版终点）
 
-- [ ] **E1：60/120 Hz 高刷与重度 3D 负载稳定性及零拷贝终审。** 在 `aosp_whp_x86_64`（开发与发行态）上执行最终性能、稳定性与安全审计：
-  - **高刷节奏与延迟**：60 Hz 与 120 Hz 全动态/3D 负载 10 秒热稳态测试（呈现新帧率 ≥ 98% 目标刷新率、GPU 交接 P95 延迟显著优于原 Gen 2 H.264 基线）；如实记录物理显示器刷新率状态（外接高刷屏待机时标注已测项与未测项）；
-  - **重度 3D 与多窗并发稳定**：持续 3D Vulkan/GLES 渲染 + 双窗高频并发 resize / 打开 / 关闭稳定性压测，验证显存无泄漏（VRAM 回归稳态）、零 TDR（`GetDeviceRemovedReason()==S_OK`）、零 RenderThread/gfxstream/crosvm 崩溃；
-  - **端到端零拷贝与安全审计**：进程模块与运行期审计确认零 AVC/H.264 编解码器（无 `mfplat`/`msmpeg2vdec`/`MediaCodec` AVC）、渲染主路径零 CPU 像素拷贝/回读、全程非管理员（Medium Integrity）、SELinux `Enforcing` 且 0 AVC 拒绝；
-  - 产出与历史 Hyper-V Gen 2 C3 基线（`milestone/hyperv-gen2-d1-pass`）的量化对比表，清理所有临时 VM 与磁盘镜像。依赖：D1。验收：E1。
+- [x] **E1：60/120 Hz 高刷与重度 3D 负载稳定性及零拷贝终审。** 在 `aosp_whp_x86_64` 开发态（`userdebug`）与发行态（`user`，零 ADB / 无调试串口）上均以**普通用户（Medium Integrity，`S-1-16-8192`）**全量通过最终性能、稳定性与安全审计：
+  - **高刷节奏与延迟（10 s 热稳态，持续 3D OpenGL ES 3×3 旋转着色立方体）：**
+    - `userdebug`：60 Hz **`60.000 fps`**（`P50 0.28 ms` / `P95 0.44 ms`、0 丢帧、宿主 CPU `6.8%`）；120 Hz **`120.000 fps`**（`P50 0.29 ms` / `P95 0.42 ms`、0 丢帧、宿主 CPU `7.9%`）；
+    - `user` 发行版：60 Hz **`59.999 fps`**（`P50 0.28 ms` / `P95 0.39 ms`、0 丢帧、宿主 CPU `6.4%`）；120 Hz **`120.001 fps`**（`P50 0.30 ms` / `P95 0.45 ms`、0 丢帧、宿主 CPU `7.5%`）；
+    - 物理显示器当前为 `3840×2160@60Hz`（DWM `60.00 Hz`），因此 60 Hz 为真实 DWM 60 Hz 锁相，120 Hz 为来宾 120 Hz VSync 到宿主 WinUI 3 Flip-Discard 跨进程零拷贝全速吞吐（物理 120 Hz DWM 锁相待外接屏切至 120 Hz 后可复验，未调用 `SetDisplayConfig` 强改显示模式）。
+  - **重度 3D 与多窗并发稳定（6 轮双窗并发 3D resize + 关闭/重开压测）：** `userdebug` 与 `user` 均 `result=PASS`，VRAM 基线 `39.0 MB` → 6 轮后 `43.5 MB` → 全部关闭后回落至 **`13.8 MB`**（`vram_no_leak=PASS`），进程工作集 `106.8–106.9 MB -> 108.3 MB` 稳定，零 TDR（`device_removed_hr=0x0`）、零崩溃；
+  - **端到端零拷贝与安全终审：** `wsa-c2-window.exe` PE 导入 10 个系统 DLL（**0 个 Media Foundation 编解码器 DLL**），运行期 `mf_codec_loaded=false`、`cpu_pixel_copy_bytes=0`，`WsaBridge` 源码 0 处 `MediaCodec`/`video/avc`/`0x5754`，0 个 `adb.exe`，`SELinux=Enforcing` 且 `wsa_bridge_avc_denials=0`，临时工作盘与进程已全量清理，已产出与历史 Hyper-V Gen 2 C3 基线的量化对比表。证据见 [交接记录](status.md#e1whp--2026-12-29--通过)。依赖：D1。验收：E1。
 
 音频、剪贴板、宿主文件共享、ARM 转译、GMS 与蓝牙外设代理保持在首版 E1 范围之外。

@@ -333,6 +333,31 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass `
 
 预期 `%LOCALAPPDATA%\WsaWhp\logs\d1\d1-summary.txt` 输出 `result=PASS`、`build_type=user`、`host_adb_in_package=False`、`d1_c1_checks=26/26`、`dex_before_marker=AMBER`、`native_marker=BLUE`、`webview_marker=PURPLE`、`dex_after_marker=GREEN`、`userdata_persistence_after_os_replace=PASS`、`d1_c3_zero_copy=PASS` 与 `adb_processes=0`。
 
+## 4.11 E1（WHP）：60/120 Hz 持续 3D 高刷基准、双窗显存稳定性压测与零拷贝终审
+
+**[Windows 普通用户 Medium Integrity，0 ADB]** 分别在开发态（`images\c2`，含来宾 SELinux `Enforcing` 与 0 AVC 检查）与发行态（`images\d1`，`-NoConsole` 无调试串口）运行 `probe-whp-e1.ps1`：
+
+```powershell
+wsl --shutdown
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File tools\probe-whp-e1.ps1 `
+  -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" `
+  -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\e1-userdebug"
+
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File tools\probe-whp-e1.ps1 `
+  -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\d1" `
+  -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\e1-release" `
+  -NoConsole
+```
+
+脚本自动校验 Medium Integrity 令牌、0 个 `adb.exe`、`wsa-c2-window.exe` PE 导入表（0 个 Media Foundation 编解码 DLL）、只读显示设备刷新率状态与镜像 `SHA256SUMS`，随后在持续 3D OpenGL ES（`WsaNativeProbe --extra continuous_3d=true`）下依次完成：
+
+- 60 Hz 10 秒热稳态（门控 `presented_fps >= 58.8`、0 丢帧、GPU 交接延迟与宿主稳态 CPU%）；
+- 120 Hz 10 秒热稳态（门控 `presented_fps >= 117.6`、0 丢帧、GPU 交接延迟与宿主稳态 CPU%）；
+- 6 轮双窗并发 3D 高频 resize（`896×640 / 640×896 / 1024×768 / 720×1080`）+ 关闭/重开压测（门控 `vram_no_leak=PASS`、`device_removed_hr=0x0`、`mf_codec_loaded=false`、`cpu_pixel_copy_bytes=0`）；
+- 运行结束自动清理临时稀疏工作盘，摘要与 3D 截图保存至 `%LOCALAPPDATA%\WsaWhp\logs\{e1-userdebug,e1-release}\`。
+
 ## 5. B1：Hyper-V UEFI 到早期用户空间
 
 需要 A2 生成的 `out/host/linux-x86/bin/extract-ikconfig`，以及 Windows 自带的 `C:\Program Files\WSL\tools\kernel`。

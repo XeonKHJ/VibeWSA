@@ -245,14 +245,12 @@ ZeroCopyWindowSurface::ZeroCopyWindowSurface(
     desc.Scaling = DXGI_SCALING_STRETCH;
     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-    desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    desc.Flags = 0;
 
     com_ptr<IDXGISwapChain1> sc1;
     check_hresult(m_hub.Factory()->CreateSwapChainForComposition(
         m_hub.Device(), &desc, nullptr, sc1.put()));
     m_swapChain = sc1.as<IDXGISwapChain2>();
-    check_hresult(m_swapChain->SetMaximumFrameLatency(2));
-    m_frameWaitable = m_swapChain->GetFrameLatencyWaitableObject();
     SetSwapChainTransform(m_panel.CompositionScaleX(), m_panel.CompositionScaleY());
 
     auto native = m_panel.as<ISwapChainPanelNative>();
@@ -545,11 +543,6 @@ void ZeroCopyWindowSurface::PresentLoop()
             continue;
         }
 
-        if (m_frameWaitable)
-        {
-            ::WaitForSingleObjectEx(m_frameWaitable, 50, FALSE);
-        }
-
         try
         {
             if (surf->width != m_swapW || surf->height != m_swapH)
@@ -562,7 +555,7 @@ void ZeroCopyWindowSurface::PresentLoop()
                     m_swapW,
                     m_swapH,
                     DXGI_FORMAT_B8G8R8A8_UNORM,
-                    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT));
+                    0));
                 m_dispatcher.TryEnqueue([this] {
                     try
                     {

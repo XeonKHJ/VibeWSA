@@ -583,6 +583,14 @@ void C3Application::StartSession()
             {
                 m_acceptanceRunning.store(true, std::memory_order_release);
             }
+            try
+            {
+                const uint32_t maxFps = std::max(m_options.fps, m_options.secondFps);
+                m_displayCtrl->ResizeDisplay(0, 256, 256, 160, maxFps);
+            }
+            catch (...)
+            {
+            }
             for (auto& runtime : m_windows)
             {
                 OpenRemoteRuntime(*runtime, runtime->windowId);

@@ -1,8 +1,8 @@
 # 交接记录
 
-**状态：WHP 零拷贝 PoC 1–4、A3、B1、B2、C1、C2、C3 与 D1（`aosp_whp_x86_64-cp4a-user` 发行构建、无 ADB / 无调试串口、OS 分区替换保留加密 userdata 与 C1/C3 发行态全量回归）均已通过（2026-12-29）；A1、A2 基线沿用；历史 Hyper-V Gen 2 A1–D1 里程碑已归档于 `milestone/hyperv-gen2-d1-pass`。**
+**状态：WHP + `crosvm` + `virtio-gpu / gfxstream` 跨进程零拷贝 WinUI 3 全路线（PoC 1–4、A3、B1、B2、C1、C2、C3、D1 与终点 E1）已全部通过实机验收（2026-12-29）；A1、A2 基线沿用；历史 Hyper-V Gen 2 A1–D1 里程碑归档于 `milestone/hyperv-gen2-d1-pass`。**
 
-**下一项：E1 — 60/120 Hz 高刷与重度 3D 负载稳定性及端到端零拷贝终审（首版终点）。** 在 `aosp_whp_x86_64` 上执行 60 Hz 与 120 Hz 持续 3D OpenGL ES 零拷贝基准（目标 ≥ 98% 刷新率）、双窗高频并发 3D resize/关闭/重开 6 轮显存无泄漏与零 TDR 压测、端到端 PE 导入/运行期零编解码/零 CPU 拷贝/非管理员/SELinux 终审，并产出与历史 Gen 2 C3 基线的量化对比表。
+**下一项：首版 WHP 路线（A1–E1）已全部完成并达成收口。** 后续若扩展音频、剪贴板、文件共享或物理 120 Hz DWM 锁相复验，可在首版基线之上另行立项。
 
 | 项目 | 当前记录 |
 |---|---|
@@ -13,8 +13,46 @@
 | Windows WHP 宿主 | Windows 11 x64；`HypervisorPlatform=Enabled`（`WHvGetCapability(HypervisorPresent)=1`）；GPU `Intel(R) Arc(TM) 140V GPU (16GB)` 驱动 `32.0.101.8991` / Vulkan `1.4.356`；Rust `1.88.0`、LLVM `23.1.7`（`clang-cl`）、VS 18 Community（MSVC `14.51.36231`）、Vulkan SDK `1.4.370.0`、Windows SDK `10.0.28000.0`、.NET 10 |
 | WHP PoC 1–4 实测 | **全部通过（2026-12-29，普通用户 Medium Integrity）**：冷启动 109.1 s / 暖启动 12.5–16.1 s、SELinux `Enforcing`、真实 Intel Arc 140V Vulkan 1.4 / ANGLE GLES 3.2（零 SwiftShader）、跨进程零拷贝 WinUI 3（60 Hz `60.09 fps / P50 0.36 ms`；120 Hz **`118.51 fps / P50 0.33 ms / P95 0.46 ms`**，零 H.264、零 CPU 拷贝、零 TDR）、`libslirp` HTTP 200/301、非管理员 `AF_VSOCK` / `virtio-console` Named Pipe |
 | 历史 Gen 2 基线 | Git 标签 `milestone/hyperv-gen2-d1-pass`（`a6848e2`）：Gen 2 H.264 C2 `30.9 fps / P95 27.194 ms`，C3 双窗 `29.1–31.0 fps / P95 10.6–45.5 ms`，D1 `user` 无 ADB PASS |
-| 验收进度（WHP 路线） | A1、A2、WHP PoC 1–4、**A3、B1、B2、C1、C2、C3、D1 通过**；E1 待执行 |
-| 已知待解决项 | 夜间验收时外接 4K@120Hz 屏（`DELL S3225QC`）处于待机 `Status=Unknown`，因此 60.02/75.03 Hz 为真实 DWM vblank 锁相、120 Hz 为来宾 120 Hz VSync + 无锁零拷贝吞吐，物理 120 Hz DWM 锁相待外接屏唤醒后于 E1 复验（原 B2 `WsaNativeProbe` AHB 竞态已通过 `ResourceTracker.cpp` 互斥锁根治并通过 3/3 验收） |
+| 验收进度（WHP 路线） | **A1、A2、WHP PoC 1–4、A3、B1、B2、C1、C2、C3、D1、E1 全部通过（首版收口）** |
+| 已知未验证边界 | 1) 验收机当前仅单活动显示器且工作在 `3840×2160@60Hz`（DWM `60.00 Hz`），因此 60 Hz 为真实 DWM 60 Hz 锁相，120 Hz 为来宾 120 Hz VSync 到宿主 Flip-Discard 跨进程零拷贝全速吞吐（`120.000–120.001 fps`），物理 120 Hz DWM 锁相与真实跨多 DPI 显示器拖动保持“未验证”；2) D1 使用仓库外自有校验密钥生成 `dev-keys` raw 构建，正式对外发布须替换为受保护外部密钥签名产生 `release-keys`。 |
+
+### E1（WHP） — 2026-12-29 — 通过
+
+- **环境：** Windows 11 x64 原生**普通用户 Medium Integrity**（`S-1-16-8192`，`BUILTIN\Administrators = deny-only`），0 个 `adb.exe` 进程；GPU `Intel(R) Arc(TM) 140V GPU (16GB)`（驱动 `32.0.101.8991` / Vulkan `1.4.356`），只读显示审计报告活动显示器 `3840×2160@60Hz`（DWM `60.00 Hz`，未调用 `SetDisplayConfig`）；分别在开发态 `%LOCALAPPDATA%\WsaWhp\images\c2`（`userdebug`）与发行态 `%LOCALAPPDATA%\WsaWhp\images\d1`（`user`，`-NoConsole` 无调试串口）执行全量验收。
+- **性能关键修复（本次 E1 调优并固化）：**
+  - 移除 `ZeroCopyPipeline.cpp` 中冗余的 `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` 等待，避免 60 Hz DWM 延迟信号量阻塞 >60 Hz 的 Flip-Discard 呈现；
+  - 在 `main.cpp` 与 `C3Application.cpp` 中，窗口打开前通过 `WSA_DISPLAY_CTRL_PIPE` 将隐藏占位主屏（`scanout 0`）缩减为 `256×256` 并同步其 EDID 刷新率至窗口目标 FPS（60 Hz / 120 Hz），消除 Android 17 `SurfaceFlinger` 隐藏主屏 720×1280 重复合成与 `Follower 60Hz` / `Pacesetter 120Hz` 调度偏差（使 120 Hz 持续 3D 帧率从 `93.1 fps` 精确跃升至 **`120.000 fps`**，60 Hz 精确锁定 **`60.000 fps`**）。
+- **实际命令与结果：**
+  - **[Windows 普通用户 Medium Integrity，0 ADB — `userdebug`]** `powershell -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-e1.ps1 -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\e1-userdebug"` → 退出码 0，`result=PASS`：
+    - 60 Hz 持续 3D（10 s 热稳态，Intel Arc 140V ANGLE GLES 3.2 3×3 旋转着色立方体）：**`bench60_presented_fps=60.000`**（100.0%）、`drop_rate=0.000`、GPU 交接延迟 **`P50 0.28 ms` / `P95 0.44 ms`**、宿主总 CPU **`6.8%`**、`vram_peak_mb=30.8`、`working_set_mb=106.6`；
+    - 120 Hz 持续 3D（10 s 热稳态）：**`bench120_presented_fps=120.000`**（100.0%）、`drop_rate=0.000`、GPU 交接延迟 **`P50 0.29 ms` / `P95 0.42 ms`**、宿主总 CPU **`7.9%`**、`vram_peak_mb=30.8`、`working_set_mb=106.4`；
+    - 6 轮双窗高频并发 3D resize（`896×640 / 640×896 / 1024×768 / 720×1080`）+ 窗口关闭/重开显存稳定性压测：`vram_baseline_mb=39.0` → `vram_after_cycles_mb=43.5` → 全部关闭后回落至 **`vram_after_close_mb=13.8`**（`vram_no_leak=PASS`）、`ws_baseline_mb=106.9` → `ws_after_close_mb=108.3`、**`device_removed_hr=0x0`**（0 TDR）、0 崩溃；
+    - 来宾安全审计：`guest_getenforce=Enforcing`、`wsa_bridge_avc_denials=0`、`shutdown_rc=0`。
+  - **[Windows 普通用户 Medium Integrity，0 ADB，无调试串口 — `user` 发行版]** `powershell -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-e1.ps1 -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\d1" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\e1-release" -NoConsole` → 退出码 0，`result=PASS`：
+    - 60 Hz 持续 3D：**`bench60_presented_fps=59.999`**（99.998%）、`drop_rate=0.000`、**`P50 0.28 ms` / `P95 0.39 ms`**、宿主总 CPU **`6.4%`**；
+    - 120 Hz 持续 3D：**`bench120_presented_fps=120.001`**（100.0%）、`drop_rate=0.000`、**`P50 0.30 ms` / `P95 0.45 ms`**、宿主总 CPU **`7.5%`**；
+    - 6 轮双窗并发 3D 压测：`vram_baseline_mb=39.0` → `vram_after_cycles_mb=43.5` → **`vram_after_close_mb=13.8`**（`vram_no_leak=PASS`）、`ws_baseline_mb=106.8` → `ws_after_close_mb=108.3`、`device_removed_hr=0x0`。
+  - **端到端零编解码 / 零拷贝 / 可复现性终审：**
+    - PE 导入表审计：`wsa-c2-window.exe` 仅导入 10 个系统 DLL，**0 个 Media Foundation 编解码器 DLL**（`mfplat`/`mfcore`/`msmpeg2vdec` 均不存在）；运行期 `mf_codec_loaded=false`、`cpu_pixel_copy_bytes=0`；
+    - `aosp-overlays/wsa-bridge/**/*.java` 检索 `MediaCodec|video/avc|0x5754` 命中 **0 处**；
+    - 清理所有临时 `work-disks` 与草稿脚本后，残留 `crosvm`/`wsa-c2-window`/`adb` 进程均为 **0**；
+    - **[WSL]** `tools/verify-aosp-tree.sh` 全部 **PASS**（源码树完全可从本仓库复现）。
+- **与历史 Hyper-V Gen 2 基线（`milestone/hyperv-gen2-d1-pass`）量化对比：**
+
+| 指标维度 | 历史 Hyper-V Gen 2（H.264 路线，`milestone/hyperv-gen2-d1-pass`） | 新 WHP 跨进程零拷贝路线（`aosp_whp_x86_64`，2026-12-29 实测） | 改进幅度 |
+|---|---|---|---|
+| 宿主运行权限 | 必须管理员（High Integrity，Hyper-V + `AF_HYPERV`） | **普通用户（Medium Integrity，`S-1-16-8192`，`Administrators=deny-only`）** | 彻底去除管理员依赖 |
+| GPU 渲染路径 | 软件 VKMS + SwiftShader（GPU-P 阻塞） | **真实 Intel Arc 140V Vulkan 1.4 / ANGLE GLES 3.2（零 SwiftShader）** | 软件 → 真实硬件 GPU |
+| 画面传输链路 | 来宾 `MediaCodec` H.264 软编 → `AF_HYPERV` → 宿主 MF H.264 解码 | **跨进程 Win32 NT Handle（D3D11 共享纹理）+ 双向 `ID3D11Fence` 零拷贝** | 0 编解码、0 CPU 像素拷贝 |
+| 单窗动态/3D 帧率 | C2 `30.900 fps`（2D 计时器，30 fps 上限） | E1 60 Hz **`60.000 fps`**（`user` `59.999`）；120 Hz **`120.000 fps`**（`user` `120.001`） | **2× – 3.9×**（且为重度 3D） |
+| 双窗并发帧率（C3） | `29.1 – 31.0 fps`（6 vCPU，软件 H.264） | **`57.50 / 57.50 fps`**（`userdebug`） / **`40.74 / 40.74 fps`**（`user`），4 vCPU | **1.4× – 2.0×** 且少 2 vCPU |
+| 画面交接 P95 延迟 | C2 `27.194 ms`；C3 `10.6 – 45.5 ms` | C2 **`0.36 ms`**；C3 **`0.29 – 0.37 ms`**；E1 120 Hz 3D **`0.42 – 0.45 ms`** | **降低 60× – 100×** |
+| 冷启动耗时 | ~60 – 120+ s（含 GRUB/UEFI 与 FBE 初始化） | **`17.6 – 19.8 s`**（暖启 **`9.9 – 11.4 s`**） | **缩短 3× – 6×** |
+| 120 Hz 3D 宿主总 CPU | 无法达到 120 Hz（30 Hz H.264 软编高占 CPU） | **`6.4% – 7.9%`**（`crosvm + wsa-c2-window` 合计） | 极低 CPU 占用 |
+| 多窗压测 VRAM / TDR | 高分辨率代际偶发软件 Codec2 首帧失败 | 6 轮双窗 3D resize/开闭后 VRAM 回归 **`13.8 MB`**，**`0x0` 零 TDR** | 显存无泄漏、零崩溃 |
+| 安全与零 ADB 发行 | D1 `user` 通过（需管理员 `AF_HYPERV`） | D1 `user` 零 ADB / 无串口 / 普通用户 / SELinux `Enforcing` / 0 AVC | 同级安全 + 零提权 |
+
+- **证据：** `%LOCALAPPDATA%\WsaWhp\logs\e1-userdebug\{e1-summary.txt,e1-3d-60hz.png,e1-3d-120hz.png,e1-stress.stdout.log}` 与 `%LOCALAPPDATA%\WsaWhp\logs\e1-release\{e1-summary.txt,e1-3d-60hz.png,e1-3d-120hz.png,e1-stress.stdout.log}`。
 
 ### D1（WHP） — 2026-12-29 — 通过
 

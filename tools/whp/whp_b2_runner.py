@@ -271,6 +271,11 @@ class WhpGuestSession:
         ]
         for tok in cmdline_tokens:
             args.extend(["--params", tok])
+        primary_display = (
+            "displays=[[mode=windowed[256,256],hidden=true,dpi=[160,160],refresh-rate=60]]"
+            if self.enable_zerocopy
+            else "displays=[[mode=windowed[720,1280],hidden=true,dpi=[320,320],refresh-rate=60]]"
+        )
         args.extend([
             "--block", f"path={self.disk_dir / 'os.img'},pci-address=00:01.0",
             "--block", f"path={self.disk_dir / 'userdata.img'},pci-address=00:02.0",
@@ -279,7 +284,7 @@ class WhpGuestSession:
             "--gpu",
             "backend=gfxstream,context-types=gfxstream-vulkan:gfxstream-composer,"
             "egl=false,gles=false,glx=false,surfaceless=false,vulkan=true,wsi=vk,"
-            "displays=[[mode=windowed[720,1280],hidden=true,dpi=[320,320],refresh-rate=60]]",
+            + primary_display,
             "--serial", f"hardware=serial,num=1,type=file,path={self.run_log_dir / 'earlycon.log'},earlycon=true",
             "--serial", f"hardware=virtio-console,num=1,type=file,path={self.run_log_dir / 'kernel_hvc0.log'},console=true",
         ])

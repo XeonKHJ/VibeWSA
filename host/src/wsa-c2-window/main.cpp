@@ -484,6 +484,16 @@ struct C2Application : ApplicationT<C2Application>
                     std::cout << "install=ok\n";
                 }
 
+                // Align hidden primary placeholder display (scanout 0) refresh rate with requested target FPS
+                // so Android SurfaceFlinger's scheduler cadence matches both 60 Hz and 120+ Hz windows cleanly.
+                try
+                {
+                    m_displayCtrl->ResizeDisplay(0, 256, 256, 160, g_options.fps);
+                }
+                catch (...)
+                {
+                }
+
                 // Allocate hotplugged hardware virtio-gpu scanout and register WinUI SwapChainPanel BEFORE OpenApp
                 const uint32_t scanoutId = m_displayCtrl->AddDisplay(
                     g_options.width, g_options.height, g_options.densityDpi, g_options.fps);
