@@ -1,8 +1,8 @@
 # 交接记录
 
-**状态：WHP 零拷贝 PoC 1–4、A3、B1、B2、C1、C2（单窗跨进程零拷贝 WinUI 3）与 C3（双窗跨进程零拷贝与完整窗口生命周期 + C1 26/26 & B2 回归）均已通过（2026-12-29）；A1、A2 基线沿用；历史 Hyper-V Gen 2 A1–D1 里程碑已归档于 `milestone/hyperv-gen2-d1-pass`。**
+**状态：WHP 零拷贝 PoC 1–4、A3、B1、B2、C1、C2、C3 与 D1（`aosp_whp_x86_64-cp4a-user` 发行构建、无 ADB / 无调试串口、OS 分区替换保留加密 userdata 与 C1/C3 发行态全量回归）均已通过（2026-12-29）；A1、A2 基线沿用；历史 Hyper-V Gen 2 A1–D1 里程碑已归档于 `milestone/hyperv-gen2-d1-pass`。**
 
-**下一项：D1 — `aosp_whp_x86_64-cp4a-user` 发行构建与无 ADB 验收。** 使用自有发行密钥构建 `user` 镜像并通过 `audit-whp-release.sh`（`ro.debuggable=0`、无 `adbd`/TCP 5555、20 项硬件 feature 撤销），在普通用户（Medium Integrity）无 ADB 与无调试串口环境下验证 `Hello` 安全状态、AMBER/BLUE/PURPLE 视觉 marker、OS 分区替换保留 `metadata` + 加密 `userdata` 后重启 `run=1 -> 2`（GREEN marker），并同 `user` 镜像重跑 C1（26/26）与 C3 双窗口零拷贝回归。
+**下一项：E1 — 60/120 Hz 高刷与重度 3D 负载稳定性及端到端零拷贝终审（首版终点）。** 在 `aosp_whp_x86_64` 上执行 60 Hz 与 120 Hz 持续 3D OpenGL ES 零拷贝基准（目标 ≥ 98% 刷新率）、双窗高频并发 3D resize/关闭/重开 6 轮显存无泄漏与零 TDR 压测、端到端 PE 导入/运行期零编解码/零 CPU 拷贝/非管理员/SELinux 终审，并产出与历史 Gen 2 C3 基线的量化对比表。
 
 | 项目 | 当前记录 |
 |---|---|
@@ -13,8 +13,32 @@
 | Windows WHP 宿主 | Windows 11 x64；`HypervisorPlatform=Enabled`（`WHvGetCapability(HypervisorPresent)=1`）；GPU `Intel(R) Arc(TM) 140V GPU (16GB)` 驱动 `32.0.101.8991` / Vulkan `1.4.356`；Rust `1.88.0`、LLVM `23.1.7`（`clang-cl`）、VS 18 Community（MSVC `14.51.36231`）、Vulkan SDK `1.4.370.0`、Windows SDK `10.0.28000.0`、.NET 10 |
 | WHP PoC 1–4 实测 | **全部通过（2026-12-29，普通用户 Medium Integrity）**：冷启动 109.1 s / 暖启动 12.5–16.1 s、SELinux `Enforcing`、真实 Intel Arc 140V Vulkan 1.4 / ANGLE GLES 3.2（零 SwiftShader）、跨进程零拷贝 WinUI 3（60 Hz `60.09 fps / P50 0.36 ms`；120 Hz **`118.51 fps / P50 0.33 ms / P95 0.46 ms`**，零 H.264、零 CPU 拷贝、零 TDR）、`libslirp` HTTP 200/301、非管理员 `AF_VSOCK` / `virtio-console` Named Pipe |
 | 历史 Gen 2 基线 | Git 标签 `milestone/hyperv-gen2-d1-pass`（`a6848e2`）：Gen 2 H.264 C2 `30.9 fps / P95 27.194 ms`，C3 双窗 `29.1–31.0 fps / P95 10.6–45.5 ms`，D1 `user` 无 ADB PASS |
-| 验收进度（WHP 路线） | A1、A2、WHP PoC 1–4、**A3、B1、B2、C1、C2、C3 通过**；D1、E1 待执行 |
+| 验收进度（WHP 路线） | A1、A2、WHP PoC 1–4、**A3、B1、B2、C1、C2、C3、D1 通过**；E1 待执行 |
 | 已知待解决项 | 夜间验收时外接 4K@120Hz 屏（`DELL S3225QC`）处于待机 `Status=Unknown`，因此 60.02/75.03 Hz 为真实 DWM vblank 锁相、120 Hz 为来宾 120 Hz VSync + 无锁零拷贝吞吐，物理 120 Hz DWM 锁相待外接屏唤醒后于 E1 复验（原 B2 `WsaNativeProbe` AHB 竞态已通过 `ResourceTracker.cpp` 互斥锁根治并通过 3/3 验收） |
+
+### D1（WHP） — 2026-12-29 — 通过
+
+- **环境：**
+  - **[WSL 2 Ubuntu 26.04]** `~/aosp/src`（`android-17.0.0_r2`，manifest `b8f54f6e...`，`verify-aosp-tree.sh` 全部 PASS，含 166 个补丁文件校验），30 GiB RAM / 20 GiB swap；自有签名密钥位于仓库外 `~/aosp/src/out/wsa-release/platform.{pk8,x509.pem}`。
+  - **[Windows 11 x64 原生普通用户 Medium Integrity]** `S-1-16-8192`（`BUILTIN\Administrators = deny-only`），0 个 `adb.exe` 进程，无调试串口（`console=ttynull`，无 `hvc1`）；WHP 运行时 `crosvm.exe`（`d880559ea095...`）+ `gfxstream_backend.dll`（`312cdd90c297...`）+ `libslirp-0.dll`（`af8f2ed82fa4...`）。
+- **构建、审计与打包命令：**
+  - **[WSL]** `export WSA_RELEASE_CERTIFICATE=out/wsa-release/platform && lunch aosp_whp_x86_64-cp4a-user && GOMEMLIMIT=8GiB GOGC=50 GOMAXPROCS=2 m installclean && m -j4 WsaBridge wsa_whp_overlay_frameworks_base_core WsaDexProbe WsaNativeProbe WsaWebViewProbe droid` → 退出码 0（53,050 steps，日志 `~/aosp/logs/whp-d1-user-build.log`）。
+  - **[WSL]** `bash tools/audit-whp-release.sh` → **7/7 PASS**（`ro.build.type=user`、`ro.debuggable=0`、`ro.secure=1`、`dev-keys`、无 TCP ADB/debug 属性、无 `adbd`/受禁包、20 项未实现硬件 feature 显式 `unavailable`、`WsaBridge`/ART/ranchu HWC3 完备）。
+  - **[WSL]** 打包两套镜像：1) 验收包 `%LOCALAPPDATA%\WsaWhp\images\d1`（`WSA_PACKAGE_INCLUDE_DEV_TOOLS=0 WSA_PACKAGE_INCLUDE_TEST_APKS=1`，零 `adb.exe`，`os_img_sha256=beb14c2f...`）；2) 纯发行替换包 `%LOCALAPPDATA%\WsaWhp\images\d1-release`（`WSA_PACKAGE_INCLUDE_DEV_TOOLS=0 WSA_PACKAGE_INCLUDE_TEST_APKS=0`，零 `adb.exe`、零测试 APK，`os_img_sha256=92d0e0a6...`，`system_sha256=e164912d...` / `vendor_sha256=009dc029...` 逐字节一致，`metadata_offset_bytes=2739929088`）。
+- **实际验收命令与结果：**
+  - **[Windows 普通用户 Medium Integrity，0 ADB，无调试串口]** `powershell -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-d1.ps1 -ReplacementImageDir "$env:LOCALAPPDATA\WsaWhp\images\d1-release"` → 退出码 0，`result=PASS`（总耗时 `3m33s`）：
+    - 校验 `d1` 与 `d1-release` 全部 `SHA256SUMS` 与 `host_adb_in_package=False`；
+    - **独立 `user` C1 控制验收：** `d1_c1_checks=26/26` PASS（冷启建连 `19.1 s`，安装 `0.7 s`，`Hello` 报告 `server=org.wsa.bridge/0.4.0`、`fingerprint=Android/aosp_whp_x86_64/wsa_whp_x86_64:17/CP4A.261205.010/eng:user/dev-keys`、`buildType=user`、`buildTags=dev-keys`、`secure=true`、`debuggable=false`、`selinuxEnforced=true`、`adbTcpPort=-1`）；
+    - **Boot 1（首启三类 APK + 硬件 GPU）：**
+      - `WsaDexProbe`（`d1-dex-before.png`）：视觉检测与人工核查均为 **AMBER** marker，`run=1`、`releaseType=user`、`debuggableApp=false`、`featureAudit=PASS`、LAN `http://192.168.50.1/` HTTP 200、`C2_OK`、`presented_fps=32.006`、`zero_copy_nt_handle=true`、`cpu_pixel_copy_bytes=0`、`mf_codec_loaded=false`、`device_removed_hr=0x0`；
+      - `WsaNativeProbe`（`d1-native.png`）：**BLUE** marker，界面完整渲染 `native-ok abi=x86_64`、`vulkan-ok device=Virtio-GPU GFXStream (Intel(R) Arc(TM) 140V GPU (16GB)) vendor=0x8086 type=3 ahardwarebuffer=allocated format=37 memory-type=0 gpu-submit=success stage=wait`、`egl-ok renderer=ANGLE (Intel, Vulkan 1.4.356 ...)` OpenGL ES 3.2；
+      - `WsaWebViewProbe`（`d1-webview.png`）：**PURPLE** `D1_WEBVIEW_PASS` marker 与 `webview-ok 360x540`；
+    - **OS 分区替换与加密数据持久化：** 停机后仅将纯发行包 `d1-release\os.img` 分区 1–8（`[1 MiB, 2739929088)`）覆盖至工作盘，校验 64 MiB `metadata` 分区 SHA-256 逐字节一致（`af6463c1e7e5ad76==af6463c1e7e5ad76`），独立加密 `userdata.img` 保持不变；
+    - **Boot 2（替换后重启 + C3 发行态回归）：**
+      - `WsaDexProbe --skip-install`（`d1-dex-after.png`）：视觉检测与人工核查切换为 **GREEN** marker 且界面显示 **`run=2`**（`userdata_persistence_after_os_replace=PASS`）；
+      - 同 `user` 镜像无 ADB 跑通 C3 双窗零拷贝全量回归（`d1_c3_zero_copy=PASS`：`w1_fps=40.74`、`w2_fps=40.74`、`w1_p50_ms=0.31` / **`w1_p95_ms=0.41`**、`w2_p50_ms=0.24` / **`w2_p95_ms=0.39`**、`drop_rate=0.0000`、`vram_start_mb=10.8` → `vram_peak_mb=24.8` → `vram_end_mb=13.9`、`cpu_pixel_copy_bytes=0`、`mf_codec_loaded=false`、`device_removed_hr=0x0`）。
+- **备注：** 本次使用仓库外自有 D1 校验私钥生成 `dev-keys` raw 构建以验证非 `test-keys` 签名与 OS 分区替换；正式对外发行前仍须使用受保护外部密钥对 target-files 后签名产生 `release-keys`。
+- **证据：** `%LOCALAPPDATA%\WsaWhp\images\{d1,d1-release}\{manifest.txt,SHA256SUMS}`、`%LOCALAPPDATA%\WsaWhp\logs\d1\{d1-summary.txt,d1-c1.stdout.log,d1-dex-before.png,d1-dex-after.png,d1-native.png,d1-webview.png,d1-c3-release.png,d1-c3-release-w2.png}` 与 WSL `~/aosp/logs/whp-d1-user-build.log`。
 
 ### C3（WHP） — 2026-12-29 — 通过
 

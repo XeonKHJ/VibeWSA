@@ -8,6 +8,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -58,6 +59,7 @@ def main() -> int:
     parser.add_argument("--wait-seconds", type=int, default=240)
     parser.add_argument("--skip-sha-verify", action="store_true")
     parser.add_argument("--no-console", action="store_true", help="Release user build mode: no hvc1 shell, shutdown via VM stop")
+    parser.add_argument("--keep-work-disks", action="store_true")
     args = parser.parse_args()
 
     runtime_dir = Path(args.runtime_dir).resolve()
@@ -167,6 +169,9 @@ def main() -> int:
     except Exception:
         session.clean_shutdown(timeout=15.0)
         raise
+    finally:
+        if not args.keep_work_disks and work_disk_dir.exists():
+            shutil.rmtree(work_disk_dir, ignore_errors=True)
 
     # Also verify kernel_hvc0.log has zero wsa_bridge_app AVC denials
     klog = log_dir / "vm" / "kernel_hvc0.log"

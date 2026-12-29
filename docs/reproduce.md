@@ -292,6 +292,47 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-b2.ps1 `
 
 `probe-whp-c2.ps1` 与 `probe-whp-c3.ps1` 会自动通过 `vswhere` 定位 MSBuild 并编译 `host\src\wsa-c2-window\wsa-c2-window.vcxproj`（x64 Release），随后以 Medium Integrity 令牌校验 `zero_copy_nt_handle=true`、`cpu_pixel_copy_bytes=0`、`mf_codec_loaded=false`、`device_removed_hr=0x0`、`adb_processes=0`、输入隔离、原生几何变化与 SELinux 0 AVC 拒绝。预期摘要与截图输出至 `%LOCALAPPDATA%\WsaWhp\logs\{c2,c3}\`。
 
+## 4.10 D1（WHP）：`aosp_whp_x86_64-cp4a-user` 发行构建与零 ADB 验收
+
+**[WSL]** 准备仓库外发行签名密钥（首次运行 `prepare-wsa-release-key.sh` 生成至 `~/aosp/src/out/wsa-release`，不提交仓库），执行 `m installclean`、构建 `user` 变体、运行 `audit-whp-release.sh` 并分别打包带测试 APK 的 `d1` 验收包与纯发行替换包 `d1-release`（均不含 `adb.exe`）：
+
+```bash
+export AOSP_SOURCE_ROOT=~/aosp/src
+bash "$WSA_REPO/tools/stage-aosp-overlays.sh"
+bash "$WSA_REPO/tools/verify-aosp-tree.sh"
+
+cd ~/aosp/src
+source build/envsetup.sh
+if [[ ! -f out/wsa-release/platform.pk8 ]]; then
+  WSA_RELEASE_KEY_DIR="$HOME/aosp/src/out/wsa-release" bash "$WSA_REPO/tools/prepare-wsa-release-key.sh"
+fi
+export WSA_RELEASE_CERTIFICATE=out/wsa-release/platform
+lunch aosp_whp_x86_64-cp4a-user
+export GOMEMLIMIT=8GiB GOGC=50 GOMAXPROCS=2
+m installclean
+m -j4 WsaBridge wsa_whp_overlay_frameworks_base_core WsaDexProbe WsaNativeProbe WsaWebViewProbe droid
+
+AOSP_SOURCE_ROOT="$AOSP_SOURCE_ROOT" bash "$WSA_REPO/tools/audit-whp-release.sh"
+
+OUTPUT_DIRECTORY=/mnt/c/Users/<you>/AppData/Local/WsaWhp/images/d1 \
+  WSA_PACKAGE_OVERWRITE=1 WSA_PACKAGE_INCLUDE_DEV_TOOLS=0 WSA_PACKAGE_INCLUDE_TEST_APKS=1 \
+  bash "$WSA_REPO/tools/package-whp-aosp.sh"
+OUTPUT_DIRECTORY=/mnt/c/Users/<you>/AppData/Local/WsaWhp/images/d1-release \
+  WSA_PACKAGE_OVERWRITE=1 WSA_PACKAGE_INCLUDE_DEV_TOOLS=0 WSA_PACKAGE_INCLUDE_TEST_APKS=0 \
+  bash "$WSA_REPO/tools/package-whp-aosp.sh"
+```
+
+**[Windows 普通用户 Medium Integrity，0 ADB，无调试串口]** 关闭 WSL 后运行 D1 发行验收（含独立 C1 26/26、Boot 1 AMBER/BLUE/PURPLE、从 `d1-release` 仅替换 OS 分区 1–8 且校验 64 MiB `metadata` 分区 SHA-256 不变、Boot 2 GREEN `run=2` 持久化与 C3 双窗零拷贝回归）：
+
+```powershell
+wsl --shutdown
+powershell.exe -NoProfile -ExecutionPolicy Bypass `
+  -File tools\probe-whp-d1.ps1 `
+  -ReplacementImageDir "$env:LOCALAPPDATA\WsaWhp\images\d1-release"
+```
+
+预期 `%LOCALAPPDATA%\WsaWhp\logs\d1\d1-summary.txt` 输出 `result=PASS`、`build_type=user`、`host_adb_in_package=False`、`d1_c1_checks=26/26`、`dex_before_marker=AMBER`、`native_marker=BLUE`、`webview_marker=PURPLE`、`dex_after_marker=GREEN`、`userdata_persistence_after_os_replace=PASS`、`d1_c3_zero_copy=PASS` 与 `adb_processes=0`。
+
 ## 5. B1：Hyper-V UEFI 到早期用户空间
 
 需要 A2 生成的 `out/host/linux-x86/bin/extract-ikconfig`，以及 Windows 自带的 `C:\Program Files\WSL\tools\kernel`。

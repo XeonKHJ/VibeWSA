@@ -11,6 +11,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -373,6 +374,14 @@ class WhpGuestSession:
         raise TimeoutError(f"Guest did not reach sys.boot_completed=1 within {timeout}s")
 
     def clean_shutdown(self, timeout: float = 45.0) -> int:
+        def kill_process_tree(pid: int) -> None:
+            subprocess.run(
+                ["taskkill.exe", "/PID", str(pid), "/T", "/F"],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
         if self.proc and self.proc.poll() is None:
             if not self.no_console:
                 try:
@@ -383,21 +392,25 @@ class WhpGuestSession:
                 try:
                     rc = self.proc.wait(timeout=timeout)
                 except subprocess.TimeoutExpired:
-                    self.proc.terminate()
+                    kill_process_tree(self.proc.pid)
                     try:
                         rc = self.proc.wait(timeout=10)
                     except subprocess.TimeoutExpired:
                         self.proc.kill()
                         rc = self.proc.wait(timeout=5)
             else:
-                self.proc.terminate()
+                # Release user build has no debug console; let ext4 commit flush briefly, then terminate full run-mp tree.
+                time.sleep(2.0)
+                kill_process_tree(self.proc.pid)
                 try:
-                    rc = self.proc.wait(timeout=15)
+                    rc = self.proc.wait(timeout=10)
                 except subprocess.TimeoutExpired:
                     self.proc.kill()
                     rc = self.proc.wait(timeout=5)
         else:
             rc = self.proc.returncode if self.proc else -1
+            if self.proc:
+                kill_process_tree(self.proc.pid)
         self.stop_flag = True
         if self.console:
             self.console.close()
@@ -407,6 +420,15 @@ class WhpGuestSession:
             self._stdout_f.close()
         if self._stderr_f:
             self._stderr_f.close()
+        # Wait briefly for Windows block-worker handles on os.img / userdata.img to release.
+        os_img = self.disk_dir / "os.img"
+        if os_img.is_file():
+            for _ in range(40):
+                try:
+                    with os_img.open("r+b"):
+                        break
+                except OSError:
+                    time.sleep(0.15)
         return rc
 
 
@@ -417,6 +439,7 @@ def main() -> int:
     parser.add_argument("--log-dir", required=True)
     parser.add_argument("--network-url", default="")
     parser.add_argument("--skip-sha-verify", action="store_true")
+    parser.add_argument("--keep-work-disks", action="store_true")
     args = parser.parse_args()
 
     runtime_dir = Path(args.runtime_dir).resolve()
@@ -674,6 +697,9 @@ def main() -> int:
     except Exception:
         boot2.clean_shutdown(timeout=15.0)
         raise
+    finally:
+        if not args.keep_work_disks and work_disk_dir.exists():
+            shutil.rmtree(work_disk_dir, ignore_errors=True)
 
     results["result"] = "PASS"
     summary_lines = [f"{k}={v}" for k, v in results.items()]

@@ -44,10 +44,10 @@ A2 已提供 [测试夹具](../aosp-overlays/wsa-tests/README.md)。未裁剪的
 
 ## D. WHP 发行收敛
 
-- [ ] **D1：`aosp_whp_x86_64-cp4a-user` 发行构建与无 ADB 验收。** 发行目标 `user` 构建通过 release audit（`ro.debuggable=0`、无 `adbd` APEX / TCP 5555、`wsa_excluded_hardware.xml` 撤销未实现硬件 feature），在**普通用户（Medium Integrity）**下完成：
-  - 全程零 ADB 冷启动、DEX/x86_64 JNI/WebView、真实硬件 GPU 检查；
-  - 仅替换 OS 镜像分区（保留 `metadata` 与加密 `userdata`）后重启，验证 `run=1 -> 2` 与视觉 marker 切换；
-  - 同一 `user` 构建重跑无 ADB C1（26/26）与 C3 双窗口零拷贝全量回归。依赖：C3。验收：D1。
+- [x] **D1：`aosp_whp_x86_64-cp4a-user` 发行构建与无 ADB 验收。** 发行目标 `user` 构建通过 `audit-whp-release.sh`（7/7 PASS：`ro.build.type=user`、`ro.debuggable=0`、`ro.secure=1`、`dev-keys`、无 `adbd` APEX / TCP 5555、20 项硬件 feature 显式 `unavailable`），并生成含校验 APK 的 `d1` 包与零 ADB / 零测试 APK 的纯发行 `d1-release` 包；在**普通用户（Medium Integrity，`S-1-16-8192`）**、0 个 `adb.exe`、无调试串口下全量通过：
+  - 独立运行 `user` 发行态 C1 控制验收 **26/26 PASS**（`Hello` 返回 `buildType=user`, `buildTags=dev-keys`, `secure=true`, `debuggable=false`, `selinuxEnforced=true`, `adbTcpPort=-1`）；
+  - 首启零拷贝验证 `WsaDexProbe`（**AMBER** marker、`run=1`、`releaseType=user`、`debuggableApp=false`、`featureAudit=PASS`、LAN HTTP 200）、`WsaNativeProbe`（**BLUE** marker、Intel Arc 140V Direct Vulkan + `AHardwareBuffer` + ANGLE GLES 3.2）与 `WsaWebViewProbe`（**PURPLE** `D1_WEBVIEW_PASS` + `webview-ok 360x540`）；
+  - 停机后仅用纯发行 `d1-release\os.img` 替换分区 1–8（`metadata` 64 MiB 分区 SHA-256 `af6463c1e7e5ad76` 逐字节不变、独立 `userdata.img` 保留）并重启，验证 `WsaDexProbe` 视觉切换为 **GREEN** marker（`run=2` 加密数据持久化），并同 `user` 镜像无 ADB 跑通 C3 双窗口零拷贝全量回归（`w1_fps=40.74` / `w2_fps=40.74`、P95 `0.41 / 0.39 ms`、0 丢帧、`cpu_pixel_copy_bytes=0`、`mf_codec_loaded=false`）。证据见 [交接记录](status.md#d1whp--2026-12-29--通过)。依赖：C3。验收：D1。
 
 ## E. 高刷压测与端到端零拷贝审计（首版终点）
 
