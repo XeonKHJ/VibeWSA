@@ -69,6 +69,9 @@ struct AndroidWindow : std::enable_shared_from_this<AndroidWindow>
     bool haveSavedOuterRect{};
     bool imeComposing{};
     bool clearingImeBox{};
+    uint64_t imeFlushGen{};
+    std::wstring lastImeCompositionText;
+    winrt::Microsoft::UI::Dispatching::DispatcherQueueTimer imeFlushTimer{nullptr};
     bool pointerDown{};
     std::vector<ActiveTouchContact> touchContacts;
     std::wstring activeTouchSource{L"touchscreen"};
@@ -130,6 +133,7 @@ struct AndroidWindow : std::enable_shared_from_this<AndroidWindow>
         winrt::Windows::Foundation::IInspectable const& sender,
         winrt::Microsoft::UI::Xaml::Input::PointerRoutedEventArgs const& args);
     void SendBackKey();
+    void ScheduleImeFlush(bool afterCompositionEnd);
     void FlushImeBox();
     void SendText(winrt::hstring const& text);
     void SendKey(winrt::Windows::System::VirtualKey key, bool down, uint32_t repeat);

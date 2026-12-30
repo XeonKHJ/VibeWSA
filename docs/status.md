@@ -26,7 +26,8 @@
 - **关键试错与修复：**
   1. `wsa-window-host.exe` 在连续多轮短生命周期窗口关闭自动退出时，WinUI 3 `Application::Exit()` 清理偶发滞留导致 `EnsureWindowHostRunning` 误判进程仍在运行并苦等已停机的 `wsa-ui` 管道；在 `EnsureWindowHostRunning` 增加 `Ping(1000ms)` 探测与自动清理重拉、在 `HandleLaunch` 增加一次重试、在 `Finalize` 增加 1.5 s 守护进程退场看门狗后彻底消除；
   2. Android 17 `InetAddress.getLoopbackAddress()` 固定返回 IPv6 `::1`，导致 `ProxyTunnel` 仅监听 `[::1]:18080` 而 `127.0.0.1:18080` 被拒并令 `HttpURLConnection` 回退直连；改为显式 `InetAddress.getByAddress(new byte[]{127,0,0,1})` 并用 `Os.read`/`Os.write` 直读写 `AF_VSOCK` 后，代理隧道一次命中且 0 AVC；
-  3. 同步更新 `tools/whp/whp_f4_runner.py` 协议版本断言从 `== "1.7"` 改为 `>= (1, 7)` 以兼容 v1.8+。
+  3. 同步更新 `tools/whp/whp_f4_runner.py` 协议版本断言从 `== "1.7"` 改为 `>= (1, 7)` 以兼容 v1.8+；
+  4. **实机人工交互中文输入法修复（2026-12-31）**：在真实 Windows 11 微软拼音（TSF）输入“你好”时，WinUI 3 `TextBox` 触发 `TextCompositionEnded` 时 `imeBox.Text()` 仍可能保留预编辑串 `ni'hao`，旧代码同步读取并立即 `Text(L"")` 清空导致发送 `ni'hao` 且冲掉“你好”。在 `host/window-host/AndroidWindow.{h,cpp}` 补齐 `TextCompositionChanged`、改为 `DispatcherQueuePriority::Low` 延迟读取清空（若结束时仍为预编辑串则等待 45 ms 让 TSF 最终 `TextChanged` 落盘）、过滤 `VK_PROCESSKEY` 与 `imeBox` 聚焦冒泡按键，并在 `WindowHostApp.cpp` 补齐守护进程 `win_input` 错误检查；实机设置搜索框人工验证中文“你好”上屏通过。
 - **实际命令与结果（全部为 Windows 普通用户 Medium Integrity `S-1-16-8192`、0 个 `adb.exe`，关闭 WSL 后 5 套实机验证全通，结束后 0 残留进程）：**
   - **F5 动态网络专项**：`tools\probe-whp-f5.ps1 -SkipBuild` → **`WHP F5 ACCEPTANCE PASSED`**（`protocol=1.8`、`pe_mf_codec_imports=0` 对 `wsa-window-host.exe` 与 `wsa-daemon.exe` 均通过）：
     - 初始 `wsa-ctl net status`：`hostOnline=true`、`hostBestIfIndex=24`、`hostDnsServers=["192.168.50.1"]` == `slirpDns.active_dns_servers=["192.168.50.1:53"]`、`virtioNet.status_acked=true`、`virtioNet.link_up=true`；

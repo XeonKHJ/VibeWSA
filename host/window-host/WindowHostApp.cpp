@@ -1289,7 +1289,12 @@ void WindowHostApp::SendInput(AndroidWindow& win, const JsonObject& payload, boo
                 JsonObject req;
                 req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"win_input"));
                 req.SetNamedValue(L"payload", copy);
-                m_daemonClient->Call(req, std::chrono::seconds(10));
+                const auto resp = m_daemonClient->Call(req, std::chrono::seconds(10));
+                if (!resp.GetNamedBoolean(L"ok", false))
+                {
+                    throw std::runtime_error(
+                        ToUtf8(resp.GetNamedString(L"error", L"win_input failed").c_str()));
+                }
             }
             else if (m_control)
             {

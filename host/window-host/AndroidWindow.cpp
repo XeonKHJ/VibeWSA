@@ -139,8 +139,8 @@ void AndroidWindow::Initialize(std::optional<PointInt32> initialPosition)
     panel.ManipulationMode(ManipulationModes::None);
 
     imeBox = TextBox();
-    imeBox.Width(1.0);
-    imeBox.Height(1.0);
+    imeBox.Width(2.0);
+    imeBox.Height(24.0);
     imeBox.MinWidth(0.0);
     imeBox.MinHeight(0.0);
     imeBox.Padding(Thickness{0, 0, 0, 0});
@@ -270,19 +270,38 @@ void AndroidWindow::ConfigureEvents()
 
     imeBox.TextCompositionStarted([this](TextBox const&, TextCompositionStartedEventArgs const&) {
         imeComposing = true;
+        ++imeFlushGen;
+        if (imeFlushTimer)
+        {
+            imeFlushTimer.Stop();
+        }
     });
+    imeBox.TextCompositionChanged(
+        [this](TextBox const&, TextCompositionChangedEventArgs const& args) {
+            imeComposing = (args.Length() > 0);
+            lastImeCompositionText = imeBox.Text().c_str();
+            ++imeFlushGen;
+            if (imeFlushTimer)
+            {
+                imeFlushTimer.Stop();
+            }
+        });
     imeBox.TextCompositionEnded([this](TextBox const&, TextCompositionEndedEventArgs const&) {
         imeComposing = false;
-        FlushImeBox();
+        // Never read or clear imeBox.Text synchronously inside TextCompositionEnded:
+        // WinUI 3 RichEdit / Windows 11 TSF (e.g. Microsoft Pinyin) may still hold the
+        // pre-edit string (such as "ni'hao") until TSF finishes posting the final committed
+        // Chinese text ("你好") on the next message turn.
+        ScheduleImeFlush(true);
     });
     imeBox.TextChanged([this](IInspectable const&, TextChangedEventArgs const&) {
         if (!imeComposing && !clearingImeBox)
         {
-            FlushImeBox();
+            ScheduleImeFlush(false);
         }
     });
     imeBox.PreviewKeyDown([this](IInspectable const&, KeyRoutedEventArgs const& args) {
-        if (imeComposing)
+        if (imeComposing || static_cast<uint32_t>(args.Key()) == VK_PROCESSKEY)
         {
             return;
         }
@@ -301,7 +320,7 @@ void AndroidWindow::ConfigureEvents()
         }
     });
     imeBox.PreviewKeyUp([this](IInspectable const&, KeyRoutedEventArgs const& args) {
-        if (imeComposing)
+        if (imeComposing || static_cast<uint32_t>(args.Key()) == VK_PROCESSKEY)
         {
             return;
         }
@@ -309,9 +328,19 @@ void AndroidWindow::ConfigureEvents()
     });
 
     root.KeyDown([this](IInspectable const&, KeyRoutedEventArgs const& args) {
-        if (imeComposing)
+        if (imeComposing || static_cast<uint32_t>(args.Key()) == VK_PROCESSKEY)
         {
             return;
+        }
+        const bool useImeText = app->NegotiatedMinor() >= 5;
+        if (useImeText && imeBox && root.XamlRoot())
+        {
+            const auto focusedEl = FocusManager::GetFocusedElement(root.XamlRoot());
+            if (focusedEl == imeBox && !IsControlOrShortcutVirtualKey(args.Key()))
+            {
+                // Avoid sending spurious Space/digit keys that just committed an IME candidate.
+                return;
+            }
         }
         if (((::GetKeyState(VK_MENU) < 0) && args.Key() == Windows::System::VirtualKey::Left)
             || args.Key() == Windows::System::VirtualKey::GoBack)
@@ -324,7 +353,7 @@ void AndroidWindow::ConfigureEvents()
         args.Handled(true);
     });
     root.KeyUp([this](IInspectable const&, KeyRoutedEventArgs const& args) {
-        if (imeComposing)
+        if (imeComposing || static_cast<uint32_t>(args.Key()) == VK_PROCESSKEY)
         {
             return;
         }
@@ -534,6 +563,10 @@ void AndroidWindow::Minimize()
 
 void AndroidWindow::CloseFromUi()
 {
+    if (imeFlushTimer)
+    {
+        imeFlushTimer.Stop();
+    }
     if (!closed.exchange(true, std::memory_order_acq_rel))
     {
         if (window)
@@ -843,13 +876,75 @@ void AndroidWindow::SendTouchSnapshot(hstring action, uint32_t actionIndex, bool
     app->SendInput(*this, payload, coalescableMove);
 }
 
+void AndroidWindow::ScheduleImeFlush(bool afterCompositionEnd)
+{
+    if (!imeBox || !dispatcher || closed.load(std::memory_order_acquire))
+    {
+        return;
+    }
+    const uint64_t gen = ++imeFlushGen;
+    if (imeFlushTimer)
+    {
+        imeFlushTimer.Stop();
+    }
+
+    const std::wstring curText = imeBox.Text().c_str();
+    const bool stillPreEdit =
+        afterCompositionEnd && !curText.empty() && !lastImeCompositionText.empty()
+        && curText == lastImeCompositionText;
+
+    if (stillPreEdit)
+    {
+        // Out-of-process Windows 11 TSF (TextInputHost / Microsoft Pinyin) may fire
+        // TextCompositionEnded slightly before delivering the finalized TextChanged("你好").
+        // Wait briefly for the committed replacement; if TextChanged arrives sooner it bumps
+        // imeFlushGen, cancels this timer, and flushes the committed text immediately.
+        if (!imeFlushTimer)
+        {
+            imeFlushTimer = dispatcher.CreateTimer();
+            imeFlushTimer.IsRepeating(false);
+            imeFlushTimer.Interval(std::chrono::milliseconds(45));
+            auto weak = weak_from_this();
+            imeFlushTimer.Tick([weak](DispatcherQueueTimer const& timer, IInspectable const&) {
+                timer.Stop();
+                if (auto self = weak.lock())
+                {
+                    if (!self->closed.load(std::memory_order_acquire)
+                        && !self->imeComposing
+                        && !self->clearingImeBox)
+                    {
+                        self->FlushImeBox();
+                    }
+                }
+            });
+        }
+        imeFlushTimer.Start();
+        return;
+    }
+
+    auto weak = weak_from_this();
+    dispatcher.TryEnqueue(DispatcherQueuePriority::Low, [weak, gen] {
+        if (auto self = weak.lock())
+        {
+            if (!self->closed.load(std::memory_order_acquire)
+                && !self->imeComposing
+                && !self->clearingImeBox
+                && self->imeFlushGen == gen)
+            {
+                self->FlushImeBox();
+            }
+        }
+    });
+}
+
 void AndroidWindow::FlushImeBox()
 {
-    if (!imeBox || clearingImeBox)
+    if (!imeBox || clearingImeBox || imeComposing)
     {
         return;
     }
     const auto text = imeBox.Text();
+    lastImeCompositionText.clear();
     if (text.empty())
     {
         return;
