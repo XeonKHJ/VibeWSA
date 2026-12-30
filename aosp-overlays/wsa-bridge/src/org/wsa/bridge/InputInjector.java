@@ -4,6 +4,7 @@ import android.content.Context;
 import android.hardware.input.InputManager;
 import android.os.InputEventInjectionSync;
 import android.os.SystemClock;
+import android.view.Display;
 import android.view.InputDevice;
 import android.view.InputEvent;
 import android.view.KeyCharacterMap;
@@ -60,8 +61,13 @@ final class InputInjector {
                     && "move".equals(request.optString("action", ""))))
                     ? InputEventInjectionSync.WAIT_FOR_RESULT
                     : InputEventInjectionSync.WAIT_FOR_FINISHED;
-            boolean injected = inputManager.injectInputEvent(
-                    event, syncMode, targetUid);
+            // Each WHP window owns an exclusive hardware displayId != DEFAULT_DISPLAY.
+            // Display-scoped injection guarantees zero cross-window leakage while allowing
+            // legitimate cross-UID child activities/dialogs inside the window (e.g. Settings Search,
+            // PermissionController, DocumentsUI). Keep targetUid scoping on DEFAULT_DISPLAY.
+            boolean injected = (displayId != Display.DEFAULT_DISPLAY)
+                    ? inputManager.injectInputEvent(event, syncMode)
+                    : inputManager.injectInputEvent(event, syncMode, targetUid);
             if (!injected) {
                 throw new BridgeError("INPUT_REJECTED",
                         "InputManager rejected the event for display " + displayId, false);
@@ -98,7 +104,7 @@ final class InputInjector {
                     "text must be 1.." + Protocol.MAX_INPUT_TEXT_LENGTH + " characters");
         }
         // Primary path: headless WsaImeService commits full Unicode (Chinese, emoji, symbols) directly.
-        if (WsaImeService.commitText(targetPackage, text)) {
+        if (WsaImeService.commitText(displayId, targetPackage, text)) {
             return;
         }
         // Fallback when no Android InputConnection is active (e.g. non-text custom canvas):
@@ -127,8 +133,11 @@ final class InputInjector {
                     displayId,
                     null);
             try {
-                boolean ok = inputManager.injectInputEvent(
-                        ev, InputEventInjectionSync.WAIT_FOR_FINISHED, targetUid);
+                boolean ok = (displayId != Display.DEFAULT_DISPLAY)
+                        ? inputManager.injectInputEvent(
+                                ev, InputEventInjectionSync.WAIT_FOR_FINISHED)
+                        : inputManager.injectInputEvent(
+                                ev, InputEventInjectionSync.WAIT_FOR_FINISHED, targetUid);
                 if (!ok) {
                     throw new BridgeError("INPUT_REJECTED",
                             "InputManager rejected text key fallback on display " + displayId,

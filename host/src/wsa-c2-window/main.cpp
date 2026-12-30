@@ -1257,6 +1257,7 @@ struct C2Application : ApplicationT<C2Application, Microsoft::UI::Xaml::Markup::
         payload.SetNamedValue(L"text", JsonValue::CreateStringValue(text));
         QueueControl([this, payload = std::move(payload)]() mutable {
             if (m_geometryTransition.load(std::memory_order_acquire)) return;
+            payload.SetNamedValue(L"geometryVersion", JsonValue::CreateNumberValue(g_geometryVersion.load(std::memory_order_acquire)));
             try
             {
                 m_control->Input(payload);
@@ -1305,8 +1306,10 @@ struct C2Application : ApplicationT<C2Application, Microsoft::UI::Xaml::Markup::
             | (::GetKeyState(VK_MENU) < 0 ? 2u : 0u)
             | (::GetKeyState(VK_CONTROL) < 0 ? 0x1000u : 0u);
         payload.SetNamedValue(L"metaState", JsonValue::CreateNumberValue(metaState));
-        QueueControl([this, payload = std::move(payload)]() mutable {
-            if (m_geometryTransition.load(std::memory_order_acquire)) return;
+        const uint32_t queuedVersion = g_geometryVersion.load(std::memory_order_acquire);
+        QueueControl([this, queuedVersion, payload = std::move(payload)]() mutable {
+            if (m_geometryTransition.load(std::memory_order_acquire)
+                || queuedVersion != g_geometryVersion.load(std::memory_order_acquire)) return;
             try
             {
                 m_control->Input(payload);
@@ -1334,6 +1337,9 @@ struct C2Application : ApplicationT<C2Application, Microsoft::UI::Xaml::Markup::
         up.SetNamedValue(L"action", JsonValue::CreateStringValue(L"up"));
         QueueControl([this, down = std::move(down), up = std::move(up)]() mutable {
             if (m_geometryTransition.load(std::memory_order_acquire)) return;
+            const auto ver = JsonValue::CreateNumberValue(g_geometryVersion.load(std::memory_order_acquire));
+            down.SetNamedValue(L"geometryVersion", ver);
+            up.SetNamedValue(L"geometryVersion", JsonValue::CreateNumberValue(g_geometryVersion.load(std::memory_order_acquire)));
             try
             {
                 m_control->Input(down);
@@ -1375,8 +1381,10 @@ struct C2Application : ApplicationT<C2Application, Microsoft::UI::Xaml::Markup::
         payload.SetNamedValue(L"pressure", JsonValue::CreateNumberValue(point.Properties().Pressure()));
         payload.SetNamedValue(L"button", JsonValue::CreateNumberValue(
             point.Properties().IsLeftButtonPressed() ? 1 : 0));
-        QueueControl([this, payload = std::move(payload)]() mutable {
-            if (m_geometryTransition.load(std::memory_order_acquire))
+        const uint32_t queuedVersion = g_geometryVersion.load(std::memory_order_acquire);
+        QueueControl([this, queuedVersion, payload = std::move(payload)]() mutable {
+            if (m_geometryTransition.load(std::memory_order_acquire)
+                || queuedVersion != g_geometryVersion.load(std::memory_order_acquire))
             {
                 return;
             }
@@ -1426,6 +1434,7 @@ struct C2Application : ApplicationT<C2Application, Microsoft::UI::Xaml::Markup::
         payload.SetNamedValue(L"metaState", JsonValue::CreateNumberValue(metaState));
         QueueControl([this, payload = std::move(payload)]() mutable {
             if (m_geometryTransition.load(std::memory_order_acquire)) return;
+            payload.SetNamedValue(L"geometryVersion", JsonValue::CreateNumberValue(g_geometryVersion.load(std::memory_order_acquire)));
             try
             {
                 m_control->Input(payload);

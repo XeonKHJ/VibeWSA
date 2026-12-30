@@ -7,6 +7,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
 import android.util.Log;
+import android.view.Display;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 
@@ -84,10 +85,13 @@ public final class WsaImeService extends InputMethodService {
     }
 
     /**
-     * Commits UTF-8 text into the currently active InputConnection if it belongs to targetPackageName.
-     * Returns true if committed via IME, false if no matching InputConnection is active.
+     * Commits UTF-8 text into the currently active InputConnection for the focused window display.
+     * On dedicated hardware displays (displayId != DEFAULT_DISPLAY), allows cross-UID child
+     * activities inside that display (e.g. Settings Search, PermissionController, DocumentsUI)
+     * while still refusing cross-display commits when the IME is attached to a different secondary
+     * display. On DEFAULT_DISPLAY, enforces exact targetPackageName matching.
      */
-    static boolean commitText(String targetPackageName, String text) {
+    static boolean commitText(int displayId, String targetPackageName, String text) {
         WsaImeService service = sInstance;
         if (service == null || text == null || text.isEmpty()) {
             return false;
@@ -101,7 +105,20 @@ public final class WsaImeService extends InputMethodService {
                     return;
                 }
                 EditorInfo ei = service.getCurrentInputEditorInfo();
-                if (targetPackageName != null && !targetPackageName.isEmpty()
+                int imeDisplayId = Display.DEFAULT_DISPLAY;
+                try {
+                    imeDisplayId = service.getDisplayId();
+                } catch (RuntimeException ignored) {
+                    // Service context may not be attached to a display yet.
+                }
+                if (displayId != Display.DEFAULT_DISPLAY) {
+                    if (imeDisplayId != Display.DEFAULT_DISPLAY && imeDisplayId != displayId) {
+                        Log.w(TAG, "WsaImeService refused cross-display text commit: imeDisplay="
+                                + imeDisplayId + " targetDisplay=" + displayId);
+                        result.complete(false);
+                        return;
+                    }
+                } else if (targetPackageName != null && !targetPackageName.isEmpty()
                         && ei != null && ei.packageName != null
                         && !targetPackageName.equals(ei.packageName)) {
                     Log.w(TAG, "WsaImeService refused cross-package text commit: active="

@@ -1080,8 +1080,18 @@ void C3Application::HandleWindowClosed(WindowRuntime& runtime)
 
 void C3Application::SendInput(WindowRuntime& runtime, const JsonObject& payload)
 {
-    QueueControl([this, &runtime, copy = payload] {
+    QueueControl([this, &runtime, copy = payload]() mutable {
         if (!m_control || !runtime.remoteOpen.load() || runtime.geometryTransition.load()) return;
+        const auto kind = copy.GetNamedString(L"kind", L"");
+        const uint32_t currentVer = runtime.geometryVersion.load(std::memory_order_acquire);
+        if (kind == L"key" || kind == L"text")
+        {
+            copy.SetNamedValue(L"geometryVersion", JsonValue::CreateNumberValue(currentVer));
+        }
+        else if (static_cast<uint32_t>(copy.GetNamedNumber(L"geometryVersion", 0)) != currentVer)
+        {
+            return;
+        }
         try { m_control->Input(copy); }
         catch (const std::exception& e)
         {
