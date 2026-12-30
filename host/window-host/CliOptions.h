@@ -10,6 +10,9 @@ struct CliOptions
     std::wstring controlPipePath;
     std::wstring displayCtrlPipePath;
     std::wstring zeroCopyPipePath;
+    std::wstring daemonPipePath;
+    std::wstring uiPipePath;
+    bool launcherMode = false;
     std::filesystem::path apkPath;
     std::filesystem::path screenshotPath;
     std::filesystem::path secondScreenshotPath;
@@ -48,6 +51,11 @@ struct CliOptions
     bool IsAutomated() const noexcept
     {
         return acceptance || c3Acceptance || f1Acceptance || stressCycles > 0;
+    }
+
+    bool IsDaemonAttached() const noexcept
+    {
+        return !daemonPipePath.empty();
     }
 };
 

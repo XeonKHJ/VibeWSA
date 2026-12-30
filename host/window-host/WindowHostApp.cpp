@@ -7,10 +7,33 @@ using namespace Microsoft::UI::Dispatching;
 using namespace Microsoft::UI::Windowing;
 using namespace Microsoft::UI::Xaml;
 using namespace Microsoft::UI::Xaml::Controls;
+using namespace Microsoft::UI::Xaml::Media;
+using Windows::ApplicationModel::DataTransfer::DataPackageOperation;
+using Windows::ApplicationModel::DataTransfer::StandardDataFormats;
 using Windows::Data::Json::JsonObject;
 using Windows::Data::Json::JsonValue;
 using Windows::Foundation::IInspectable;
 using Windows::Graphics::PointInt32;
+using Windows::Graphics::SizeInt32;
+using Windows::Storage::StorageFile;
+
+namespace
+{
+JsonObject MakeUiOk()
+{
+    JsonObject obj;
+    obj.SetNamedValue(L"ok", JsonValue::CreateBooleanValue(true));
+    return obj;
+}
+
+JsonObject MakeUiErr(const std::string& msg)
+{
+    JsonObject obj;
+    obj.SetNamedValue(L"ok", JsonValue::CreateBooleanValue(false));
+    obj.SetNamedValue(L"error", JsonValue::CreateStringValue(winrt::to_hstring(msg)));
+    return obj;
+}
+}  // namespace
 
 WindowHostApp::WindowHostApp(CliOptions options, std::atomic<int>* exitCodeOut)
     : m_options(std::move(options)), m_exitCodeOut(exitCodeOut)
@@ -45,8 +68,16 @@ void WindowHostApp::OnLaunched(LaunchActivatedEventArgs const&)
 
     m_hub = std::make_unique<ZeroCopyHub>(m_options.zeroCopyPipePath);
     m_hub->Start();
-    m_displayCtrl = std::make_unique<DisplayControlClient>(m_options.displayCtrlPipePath);
     StartControlWorker();
+
+    if (m_options.IsDaemonAttached())
+    {
+        m_uiDispatcher = DispatcherQueue::GetForCurrentThread();
+        StartDaemonMode();
+        return;
+    }
+
+    m_displayCtrl = std::make_unique<DisplayControlClient>(m_options.displayCtrlPipePath);
 
     WindowConfig primaryCfg;
     primaryCfg.packageName = m_options.packageName;
@@ -99,9 +130,530 @@ void WindowHostApp::OnLaunched(LaunchActivatedEventArgs const&)
     m_uiDispatcher.TryEnqueue([this] { NotifyWindowLoaded(); });
 }
 
+void WindowHostApp::StartDaemonMode()
+{
+    m_daemonClient = std::make_unique<DaemonRpcClient>(m_options.daemonPipePath);
+    try
+    {
+        JsonObject req;
+        req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"status"));
+        const auto resp = m_daemonClient->Call(req, std::chrono::seconds(10));
+        if (resp.GetNamedBoolean(L"ok", false))
+        {
+            m_daemonMinor.store(
+                static_cast<uint32_t>(resp.GetNamedNumber(L"protocolMinor", 6)),
+                std::memory_order_release);
+            m_sessionId = ToUtf8(resp.GetNamedString(L"sessionId", L"").c_str());
+        }
+    }
+    catch (const std::exception& e)
+    {
+        std::cerr << "daemon initial status query failed: " << e.what() << '\n';
+    }
+
+    m_controlReady.store(true, std::memory_order_release);
+    StartStatisticsTimer();
+
+    if (m_options.launcherMode)
+    {
+        OpenLauncherWindow();
+    }
+
+    m_uiRpcServer = std::make_unique<DaemonRpcServer>(
+        m_options.uiPipePath,
+        [this](const JsonObject& req) { return HandleDaemonUiRpc(req); });
+    m_uiRpcServer->Start();
+    std::cout << "window_host_daemon_ready ui_pipe=" << Narrow(m_options.uiPipePath) << '\n';
+}
+
+JsonObject WindowHostApp::HandleDaemonUiRpc(const JsonObject& req)
+{
+    const std::string cmd = ToUtf8(req.GetNamedString(L"cmd", L"").c_str());
+    if (cmd == "status")
+    {
+        auto resp = MakeUiOk();
+        size_t openCount = 0;
+        {
+            std::lock_guard lk(m_windowsMutex);
+            openCount = m_windows.size();
+        }
+        resp.SetNamedValue(L"windowCount", JsonValue::CreateNumberValue(static_cast<double>(openCount)));
+        resp.SetNamedValue(L"luidMatched", JsonValue::CreateBooleanValue(m_hub->LuidMatched()));
+        return resp;
+    }
+    if (cmd == "open_window")
+    {
+        return HandleDaemonOpenWindow(req);
+    }
+    if (cmd == "close_window")
+    {
+        return HandleDaemonCloseWindow(req);
+    }
+    if (cmd == "open_launcher")
+    {
+        RunOnUi([this] { OpenLauncherWindow(); });
+        return MakeUiOk();
+    }
+    if (cmd == "quit")
+    {
+        std::thread([this] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            Finalize(0);
+        }).detach();
+        return MakeUiOk();
+    }
+    return MakeUiErr("unknown ui rpc cmd: " + cmd);
+}
+
+JsonObject WindowHostApp::HandleDaemonOpenWindow(const JsonObject& req)
+{
+    const uint32_t winId = static_cast<uint32_t>(req.GetNamedNumber(L"windowId", 1));
+    WindowConfig cfg;
+    cfg.packageName = ToUtf8(req.GetNamedString(L"packageName", L"").c_str());
+    cfg.activity = ToUtf8(req.GetNamedString(L"activity", L"").c_str());
+    cfg.width = static_cast<uint32_t>(req.GetNamedNumber(L"width", 720));
+    cfg.height = static_cast<uint32_t>(req.GetNamedNumber(L"height", 1080));
+    cfg.autoDensity = req.GetNamedBoolean(L"autoDensity", false);
+    cfg.autoFps = req.GetNamedBoolean(L"autoFps", false);
+    cfg.densityDpi = static_cast<uint32_t>(req.GetNamedNumber(L"densityDpi", 320));
+    cfg.fps = static_cast<uint32_t>(req.GetNamedNumber(L"fps", 60));
+    if (req.HasKey(L"screenshotPath"))
+    {
+        cfg.screenshotPath = req.GetNamedString(L"screenshotPath", L"").c_str();
+    }
+    if (req.HasKey(L"stringExtras"))
+    {
+        const auto ex = req.GetNamedObject(L"stringExtras");
+        for (const auto& kv : ex)
+        {
+            cfg.stringExtras[ToUtf8(kv.Key().c_str())] = ToUtf8(kv.Value().GetString().c_str());
+        }
+    }
+    cfg.title = L"WSA - " + Widen(cfg.packageName);
+    const bool waitForFrame = req.GetNamedBoolean(L"waitForFrame", false);
+
+    auto win = std::make_shared<AndroidWindow>(this, winId, std::move(cfg));
+    RunOnUi([&win] { win->Initialize(std::nullopt); });
+
+    // 1. Ask daemon to allocate virtio-gpu hardware scanout
+    JsonObject prepReq;
+    prepReq.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"win_prepare_scanout"));
+    prepReq.SetNamedValue(L"width", JsonValue::CreateNumberValue(win->config.width));
+    prepReq.SetNamedValue(L"height", JsonValue::CreateNumberValue(win->config.height));
+    prepReq.SetNamedValue(L"densityDpi", JsonValue::CreateNumberValue(win->config.densityDpi));
+    prepReq.SetNamedValue(L"fps", JsonValue::CreateNumberValue(win->config.fps));
+    const auto prepResp = m_daemonClient->Call(prepReq, std::chrono::seconds(30));
+    if (!prepResp.GetNamedBoolean(L"ok", false))
+    {
+        RunOnUi([&win] { win->CloseFromUi(); });
+        return prepResp;
+    }
+    const uint32_t scanoutId = static_cast<uint32_t>(prepResp.GetNamedNumber(L"scanoutId", 0));
+    win->scanoutId.store(scanoutId, std::memory_order_release);
+
+    // 2. Register zero-copy SwapChainPanel surface BEFORE guest OpenApp
+    RunOnUi([this, &win, scanoutId] {
+        win->surface = m_hub->RegisterWindow(
+            scanoutId,
+            win->panel,
+            win->dispatcher,
+            win->config.width,
+            win->config.height,
+            win->counters,
+            win->config.screenshotPath,
+            0);
+        win->surfaceReady.store(true, std::memory_order_release);
+    });
+
+    // 3. Ask daemon to launch Android task on that hardware display
+    JsonObject openReq;
+    openReq.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"win_open_app"));
+    openReq.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(winId));
+    openReq.SetNamedValue(L"scanoutId", JsonValue::CreateNumberValue(scanoutId));
+    openReq.SetNamedValue(L"packageName", JsonValue::CreateStringValue(winrt::to_hstring(win->config.packageName)));
+    if (!win->config.activity.empty())
+    {
+        openReq.SetNamedValue(L"activity", JsonValue::CreateStringValue(winrt::to_hstring(win->config.activity)));
+    }
+    openReq.SetNamedValue(L"width", JsonValue::CreateNumberValue(win->config.width));
+    openReq.SetNamedValue(L"height", JsonValue::CreateNumberValue(win->config.height));
+    openReq.SetNamedValue(L"densityDpi", JsonValue::CreateNumberValue(win->config.densityDpi));
+    openReq.SetNamedValue(L"fps", JsonValue::CreateNumberValue(win->config.fps));
+    if (!win->config.stringExtras.empty())
+    {
+        JsonObject ex;
+        for (const auto& [k, v] : win->config.stringExtras)
+        {
+            ex.SetNamedValue(winrt::to_hstring(k), JsonValue::CreateStringValue(winrt::to_hstring(v)));
+        }
+        openReq.SetNamedValue(L"stringExtras", ex);
+    }
+
+    const auto opened = m_daemonClient->Call(openReq, std::chrono::seconds(45));
+    if (!opened.GetNamedBoolean(L"ok", false))
+    {
+        m_hub->UnregisterWindow(scanoutId);
+        RunOnUi([&win] { win->CloseFromUi(); });
+        return opened;
+    }
+
+    win->displayId.store(static_cast<uint64_t>(opened.GetNamedNumber(L"displayId", 0)), std::memory_order_release);
+    win->width.store(static_cast<uint32_t>(opened.GetNamedNumber(L"width", win->config.width)), std::memory_order_release);
+    win->height.store(static_cast<uint32_t>(opened.GetNamedNumber(L"height", win->config.height)), std::memory_order_release);
+    win->densityDpi.store(
+        static_cast<uint32_t>(opened.GetNamedNumber(L"densityDpi", win->config.densityDpi)),
+        std::memory_order_release);
+    win->geometryVersion.store(
+        static_cast<uint32_t>(opened.GetNamedNumber(L"geometryVersion", 1)),
+        std::memory_order_release);
+    win->remoteOpen.store(true, std::memory_order_release);
+
+    {
+        std::lock_guard lk(m_windowsMutex);
+        m_windows.push_back(win);
+    }
+
+    JsonObject focReq;
+    focReq.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"win_focus"));
+    focReq.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(winId));
+    focReq.SetNamedValue(L"focused", JsonValue::CreateBooleanValue(true));
+    try { m_daemonClient->Call(focReq, std::chrono::seconds(10)); } catch (...) {}
+    SetFocusedWindowDirect(winId);
+
+    RunOnUi([&win] {
+        win->geometryEventsArmed.store(true, std::memory_order_release);
+        win->FocusImeBox();
+    });
+
+    if (win->surface && !win->config.screenshotPath.empty())
+    {
+        win->surface->ArmScreenshot(0);
+    }
+    bool firstFrameOk = true;
+    if (waitForFrame && win->surface)
+    {
+        firstFrameOk = win->surface->WaitForFirstFrame(std::chrono::seconds(45));
+        if (firstFrameOk && !win->config.screenshotPath.empty())
+        {
+            win->surface->WaitForScreenshot(std::chrono::seconds(15));
+        }
+    }
+
+    auto resp = MakeUiOk();
+    resp.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(winId));
+    resp.SetNamedValue(L"scanoutId", JsonValue::CreateNumberValue(scanoutId));
+    resp.SetNamedValue(L"displayId", JsonValue::CreateNumberValue(static_cast<double>(win->displayId.load())));
+    resp.SetNamedValue(L"width", JsonValue::CreateNumberValue(win->width.load()));
+    resp.SetNamedValue(L"height", JsonValue::CreateNumberValue(win->height.load()));
+    resp.SetNamedValue(L"firstFrame", JsonValue::CreateBooleanValue(firstFrameOk));
+    resp.SetNamedValue(L"luidMatched", JsonValue::CreateBooleanValue(m_hub->LuidMatched()));
+    resp.SetNamedValue(
+        L"framesPresented",
+        JsonValue::CreateNumberValue(static_cast<double>(win->counters.framesPresented.load())));
+    resp.SetNamedValue(
+        L"screenshotSaved",
+        JsonValue::CreateBooleanValue(win->surface && win->surface->ScreenshotSaved()));
+    resp.SetNamedValue(
+        L"screenshotNonBlack",
+        JsonValue::CreateNumberValue(static_cast<double>(win->counters.screenshotNonBlack.load())));
+    return resp;
+}
+
+JsonObject WindowHostApp::HandleDaemonCloseWindow(const JsonObject& req)
+{
+    const uint32_t winId = static_cast<uint32_t>(req.GetNamedNumber(L"windowId", 0));
+    std::shared_ptr<AndroidWindow> target;
+    {
+        std::lock_guard lk(m_windowsMutex);
+        for (const auto& w : m_windows)
+        {
+            if (w->windowId == winId)
+            {
+                target = w;
+                break;
+            }
+        }
+    }
+    if (!target)
+    {
+        return MakeUiErr("windowId not found in window-host: " + std::to_string(winId));
+    }
+    const bool removed = CloseRemoteWindow(*target, true);
+    {
+        std::lock_guard lk(m_windowsMutex);
+        std::erase_if(m_windows, [winId](const auto& w) { return w->windowId == winId; });
+    }
+    auto resp = MakeUiOk();
+    resp.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(winId));
+    resp.SetNamedValue(L"taskRemoved", JsonValue::CreateBooleanValue(removed));
+    std::thread([this] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        CheckExitIfDaemonIdle();
+    }).detach();
+    return resp;
+}
+
+void WindowHostApp::OpenLauncherWindow()
+{
+    if (m_launcherOpen.load(std::memory_order_acquire) && m_launcherWindow)
+    {
+        m_launcherWindow.Activate();
+        return;
+    }
+
+    auto win = Window();
+    win.Title(L"WSA Android App Launcher (WHP Zero-Copy)");
+    win.AppWindow().Resize(SizeInt32{480, 680});
+
+    Grid root;
+    root.Background(SolidColorBrush(Windows::UI::ColorHelper::FromArgb(255, 24, 24, 24)));
+    root.Padding(Thickness{16, 16, 16, 16});
+    root.AllowDrop(true);
+
+    StackPanel layout;
+    layout.Spacing(10);
+
+    TextBlock header;
+    header.Text(L"Installed Android Apps (Drag & Drop .apk here to install)");
+    header.FontSize(16);
+    header.Foreground(SolidColorBrush(Windows::UI::ColorHelper::FromArgb(255, 245, 245, 245)));
+    layout.Children().Append(header);
+
+    StackPanel toolbar;
+    toolbar.Orientation(Orientation::Horizontal);
+    toolbar.Spacing(8);
+
+    Button refreshBtn;
+    refreshBtn.Content(box_value(L"Refresh"));
+    Button reclaimBtn;
+    reclaimBtn.Content(box_value(L"Reclaim RAM"));
+    toolbar.Children().Append(refreshBtn);
+    toolbar.Children().Append(reclaimBtn);
+    layout.Children().Append(toolbar);
+
+    TextBlock statusText;
+    statusText.Text(L"Loading installed apps...");
+    statusText.FontSize(12);
+    statusText.Foreground(SolidColorBrush(Windows::UI::ColorHelper::FromArgb(220, 180, 220, 255)));
+    layout.Children().Append(statusText);
+
+    StackPanel appList;
+    appList.Spacing(6);
+    ScrollViewer scroller;
+    scroller.Height(520);
+    scroller.Content(appList);
+    layout.Children().Append(scroller);
+
+    root.Children().Append(layout);
+    win.Content(root);
+
+    auto populateApps = [this, appList, statusText]() {
+        std::thread([this, appList, statusText] {
+            winrt::init_apartment(apartment_type::multi_threaded);
+            try
+            {
+                JsonObject req;
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"list_apps"));
+                const auto resp = m_daemonClient->Call(req, std::chrono::seconds(15));
+                std::vector<std::tuple<std::wstring, std::wstring, std::wstring>> apps;
+                if (resp.GetNamedBoolean(L"ok", false) && resp.HasKey(L"apps"))
+                {
+                    const auto arr = resp.GetNamedArray(L"apps");
+                    for (uint32_t i = 0; i < arr.Size(); ++i)
+                    {
+                        const auto item = arr.GetObjectAt(i);
+                        apps.emplace_back(
+                            item.GetNamedString(L"label", L"").c_str(),
+                            item.GetNamedString(L"packageName", L"").c_str(),
+                            item.GetNamedString(L"activity", L"").c_str());
+                    }
+                }
+                m_uiDispatcher.TryEnqueue([this, appList, statusText, apps = std::move(apps)] {
+                    appList.Children().Clear();
+                    for (const auto& [label, pkg, act] : apps)
+                    {
+                        Button btn;
+                        btn.HorizontalAlignment(HorizontalAlignment::Stretch);
+                        btn.HorizontalContentAlignment(HorizontalAlignment::Left);
+                        btn.Content(box_value(label + L"  (" + pkg + L")"));
+                        btn.Click([this, pkg, act, statusText](IInspectable const&, RoutedEventArgs const&) {
+                            statusText.Text(L"Launching " + pkg + L"...");
+                            std::thread([this, pkg, act, statusText] {
+                                winrt::init_apartment(apartment_type::multi_threaded);
+                                try
+                                {
+                                    JsonObject launchReq;
+                                    launchReq.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"launch"));
+                                    launchReq.SetNamedValue(L"packageName", JsonValue::CreateStringValue(pkg));
+                                    if (!act.empty())
+                                    {
+                                        launchReq.SetNamedValue(L"activity", JsonValue::CreateStringValue(act));
+                                    }
+                                    launchReq.SetNamedValue(L"autoDensity", JsonValue::CreateBooleanValue(true));
+                                    launchReq.SetNamedValue(L"autoFps", JsonValue::CreateBooleanValue(true));
+                                    const auto r = m_daemonClient->Call(launchReq, std::chrono::seconds(90));
+                                    const auto ok = r.GetNamedBoolean(L"ok", false);
+                                    m_uiDispatcher.TryEnqueue([statusText, pkg, ok] {
+                                        statusText.Text(ok ? (L"Launched " + pkg) : (L"Launch failed: " + pkg));
+                                    });
+                                }
+                                catch (const std::exception& e)
+                                {
+                                    const auto msg = Widen(e.what());
+                                    m_uiDispatcher.TryEnqueue([statusText, msg] {
+                                        statusText.Text(L"Error: " + msg);
+                                    });
+                                }
+                                winrt::uninit_apartment();
+                            }).detach();
+                        });
+                        appList.Children().Append(btn);
+                    }
+                    statusText.Text(
+                        L"Ready (" + std::to_wstring(apps.size())
+                        + L" apps) - drop .apk here to install");
+                });
+            }
+            catch (const std::exception& e)
+            {
+                const auto msg = Widen(e.what());
+                m_uiDispatcher.TryEnqueue([statusText, msg] {
+                    statusText.Text(L"ListApps failed: " + msg);
+                });
+            }
+            winrt::uninit_apartment();
+        }).detach();
+    };
+
+    refreshBtn.Click([populateApps](IInspectable const&, RoutedEventArgs const&) { populateApps(); });
+    reclaimBtn.Click([this, statusText](IInspectable const&, RoutedEventArgs const&) {
+        statusText.Text(L"Reclaiming idle memory...");
+        std::thread([this, statusText] {
+            winrt::init_apartment(apartment_type::multi_threaded);
+            try
+            {
+                JsonObject req;
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"reclaim"));
+                const auto resp = m_daemonClient->Call(req, std::chrono::seconds(60));
+                const bool ok = resp.GetNamedBoolean(L"ok", false);
+                const std::wstring msg = ok
+                    ? (L"Reclaimed: balloon="
+                       + std::to_wstring(static_cast<int>(resp.GetNamedNumber(L"balloonActualMb", 0)))
+                       + L" MiB, crosvm WS="
+                       + std::to_wstring(static_cast<int>(resp.GetNamedNumber(L"crosvmWorkingSetMb", 0)))
+                       + L" MiB")
+                    : std::wstring(resp.GetNamedString(L"error", L"reclaim rejected").c_str());
+                m_uiDispatcher.TryEnqueue([statusText, msg] { statusText.Text(msg); });
+            }
+            catch (const std::exception& e)
+            {
+                const auto msg = Widen(e.what());
+                m_uiDispatcher.TryEnqueue([statusText, msg] { statusText.Text(msg); });
+            }
+            winrt::uninit_apartment();
+        }).detach();
+    });
+
+    root.DragOver([](IInspectable const&, DragEventArgs const& e) {
+        if (e.DataView().Contains(StandardDataFormats::StorageItems()))
+        {
+            e.AcceptedOperation(DataPackageOperation::Copy);
+        }
+    });
+    root.Drop([this, statusText, populateApps](IInspectable const&, DragEventArgs const& e) {
+        if (!e.DataView().Contains(StandardDataFormats::StorageItems()))
+        {
+            return;
+        }
+        auto deferral = e.GetDeferral();
+        auto asyncOp = e.DataView().GetStorageItemsAsync();
+        asyncOp.Completed([this, deferral, statusText, populateApps](auto const& op, auto const&) {
+            try
+            {
+                const auto items = op.GetResults();
+                for (uint32_t i = 0; i < items.Size(); ++i)
+                {
+                    if (const auto file = items.GetAt(i).try_as<StorageFile>())
+                    {
+                        const std::filesystem::path p(file.Path().c_str());
+                        if (p.extension() == L".apk" || p.extension() == L".APK")
+                        {
+                            const std::wstring stem = p.stem().wstring();
+                            m_uiDispatcher.TryEnqueue([statusText, p] {
+                                statusText.Text(L"Installing " + p.filename().wstring() + L"...");
+                            });
+                            std::thread([this, p, stem, statusText, populateApps] {
+                                winrt::init_apartment(apartment_type::multi_threaded);
+                                try
+                                {
+                                    JsonObject req;
+                                    req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"install"));
+                                    req.SetNamedValue(L"apkPath", JsonValue::CreateStringValue(p.wstring()));
+                                    req.SetNamedValue(L"packageName", JsonValue::CreateStringValue(stem));
+                                    const auto r = m_daemonClient->Call(req, std::chrono::seconds(180));
+                                    const bool ok = r.GetNamedBoolean(L"ok", false);
+                                    m_uiDispatcher.TryEnqueue([statusText, ok, p, populateApps] {
+                                        statusText.Text(ok
+                                            ? (L"Installed " + p.filename().wstring())
+                                            : (L"Install failed (ensure filename or wsa-ctl specifies packageName)"));
+                                        if (ok) populateApps();
+                                    });
+                                }
+                                catch (...)
+                                {
+                                }
+                                winrt::uninit_apartment();
+                            }).detach();
+                        }
+                    }
+                }
+            }
+            catch (...)
+            {
+            }
+            deferral.Complete();
+        });
+    });
+
+    win.Closed([this](IInspectable const&, WindowEventArgs const&) {
+        m_launcherOpen.store(false, std::memory_order_release);
+        m_launcherWindow = nullptr;
+        CheckExitIfDaemonIdle();
+    });
+
+    m_launcherWindow = win;
+    m_launcherOpen.store(true, std::memory_order_release);
+    win.Activate();
+    populateApps();
+}
+
+void WindowHostApp::CheckExitIfDaemonIdle()
+{
+    if (!m_options.IsDaemonAttached() || m_closing.load(std::memory_order_acquire))
+    {
+        return;
+    }
+    if (m_launcherOpen.load(std::memory_order_acquire))
+    {
+        return;
+    }
+    bool empty = false;
+    {
+        std::lock_guard lk(m_windowsMutex);
+        empty = std::all_of(m_windows.begin(), m_windows.end(), [](const auto& w) {
+            return w->closed.load(std::memory_order_acquire);
+        });
+    }
+    if (empty)
+    {
+        Finalize(0);
+    }
+}
+
 void WindowHostApp::NotifyWindowLoaded()
 {
-    if (!m_closing.load(std::memory_order_acquire)
+    if (!m_options.IsDaemonAttached()
+        && !m_closing.load(std::memory_order_acquire)
         && !m_sessionStarted.exchange(true, std::memory_order_acq_rel))
     {
         StartSession();
@@ -111,6 +663,7 @@ void WindowHostApp::NotifyWindowLoaded()
 void WindowHostApp::StartControlWorker()
 {
     m_controlThread = std::thread([this] {
+        winrt::init_apartment(apartment_type::multi_threaded);
         for (;;)
         {
             std::function<void()> action;
@@ -128,6 +681,7 @@ void WindowHostApp::StartControlWorker()
             }
             action();
         }
+        winrt::uninit_apartment();
     });
     m_controlThread.detach();
 }
@@ -191,26 +745,44 @@ void WindowHostApp::OpenRemoteWindow(AndroidWindow& win, uint32_t nextWindowId)
 bool WindowHostApp::CloseRemoteWindow(AndroidWindow& win, bool closeUi)
 {
     bool taskRemoved = true;
+    const uint32_t sid = win.scanoutId.exchange(0, std::memory_order_acq_rel);
     if (win.remoteOpen.exchange(false, std::memory_order_acq_rel))
     {
-        if (m_control)
+        if (m_options.IsDaemonAttached() && m_daemonClient)
+        {
+            JsonObject req;
+            req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"win_close"));
+            req.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(win.windowId));
+            req.SetNamedValue(L"scanoutId", JsonValue::CreateNumberValue(sid));
+            try
+            {
+                const auto resp = m_daemonClient->Call(req, std::chrono::seconds(15));
+                taskRemoved = resp.GetNamedBoolean(L"taskRemoved", false);
+            }
+            catch (...)
+            {
+            }
+        }
+        else if (m_control)
         {
             const auto response = m_control->CloseWindow(win.windowId);
             taskRemoved = response.GetNamedBoolean(L"taskRemoved", false);
         }
     }
-    const uint32_t sid = win.scanoutId.exchange(0, std::memory_order_acq_rel);
     if (sid >= 1)
     {
-        try
+        if (!m_options.IsDaemonAttached())
         {
-            if (m_displayCtrl)
+            try
             {
-                m_displayCtrl->RemoveDisplay(sid);
+                if (m_displayCtrl)
+                {
+                    m_displayCtrl->RemoveDisplay(sid);
+                }
             }
-        }
-        catch (...)
-        {
+            catch (...)
+            {
+            }
         }
         if (m_hub)
         {
@@ -255,8 +827,6 @@ void WindowHostApp::StartSession()
                 m_acceptanceRunning.store(true, std::memory_order_release);
             }
 
-            // Align hidden primary placeholder display (scanout 0) refresh rate with max window FPS
-            // so Android SurfaceFlinger's scheduler cadence matches both 60 Hz and 120+ Hz windows cleanly.
             uint32_t maxFps = 60;
             for (const auto& win : m_windows)
             {
@@ -331,7 +901,12 @@ void WindowHostApp::StartStatisticsTimer()
         while (!m_closing.load(std::memory_order_acquire))
         {
             std::this_thread::sleep_for(std::chrono::seconds(1));
-            for (const auto& win : m_windows)
+            std::vector<std::shared_ptr<AndroidWindow>> snapshot;
+            {
+                std::lock_guard lk(m_windowsMutex);
+                snapshot = m_windows;
+            }
+            for (const auto& win : snapshot)
             {
                 if (win->closed.load(std::memory_order_acquire))
                 {
@@ -339,7 +914,7 @@ void WindowHostApp::StartStatisticsTimer()
                 }
                 const auto [p50, p95] = win->counters.ComputeLatencyP50P95();
                 std::ostringstream stream;
-                if (m_windows.size() > 1)
+                if (snapshot.size() > 1)
                 {
                     stream << "window=" << win->windowId
                            << " scanout=" << win->scanoutId.load()
@@ -450,8 +1025,11 @@ bool WindowHostApp::ApplyGeometry(
     AndroidWindow& win, uint32_t width, uint32_t height, uint32_t densityDpi)
 {
     if (!win.remoteOpen.load(std::memory_order_acquire)
-        || win.closed.load(std::memory_order_acquire)
-        || !m_geometryTx)
+        || win.closed.load(std::memory_order_acquire))
+    {
+        return false;
+    }
+    if (!m_options.IsDaemonAttached() && !m_geometryTx)
     {
         return false;
     }
@@ -475,8 +1053,34 @@ bool WindowHostApp::ApplyGeometry(
     try
     {
         const uint32_t expectedVersion = win.geometryVersion.load(std::memory_order_acquire);
-        const auto tx = m_geometryTx->Resize(
-            win.windowId, scanoutId, width, height, densityDpi, win.config.fps, expectedVersion);
+        GeometryTxResult tx{};
+        if (m_options.IsDaemonAttached())
+        {
+            JsonObject req;
+            req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"win_resize"));
+            req.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(win.windowId));
+            req.SetNamedValue(L"scanoutId", JsonValue::CreateNumberValue(scanoutId));
+            req.SetNamedValue(L"width", JsonValue::CreateNumberValue(width));
+            req.SetNamedValue(L"height", JsonValue::CreateNumberValue(height));
+            req.SetNamedValue(L"densityDpi", JsonValue::CreateNumberValue(densityDpi));
+            req.SetNamedValue(L"fps", JsonValue::CreateNumberValue(win.config.fps));
+            req.SetNamedValue(L"expectedGeometryVersion", JsonValue::CreateNumberValue(expectedVersion));
+            const auto resp = m_daemonClient->Call(req, std::chrono::seconds(30));
+            if (!resp.GetNamedBoolean(L"ok", false))
+            {
+                throw std::runtime_error(ToUtf8(resp.GetNamedString(L"error", L"win_resize failed").c_str()));
+            }
+            tx.width = static_cast<uint32_t>(resp.GetNamedNumber(L"width"));
+            tx.height = static_cast<uint32_t>(resp.GetNamedNumber(L"height"));
+            tx.densityDpi = static_cast<uint32_t>(resp.GetNamedNumber(L"densityDpi"));
+            tx.geometryVersion = static_cast<uint32_t>(resp.GetNamedNumber(L"geometryVersion"));
+            tx.streamReset = resp.GetNamedBoolean(L"streamReset", false);
+        }
+        else
+        {
+            tx = m_geometryTx->Resize(
+                win.windowId, scanoutId, width, height, densityDpi, win.config.fps, expectedVersion);
+        }
         win.width.store(tx.width, std::memory_order_release);
         win.height.store(tx.height, std::memory_order_release);
         win.densityDpi.store(tx.densityDpi, std::memory_order_release);
@@ -532,6 +1136,7 @@ bool WindowHostApp::ApplyGeometry(
 void WindowHostApp::SetFocusedWindowDirect(uint32_t windowId)
 {
     m_focusedWindow.store(windowId, std::memory_order_release);
+    std::lock_guard lk(m_windowsMutex);
     for (const auto& w : m_windows)
     {
         w->focused.store(w->windowId == windowId, std::memory_order_release);
@@ -544,22 +1149,41 @@ void WindowHostApp::FocusWindow(AndroidWindow* win)
     const uint32_t targetId = win ? win->windowId : 0u;
     SetFocusedWindowDirect(targetId);
     QueueControl([this, targetId, token] {
-        if (token != m_focusToken.load(std::memory_order_acquire) || !m_control)
+        if (token != m_focusToken.load(std::memory_order_acquire))
         {
             return;
         }
+        std::vector<std::shared_ptr<AndroidWindow>> snapshot;
+        {
+            std::lock_guard lk(m_windowsMutex);
+            snapshot = m_windows;
+        }
         try
         {
-            for (const auto& w : m_windows)
+            auto sendFocus = [this](uint32_t id, bool f) {
+                if (m_options.IsDaemonAttached())
+                {
+                    JsonObject req;
+                    req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"win_focus"));
+                    req.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(id));
+                    req.SetNamedValue(L"focused", JsonValue::CreateBooleanValue(f));
+                    m_daemonClient->Call(req, std::chrono::seconds(10));
+                }
+                else if (m_control)
+                {
+                    m_control->SetFocus(id, f);
+                }
+            };
+            for (const auto& w : snapshot)
             {
                 if (w->remoteOpen.load(std::memory_order_acquire) && w->windowId != targetId)
                 {
-                    m_control->SetFocus(w->windowId, false);
+                    sendFocus(w->windowId, false);
                 }
             }
             if (targetId != 0)
             {
-                m_control->SetFocus(targetId, true);
+                sendFocus(targetId, true);
             }
         }
         catch (const std::exception& e)
@@ -592,39 +1216,42 @@ void WindowHostApp::HandleWindowClosed(AndroidWindow& win)
     win.closed.store(true, std::memory_order_release);
     if (win.remoteOpen.exchange(false, std::memory_order_acq_rel))
     {
-        QueueControl([this, &win] {
-            try
+        const uint32_t winId = win.windowId;
+        const uint32_t sid = win.scanoutId.exchange(0, std::memory_order_acq_rel);
+        QueueControl([this, &win, winId, sid] {
+            if (m_options.IsDaemonAttached() && m_daemonClient)
             {
-                if (m_control)
+                JsonObject req;
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"win_close"));
+                req.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(winId));
+                req.SetNamedValue(L"scanoutId", JsonValue::CreateNumberValue(sid));
+                try { m_daemonClient->Call(req, std::chrono::seconds(15)); } catch (...) {}
+            }
+            else
+            {
+                try { if (m_control) m_control->CloseWindow(winId); } catch (...) {}
+                if (sid >= 1)
                 {
-                    m_control->CloseWindow(win.windowId);
+                    try { if (m_displayCtrl) m_displayCtrl->RemoveDisplay(sid); } catch (...) {}
                 }
             }
-            catch (...)
+            if (sid >= 1 && m_hub)
             {
-            }
-            const uint32_t sid = win.scanoutId.exchange(0, std::memory_order_acq_rel);
-            if (sid >= 1)
-            {
-                try
-                {
-                    if (m_displayCtrl)
-                    {
-                        m_displayCtrl->RemoveDisplay(sid);
-                    }
-                }
-                catch (...)
-                {
-                }
-                if (m_hub)
-                {
-                    m_hub->UnregisterWindow(sid);
-                }
+                m_hub->UnregisterWindow(sid);
             }
             win.surface.reset();
+            if (m_options.IsDaemonAttached())
+            {
+                {
+                    std::lock_guard lk(m_windowsMutex);
+                    std::erase_if(m_windows, [winId](const auto& w) { return w->windowId == winId; });
+                }
+                CheckExitIfDaemonIdle();
+            }
         });
     }
-    if (!m_acceptanceRunning.load(std::memory_order_acquire)
+    if (!m_options.IsDaemonAttached()
+        && !m_acceptanceRunning.load(std::memory_order_acquire)
         && AllWindowsClosed()
         && !m_closing.load(std::memory_order_acquire))
     {
@@ -635,7 +1262,7 @@ void WindowHostApp::HandleWindowClosed(AndroidWindow& win)
 void WindowHostApp::SendInput(AndroidWindow& win, const JsonObject& payload, bool coalescableMove)
 {
     QueueControl([this, &win, copy = payload]() mutable {
-        if (!m_control || !win.remoteOpen.load(std::memory_order_acquire)
+        if (!win.remoteOpen.load(std::memory_order_acquire)
             || win.geometryTransition.load(std::memory_order_acquire))
         {
             return;
@@ -652,7 +1279,17 @@ void WindowHostApp::SendInput(AndroidWindow& win, const JsonObject& payload, boo
         }
         try
         {
-            m_control->Input(copy);
+            if (m_options.IsDaemonAttached())
+            {
+                JsonObject req;
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"win_input"));
+                req.SetNamedValue(L"payload", copy);
+                m_daemonClient->Call(req, std::chrono::seconds(10));
+            }
+            else if (m_control)
+            {
+                m_control->Input(copy);
+            }
         }
         catch (const std::exception& e)
         {
@@ -666,7 +1303,7 @@ void WindowHostApp::SendFastInput(
     AndroidWindow& win, const FastInputPacket& packet, bool coalescableMove)
 {
     QueueControl([this, &win, pkt = packet]() mutable {
-        if (!m_control || !win.remoteOpen.load(std::memory_order_acquire)
+        if (!win.remoteOpen.load(std::memory_order_acquire)
             || win.geometryTransition.load(std::memory_order_acquire))
         {
             return;
@@ -678,7 +1315,24 @@ void WindowHostApp::SendFastInput(
         }
         try
         {
-            m_control->SendFastInput(pkt);
+            if (m_options.IsDaemonAttached())
+            {
+                JsonObject req;
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"win_fast_input"));
+                req.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(pkt.windowId));
+                req.SetNamedValue(L"geometryVersion", JsonValue::CreateNumberValue(pkt.geometryVersion));
+                req.SetNamedValue(L"kind", JsonValue::CreateNumberValue(pkt.kind));
+                req.SetNamedValue(L"x", JsonValue::CreateNumberValue(pkt.x));
+                req.SetNamedValue(L"y", JsonValue::CreateNumberValue(pkt.y));
+                req.SetNamedValue(L"vScroll", JsonValue::CreateNumberValue(pkt.vScroll));
+                req.SetNamedValue(L"hScroll", JsonValue::CreateNumberValue(pkt.hScroll));
+                req.SetNamedValue(L"metaState", JsonValue::CreateNumberValue(pkt.metaState));
+                m_daemonClient->Call(req, std::chrono::seconds(5));
+            }
+            else if (m_control)
+            {
+                m_control->SendFastInput(pkt);
+            }
             m_fastInputsSent.fetch_add(1, std::memory_order_relaxed);
         }
         catch (const std::exception& e)
@@ -734,6 +1388,7 @@ void WindowHostApp::ReportError(AndroidWindow* win, const std::string& message)
 
 bool WindowHostApp::AllWindowsClosed() const
 {
+    std::lock_guard lk(m_windowsMutex);
     return std::all_of(m_windows.begin(), m_windows.end(), [](const auto& w) {
         return w->closed.load(std::memory_order_acquire);
     });
@@ -747,7 +1402,16 @@ void WindowHostApp::Finalize(int exitCode)
     }
     m_asyncControlCondition.notify_all();
     std::thread([this, exitCode]() mutable {
-        for (const auto& w : m_windows)
+        if (m_uiRpcServer)
+        {
+            m_uiRpcServer->Stop();
+        }
+        std::vector<std::shared_ptr<AndroidWindow>> snapshot;
+        {
+            std::lock_guard lk(m_windowsMutex);
+            snapshot = m_windows;
+        }
+        for (const auto& w : snapshot)
         {
             try
             {
@@ -763,10 +1427,15 @@ void WindowHostApp::Finalize(int exitCode)
         {
             m_hub->Stop();
         }
-        RunOnUi([this, exitCode] {
-            for (const auto& w : m_windows)
+        RunOnUi([this, exitCode, snapshot = std::move(snapshot)] {
+            for (const auto& w : snapshot)
             {
                 w->CloseFromUi();
+            }
+            if (m_launcherWindow)
+            {
+                m_launcherWindow.Close();
+                m_launcherWindow = nullptr;
             }
             if (m_exitCodeOut)
             {

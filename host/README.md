@@ -6,8 +6,10 @@
 
 | 目录 / 项目 | 说明 |
 |---|---|
-| `host/core/` | 无 UI 耦合的核心运行时库：`TextUtil`、`BridgeProtocol`（WSAB v1.6 帧与 32 字节单向 `FastInput`）、`DisplayControl`（`WSA_DISPLAY_CTRL_PIPE`）、`GeometryTxEngine`（原子跨通道几何事务）、`ZeroCopyCore`（D3D11.4 共享 NT Handle + 双时间线 Fence + 多卡 `AdapterLuid` 对齐） |
-| `host/window-host/` | 统一单/多窗 WinUI 3 宿主（`wsa-window-host.exe`），由 `AndroidWindow` + `WindowHostApp` 驱动任意数量独立原生窗口 |
+| `host/core/` | 无 UI 耦合的核心运行时库：`TextUtil`、`BridgeProtocol`（WSAB v1.6 帧与 32 字节单向 `FastInput`）、`DisplayControl`（`WSA_DISPLAY_CTRL_PIPE`）、`GeometryTxEngine`（原子跨通道几何事务）、`ZeroCopyCore`（D3D11.4 共享 NT Handle + 双时间线 Fence + 多卡 `AdapterLuid` 对齐）、`DaemonRpc`（本地 Named Pipe JSON-lines RPC） |
+| `host/daemon/` | 常驻普通用户守护进程（`wsa-daemon.exe`，纯 Windows SDK 无 WinUI 依赖）：`VmSupervisor`、`MemoryGovernor`（WHPX `virtio-balloon` 空闲内存回收与自动放气）、`BridgeGateway`（独占 `WsaBridge` 会话）、`TrayIcon`（系统托盘与关机拦截） |
+| `host/ctl/` | 薄命令行控制工具（`wsa-ctl.exe`），通过本机 RPC 驱动 `wsa-daemon` 执行 `status`、`list-apps`、`install`、`launch`、`launcher`、`close`、`mem`、`reclaim`、`deflate`、`shutdown` |
+| `host/window-host/` | 统一单/多窗 WinUI 3 宿主（`wsa-window-host.exe`），支持独立运行与 `--daemon-pipe`/`--ui-pipe`/`--launcher` 守护进程按需挂载模式（含原生 Android App Launcher 与拖放安装 APK） |
 | `host/tests/` | 独立自动化验收与压测套件（`AcceptanceSuite.{h,cpp}`），通过公开 API 驱动 `WindowHostApp` 执行 C2 / C3 / E1 / F1 / F2 验收 |
 | `host/src/Wsa.Host.Bridge/` | C# 宿主桥协议库（v1.6，供 `wsa-hostctl` 与 C1 验收使用） |
 | `host/src/wsa-hostctl/` | C# 命令行控制与 C1 协议验收工具（`wsa-hostctl.exe`） |
@@ -18,6 +20,8 @@
 # C# 宿主桥与 C1 验收工具（需 .NET SDK 10）
 dotnet build host\src\wsa-hostctl\wsa-hostctl.csproj -c Release
 
-# WinUI 3 零拷贝窗口宿主（需 Visual Studio 2022/18 C++ & Windows App SDK）
+# 常驻守护进程、CLI 与 WinUI 3 零拷贝窗口宿主（需 Visual Studio 2022/18 C++ & Windows App SDK）
+msbuild host\daemon\wsa-daemon.vcxproj /p:Configuration=Release /p:Platform=x64 /m
+msbuild host\ctl\wsa-ctl.vcxproj /p:Configuration=Release /p:Platform=x64 /m
 msbuild host\window-host\wsa-window-host.vcxproj /t:Restore,Build /p:Configuration=Release /p:Platform=x64 /m
 ```

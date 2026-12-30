@@ -1,0 +1,47 @@
+diff --git a/hypervisor/src/whpx/vm.rs b/hypervisor/src/whpx/vm.rs
+index 0000000..1111111 100644
+--- a/hypervisor/src/whpx/vm.rs
++++ b/hypervisor/src/whpx/vm.rs
+@@ -16,6 +16,7 @@ use std::sync::RwLock;
+ use base::error;
+ use base::info;
+ use base::pagesize;
++use base::trace;
+ use base::AsRawDescriptor;
+ use base::Error;
+ use base::Event;
+@@ -339,7 +340,7 @@ impl WhpxVm {
+     /// This will make crosvm unable to access the memory, and allow Windows to reclaim it for other
+     /// uses when memory is in demand.
+     fn handle_inflate(&self, guest_address: GuestAddress, size: u64) -> Result<()> {
+-        info!(
++        trace!(
+             "Balloon: Requested WHPX unmap of addr: {:?}, size: {:?}",
+             guest_address, size
+         );
+@@ -379,8 +380,8 @@ impl WhpxVm {
+     /// partition. Remapped memory has no guarantee of content, and the guest should not expect
+     /// it to.
+     fn handle_deflate(&self, guest_address: GuestAddress, size: u64) -> Result<()> {
+-        info!(
+-            "Balloon: Requested WHPX unmap of addr: {:?}, size: {:?}",
++        trace!(
++            "Balloon: Requested WHPX remap of addr: {:?}, size: {:?}",
+             guest_address, size
+         );
+ 
+@@ -733,7 +734,13 @@ impl Vm for WhpxVm {
+         match event {
+             BalloonEvent::Inflate(m) => self.handle_inflate(m.guest_address, m.size),
+             BalloonEvent::Deflate(m) => self.handle_deflate(m.guest_address, m.size),
+-            BalloonEvent::BalloonTargetReached(_) => Ok(()),
++            BalloonEvent::BalloonTargetReached(size) => {
++                info!(
++                    "Balloon: WHPX target reached, balloon_size={} MiB",
++                    size / (1024 * 1024)
++                );
++                Ok(())
++            }
+         }
+     }
+ 

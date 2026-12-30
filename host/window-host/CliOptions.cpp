@@ -64,6 +64,18 @@ CliOptions ParseCliOptions(int argc, wchar_t** argv)
         {
             result.zeroCopyPipePath = std::wstring(ConsumeValue(index, argc, argv, option));
         }
+        else if (option == L"--daemon-pipe")
+        {
+            result.daemonPipePath = std::wstring(ConsumeValue(index, argc, argv, option));
+        }
+        else if (option == L"--ui-pipe")
+        {
+            result.uiPipePath = std::wstring(ConsumeValue(index, argc, argv, option));
+        }
+        else if (option == L"--launcher")
+        {
+            result.launcherMode = true;
+        }
         else if (option == L"--apk")
         {
             result.apkPath = ConsumeValue(index, argc, argv, option);
@@ -226,6 +238,16 @@ CliOptions ParseCliOptions(int argc, wchar_t** argv)
     if (!result.networkUrl.empty())
     {
         result.stringExtras["network_url"] = result.networkUrl;
+    }
+
+    if (result.IsDaemonAttached())
+    {
+        if (result.zeroCopyPipePath.empty() || result.uiPipePath.empty())
+        {
+            throw std::invalid_argument(
+                "--daemon-pipe requires --ui-pipe and --zerocopy-pipe");
+        }
+        return result;
     }
 
     if (result.controlPipePath.empty()

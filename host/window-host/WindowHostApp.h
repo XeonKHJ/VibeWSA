@@ -14,6 +14,7 @@
 #include "AndroidWindow.h"
 #include "CliOptions.h"
 #include "../core/BridgeProtocol.h"
+#include "../core/DaemonRpc.h"
 #include "../core/DisplayControl.h"
 #include "../core/GeometryTxEngine.h"
 #include "../core/ZeroCopyCore.h"
@@ -69,6 +70,10 @@ struct WindowHostApp
     const std::string& SessionId() const noexcept { return m_sessionId; }
     uint32_t NegotiatedMinor() const noexcept
     {
+        if (m_options.IsDaemonAttached())
+        {
+            return m_daemonMinor.load(std::memory_order_acquire);
+        }
         return m_control ? m_control->NegotiatedMinor() : 0u;
     }
     bool IsControlReady() const noexcept { return m_controlReady.load(std::memory_order_acquire); }
@@ -102,6 +107,12 @@ private:
     std::unique_ptr<DisplayControlClient> m_displayCtrl;
     std::unique_ptr<ControlClient> m_control;
     std::unique_ptr<GeometryTxEngine> m_geometryTx;
+    std::unique_ptr<DaemonRpcClient> m_daemonClient;
+    std::unique_ptr<DaemonRpcServer> m_uiRpcServer;
+    std::atomic<uint32_t> m_daemonMinor{6};
+    std::atomic<bool> m_launcherOpen{false};
+    winrt::Microsoft::UI::Xaml::Window m_launcherWindow{nullptr};
+    mutable std::mutex m_windowsMutex;
     std::string m_sessionId;
 
     std::thread m_sessionThread;
@@ -124,6 +135,15 @@ private:
     void StartSession();
     void StartStatisticsTimer();
     bool AllWindowsClosed() const;
+    void StartDaemonMode();
+    winrt::Windows::Data::Json::JsonObject HandleDaemonUiRpc(
+        const winrt::Windows::Data::Json::JsonObject& req);
+    winrt::Windows::Data::Json::JsonObject HandleDaemonOpenWindow(
+        const winrt::Windows::Data::Json::JsonObject& req);
+    winrt::Windows::Data::Json::JsonObject HandleDaemonCloseWindow(
+        const winrt::Windows::Data::Json::JsonObject& req);
+    void OpenLauncherWindow();
+    void CheckExitIfDaemonIdle();
 };
 
 int RunWindowHostApp(const CliOptions& options);

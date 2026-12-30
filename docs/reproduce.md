@@ -439,6 +439,56 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-e1.ps1 -
 
 预期 5 套回归全部 `result=PASS`，`f1-summary.txt` 输出 `protocol=1.6`、`luid_matched=true`、`listed_apps>=1`、`pe_mf_codec_imports=0`、`wsa_bridge_avc_denials=0`，`c1-summary.txt` 输出 `server=org.wsa.bridge/0.6.0` 与 `checks_passed=26/26`。
 
+## 4.14 F3（WHP）：常驻守护进程 `wsa-daemon`、应用启动器与 `virtio-balloon` 空闲内存回收
+
+F3 新增常驻普通用户守护进程 `host/daemon/wsa-daemon.exe`（托管 `crosvm.exe` 生命周期、独占 `WsaBridge` 长连接并调度 WHPX `virtio-balloon` 空闲内存回收）、命令行工具 `host/ctl/wsa-ctl.exe`，以及按需拉起的守护进程模式 `wsa-window-host.exe` 与原生 WinUI 3 Android App Launcher。
+
+1. **[Windows 原生]** 应用包含 `whp-balloon-perf.patch` 的标准补丁集增量重建 `crosvm.exe`，并构建 `wsa-daemon`、`wsa-ctl` 与 `wsa-window-host`：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\whp\build-whp-runtime.ps1 -SkipGfxstream
+$msbuild = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -requires Microsoft.Component.MSBuild -find "MSBuild\**\Bin\MSBuild.exe" | Select-Object -First 1
+& $msbuild host\daemon\wsa-daemon.vcxproj /p:Configuration=Release /p:Platform=x64 /m /v:minimal
+& $msbuild host\ctl\wsa-ctl.vcxproj /p:Configuration=Release /p:Platform=x64 /m /v:minimal
+& $msbuild host\window-host\wsa-window-host.vcxproj /p:Configuration=Release /p:Platform=x64 /m /v:minimal
+```
+
+2. **[WSL]** 暂存包含 `virtio_balloon.ko` 自动加载（`init.wsa_whp.rc`）的 overlay、校树并增量编译 `vendorimage` 后打包至 `images/c2`：
+
+```bash
+export AOSP_SOURCE_ROOT=~/aosp/src
+bash "$WSA_REPO/tools/stage-aosp-overlays.sh"
+bash "$WSA_REPO/tools/verify-aosp-tree.sh"
+cd ~/aosp/src && source build/envsetup.sh && lunch aosp_whp_x86_64-cp4a-userdebug
+GOMEMLIMIT=10GiB GOGC=50 m -j8 wsa_whp_init_vendor_rc vendorimage
+OUTPUT_DIRECTORY=/mnt/c/Users/<you>/AppData/Local/WsaWhp/images/c2 \
+  WSA_PACKAGE_OVERWRITE=1 WSA_PACKAGE_INCLUDE_TEST_APKS=1 bash "$WSA_REPO/tools/package-whp-aosp.sh"
+```
+
+3. **[Windows 普通用户 Medium Integrity，0 ADB]** 关闭 WSL 后执行 F3 专项验收及 C1/C3 回归：
+
+```powershell
+wsl --shutdown
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-f3.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-c1.ps1 -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f3-c1-reg"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-c3.ps1 -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f3-c3-reg"
+```
+
+4. **日常交互使用（托盘常驻 + 应用启动器）：**
+
+```powershell
+# 启动常驻守护进程（含系统托盘图标与 60 秒无窗自动内存回收）
+Start-Process host\daemon\bin\Release\x64\wsa-daemon.exe -ArgumentList "--tray --console-pipe"
+# 查询状态 / 列出应用 / 打开应用启动器 / 秒开应用 / 手动回收内存 / 平滑关机
+host\ctl\bin\Release\x64\wsa-ctl.exe status
+host\ctl\bin\Release\x64\wsa-ctl.exe launcher
+host\ctl\bin\Release\x64\wsa-ctl.exe launch com.android.settings
+host\ctl\bin\Release\x64\wsa-ctl.exe reclaim
+host\ctl\bin\Release\x64\wsa-ctl.exe shutdown
+```
+
+预期 `%LOCALAPPDATA%\WsaWhp\logs\f3\f3-summary.json` 输出 `ui_host_auto_exited_on_idle=true`、`balloon_inflated_mb>=512`、`ws_reclaimed_mb>=500`、`balloon_post_deflate_mb=0`、`launcher_opened=true`、`daemon_exit_code=0`、`wsa_bridge_avc_denials=0` 与 0 进程残留。
+
 ## 5. B1：Hyper-V UEFI 到早期用户空间
 
 需要 A2 生成的 `out/host/linux-x86/bin/extract-ikconfig`，以及 Windows 自带的 `C:\Program Files\WSL\tools\kernel`。
