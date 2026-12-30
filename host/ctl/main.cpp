@@ -6,9 +6,11 @@
 
 #include <chrono>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <vector>
 
+using winrt::Windows::Data::Json::JsonArray;
 using winrt::Windows::Data::Json::JsonObject;
 using winrt::Windows::Data::Json::JsonValue;
 
@@ -35,6 +37,11 @@ void PrintUsage()
         << "  mem                        query virtio-balloon + host crosvm Working Set\n"
         << "  reclaim [--target-mb N] [--force]  inflate virtio-balloon + trim host Working Set\n"
         << "  deflate                    deflate virtio-balloon back to 0\n"
+        << "  net status                 show host route/DNS/proxy, virtio-net carrier, slirp DNS\n"
+        << "  net set-link <up|down>     set VirtIO-Net carrier link status\n"
+        << "  net pulse [--down-ms N]    pulse VirtIO-Net carrier down->up to refresh guest route\n"
+        << "  net set-dns <auto|ip[:port],...>  override or restore active-route DNS servers\n"
+        << "  net set-proxy <auto|off|host:port> [--exclusions LIST]  configure scoped VSOCK proxy\n"
         << "  shutdown                   gracefully shut down Android VM and stop wsa-daemon\n";
 }
 }  // namespace
@@ -50,7 +57,7 @@ int wmain(int argc, wchar_t** argv)
     while (idx < argc)
     {
         const std::wstring_view a = argv[idx];
-        if (a == L"--daemon-pipe" && idx + 1 < argc)
+        if ((a == L"--daemon-pipe" || a == L"--pipe") && idx + 1 < argc)
         {
             pipePath = argv[idx + 1];
             idx += 2;
@@ -221,6 +228,113 @@ int wmain(int argc, wchar_t** argv)
         {
             req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"deflate"));
             timeout = std::chrono::seconds(60);
+        }
+        else if (cmd == "net")
+        {
+            if (idx >= argc)
+            {
+                std::cerr << "net requires subcommand: status | set-link | pulse | set-dns | set-proxy\n";
+                return 2;
+            }
+            const std::string sub = Narrow(argv[idx++]);
+            if (sub == "status")
+            {
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"net_status"));
+            }
+            else if (sub == "set-link")
+            {
+                if (idx >= argc)
+                {
+                    std::cerr << "net set-link requires <up|down>\n";
+                    return 2;
+                }
+                const std::string val = Narrow(argv[idx++]);
+                if (val != "up" && val != "down")
+                {
+                    std::cerr << "net set-link expects 'up' or 'down'\n";
+                    return 2;
+                }
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"net_set_link"));
+                req.SetNamedValue(L"up", JsonValue::CreateBooleanValue(val == "up"));
+            }
+            else if (sub == "pulse")
+            {
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"net_pulse_link"));
+                while (idx < argc)
+                {
+                    const std::wstring_view opt = argv[idx++];
+                    if (opt == L"--down-ms" && idx < argc)
+                    {
+                        req.SetNamedValue(
+                            L"downMs", JsonValue::CreateNumberValue(std::stoul(Narrow(argv[idx++]))));
+                    }
+                }
+            }
+            else if (sub == "set-dns")
+            {
+                if (idx >= argc)
+                {
+                    std::cerr << "net set-dns requires <auto|ip[:port],...>\n";
+                    return 2;
+                }
+                const std::string spec = Narrow(argv[idx++]);
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"net_set_dns"));
+                JsonArray arr;
+                if (spec != "auto")
+                {
+                    std::istringstream ss(spec);
+                    std::string item;
+                    while (std::getline(ss, item, ','))
+                    {
+                        if (!item.empty())
+                        {
+                            arr.Append(JsonValue::CreateStringValue(winrt::to_hstring(item)));
+                        }
+                    }
+                }
+                req.SetNamedValue(L"servers", arr);
+            }
+            else if (sub == "set-proxy")
+            {
+                if (idx >= argc)
+                {
+                    std::cerr << "net set-proxy requires <auto|off|host:port>\n";
+                    return 2;
+                }
+                const std::string spec = Narrow(argv[idx++]);
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"net_set_proxy"));
+                if (spec == "auto" || spec == "off")
+                {
+                    req.SetNamedValue(L"mode", JsonValue::CreateStringValue(winrt::to_hstring(spec)));
+                }
+                else
+                {
+                    const auto colon = spec.rfind(':');
+                    if (colon == std::string::npos || colon == 0 || colon + 1 >= spec.size())
+                    {
+                        std::cerr << "net set-proxy manual target must be host:port\n";
+                        return 2;
+                    }
+                    const std::string host = spec.substr(0, colon);
+                    const uint32_t port = std::stoul(spec.substr(colon + 1));
+                    req.SetNamedValue(L"mode", JsonValue::CreateStringValue(L"manual"));
+                    req.SetNamedValue(L"host", JsonValue::CreateStringValue(winrt::to_hstring(host)));
+                    req.SetNamedValue(L"port", JsonValue::CreateNumberValue(port));
+                }
+                while (idx < argc)
+                {
+                    const std::wstring_view opt = argv[idx++];
+                    if (opt == L"--exclusions" && idx < argc)
+                    {
+                        req.SetNamedValue(L"exclusions", JsonValue::CreateStringValue(argv[idx++]));
+                    }
+                }
+            }
+            else
+            {
+                std::cerr << "unknown net subcommand: " << sub << '\n';
+                return 2;
+            }
         }
         else if (cmd == "shutdown")
         {

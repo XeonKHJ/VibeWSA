@@ -140,6 +140,21 @@ std::wstring VmSupervisor::ZeroCopyPipe() const
     return L"\\\\.\\pipe\\" + Widen(m_hostGuid) + L"\\wsa-zerocopy";
 }
 
+std::wstring VmSupervisor::NetCtrlPipe() const
+{
+    return L"\\\\.\\pipe\\" + Widen(m_hostGuid) + L"\\wsa-net-ctrl";
+}
+
+std::wstring VmSupervisor::SlirpCtrlPipe() const
+{
+    return L"\\\\.\\pipe\\" + Widen(m_hostGuid) + L"\\wsa-slirp-ctrl";
+}
+
+std::wstring VmSupervisor::ProxyVsockPipe() const
+{
+    return L"\\\\.\\pipe\\" + Widen(m_hostGuid) + L"\\vsock-22357";
+}
+
 bool VmSupervisor::IsRunning() const noexcept
 {
     std::lock_guard lk(m_mutex);
@@ -233,6 +248,8 @@ void VmSupervisor::Start()
     ::SetEnvironmentVariableW(L"WSA_VSOCK_HOST_PORTS", L"22355");
     ::SetEnvironmentVariableW(L"WSA_DISPLAY_CTRL_PIPE", DisplayCtrlPipe().c_str());
     ::SetEnvironmentVariableW(L"WSA_ZEROCOPY_PIPE", ZeroCopyPipe().c_str());
+    ::SetEnvironmentVariableW(L"WSA_NET_CTRL_PIPE", NetCtrlPipe().c_str());
+    ::SetEnvironmentVariableW(L"WSA_SLIRP_CTRL_PIPE", SlirpCtrlPipe().c_str());
 
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);

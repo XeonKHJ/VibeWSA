@@ -37,8 +37,10 @@ constexpr uint16_t kUpdateGeometry = 0x0022;
 constexpr uint16_t kSetFocus = 0x0023;
 constexpr uint16_t kInput = 0x0024;
 constexpr uint16_t kFastInput = 0x0025;
+constexpr uint16_t kSetNetworkConfig = 0x0026;
 constexpr uint16_t kResponse = 0x8000;
 constexpr uint16_t kError = 0xffff;
+constexpr uint32_t kProxyVsockPort = 22357;
 constexpr uint32_t kMaxJson = 64 * 1024;
 constexpr uint32_t kMaxData = 1024 * 1024;
 
@@ -183,6 +185,10 @@ public:
 
     /** Protocol v1.7 one-way fire-and-forget binary multi-touch / stylus move. */
     void SendFastTouchMove(const FastTouchMovePacket& packet);
+
+    /** Protocol v1.8 dynamic network / scoped HTTP proxy configuration. */
+    winrt::Windows::Data::Json::JsonObject SetNetworkConfig(
+        const winrt::Windows::Data::Json::JsonObject& payload);
 
     const std::string& SessionId() const noexcept { return m_sessionId; }
     uint32_t NegotiatedMinor() const noexcept { return m_negotiatedMinor; }

@@ -1,4 +1,4 @@
-# 宿主桥协议 v1.7
+# 宿主桥协议 v1.8
 
 Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBridge](../aosp-overlays/wsa-bridge/README.md)，宿主 [Wsa.Host.Bridge](../host/README.md)。本文是两端的共同规范；改协议时两端与本文同一提交更新。
 
@@ -39,7 +39,7 @@ Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBrid
 
 | type | 名称 | 方向 | 负载 | 成功响应负载 |
 |---|---|---|---|---|
-| `0x0001` | `Hello` | 宿主→来宾 | `{"major":1,"minor":N,"client":"..."}` | `{"major":1,"minor":min(N,7),"server":"...","sessionId":"<16 hex>","maxJson":65536,"maxData":1048576,"sdk":37,"fingerprint":"...","buildType":"user|userdebug","buildTags":"dev-keys|release-keys|test-keys","secure":true,"debuggable":false,"selinuxEnforced":true,"adbTcpPort":-1}` |
+| `0x0001` | `Hello` | 宿主→来宾 | `{"major":1,"minor":N,"client":"..."}` | `{"major":1,"minor":min(N,8),"server":"...","sessionId":"<16 hex>","maxJson":65536,"maxData":1048576,"sdk":37,"fingerprint":"...","buildType":"user|userdebug","buildTags":"dev-keys|release-keys|test-keys","secure":true,"debuggable":false,"selinuxEnforced":true,"adbTcpPort":-1}` |
 | `0x0002` | `Ping` | 宿主→来宾 | 空 | `{}` |
 | `0x0010` | `InstallBegin` | 宿主→来宾 | `{"packageName":"...","size":N,"sha256":"<64 hex>"}` | `{}` |
 | `0x0011` | `InstallData` | 宿主→来宾 | APK 字节片段 | 无（出错时回 `Error`） |
@@ -51,6 +51,7 @@ Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBrid
 | `0x0023` | `SetFocus` | 宿主→来宾 | `{"windowId":W,"focused":true}` | `{"windowId":W,"focused":true}` |
 | `0x0024` | `Input` | 宿主→来宾 | `{"windowId":W,"geometryVersion":G,"kind":"pointer|scroll|key|text|touch",...}`；v1.5 新增 `scroll` 与 `text`；v1.7 新增多点触控与触控笔 `touch`（`pointers[]`、`actionIndex`、压感/接触尺寸/倾角、`toolType`） | `{"windowId":W,"accepted":true,"kind":"..."}` |
 | `0x0025` | `FastInput` | 宿主→来宾 | v1.6 32 字节单向高频输入（`kind=1` pointer_move / `kind=2` scroll）；v1.7 扩展变长二进制多指移动帧（`kind=3` touch_move，16 + 28×N 字节，上限 296 字节），均不回包 | 无（单向 Fire-and-Forget） |
+| `0x0026` | `SetNetworkConfig` | 宿主→来宾 | v1.8（需 `minor >= 8`）：`{"httpProxy":{"enabled":bool,"host":"...","port":N,"useVsockTunnel":bool,"exclusionList":"..."}}` | `{"httpProxyEnabled":bool,"appliedProxy":"host:port|","tunnelPort":N}` |
 | `0x8000 \| type` | 响应 | 来宾→宿主 | 见上 | |
 | `0xFFFF` | `Error` | 来宾→宿主 | `{"code":"...","message":"...","fatal":bool}` | |
 
@@ -139,6 +140,13 @@ WHP 路线彻底移除来宾 `MediaCodec` H.264 编码器、私有 `VirtualDispl
    - 用于 60/120 Hz 多指捏合拖动与触控笔连续书写 `ACTION_MOVE`，负载长度 `16 + pointerCount * 28` 字节（`pointerCount` ∈ `1..10`，上限 296 字节），小端序、不回响应帧，几何版本失配或失焦时静默丢弃：
      - 16 字节头：`u32 windowId`、`u32 geometryVersion`、`u8 kind=3`、`u8 source`（`0=touchscreen, 1=stylus`）、`u8 pointerCount`、`u8 reserved`、`u32 metaState`；
      - 随后 `pointerCount` 项 28 字节触点：`u16 pointerId`、`u8 toolType`（`1=finger, 2=stylus, 3=mouse, 4=eraser`）、`u8 reserved`、`f32 x`、`f32 y`、`f32 pressure`、`f32 touchMajor`、`f32 touchMinor`、`f32 tilt`。
+
+### v1.8 宿主动态网络与受控代理同步扩展
+
+1. **受控全局代理同步（`0x0026 SetNetworkConfig`，需 `minor >= 8`）：**
+   - 当 Windows 宿主启用系统 HTTP 代理（包括 `localhost`/`127.0.0.1` 代理如 `127.0.0.1:1080`）时，保持 `libslirp` 的 `disable_access_to_host=true` 安全边界不变，由宿主 `wsa-daemon` 在同用户命名管道 `\\.\pipe\<host-guid>\vsock-22357` 启动单一白名单转发器（仅允许出站连接至当前受控 Windows 代理端点，拒绝任意宿主 loopback 访问），并下发 `SetNetworkConfig`（`httpProxy.enabled=true`, `useVsockTunnel=true`）；
+   - 来宾 `WsaBridge` 在本机环回 `127.0.0.1:18080` 启动轻量 `ProxyTunnel`（将接受的环回 TCP 连接桥接至 `AF_VSOCK(CID=2, port=0x5755/22357)`），并通过 `Settings.Global.HTTP_PROXY` 写入 `127.0.0.1:18080`（触发 Android 17 `ConnectivityService` 立即广播 `PROXY_CHANGE_ACTION`）；若为局域网/公网直连代理（`useVsockTunnel=false`）则直接写入 `host:port`；关闭代理时写入 `":0"` 清空全局代理并停止隧道；
+   - 会话异常断开时，若本会话曾启用过 `useVsockTunnel` 隧道，`WsaBridge` 自动停用隧道并清空 `":0"`，防止来宾残留失效代理。
 
 ### v1.3 发行观察扩展
 

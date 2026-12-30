@@ -530,6 +530,57 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-e1.ps1 -
 
 预期 7 套验证全部 `result=PASS`，`f4-summary.txt` 输出 `protocol=1.7`、9 项来宾多指/触控笔/零串触检查全 `PASS`、`pe_mf_codec_imports=0`、`wsa_bridge_avc_denials=0`，`c1-summary.txt` 输出 `server=org.wsa.bridge/0.7.0` 与 `checks_passed=26/26`。
 
+## 4.16 F5（WHP）：动态活跃路由 DNS 自愈、VirtIO-Net 载波同步与隔离宿主系统代理（协议 v1.8）
+
+F5 在保持 `libslirp` `disable_access_to_host=true` 安全边界的前提下，打通宿主网络动态适配三项能力：1）`crosvm` `slirp` 拦截 `10.0.2.3:53` 并按 Windows 当前活跃默认路由网卡 DNS 实时转发（`WSA_SLIRP_CTRL_PIPE`）；2）`crosvm` `device_virtio_net` 协商 `VIRTIO_NET_F_STATUS` 与 `BACKEND_REQ`，通过 `WSA_NET_CTRL_PIPE` 实时通断/脉冲来宾 `eth0` 载波；3）`wsa-daemon` `NetworkMonitor` 监听 Windows 路由/网卡/系统代理注册表变化，并在 `\\.\pipe\<host-guid>\vsock-22357` 提供单目标白名单转发器，经协议 v1.8 `0x0026 SetNetworkConfig` 同步至 `WsaBridge 0.8.0`（来宾仅绑定 IPv4 `127.0.0.1:18080` 经 `AF_VSOCK 22357` 透传并设置 `Settings.Global.HTTP_PROXY`）。
+
+1. **[Windows 原生]** 应用包含 `whp-net-dynamic.patch` 的标准补丁集增量重建 `crosvm.exe`，并构建全部 4 个宿主二进制：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\whp\build-whp-runtime.ps1 -SkipGfxstream
+dotnet build host\src\wsa-hostctl\wsa-hostctl.csproj -c Release
+$msbuild = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -requires Microsoft.Component.MSBuild -find "MSBuild\**\Bin\MSBuild.exe" | Select-Object -First 1
+& $msbuild host\daemon\wsa-daemon.vcxproj /p:Configuration=Release /p:Platform=x64 /m /v:minimal
+& $msbuild host\ctl\wsa-ctl.vcxproj /p:Configuration=Release /p:Platform=x64 /m /v:minimal
+& $msbuild host\window-host\wsa-window-host.vcxproj /p:Configuration=Release /p:Platform=x64 /m /v:minimal
+```
+
+2. **[WSL]** 暂存包含 `WsaBridge 0.8.0`（协议 v1.8、`ProxyTunnel` 与 SELinux `net_domain` + `vsock_socket { connect }`）的 overlay、校树并增量编译 `WsaBridge` + `systemextimage` 后打包至 `images/c2`：
+
+```bash
+export AOSP_SOURCE_ROOT=~/aosp/src
+bash "$WSA_REPO/tools/stage-aosp-overlays.sh"
+bash "$WSA_REPO/tools/verify-aosp-tree.sh"
+cd ~/aosp/src && source build/envsetup.sh && lunch aosp_whp_x86_64-cp4a-userdebug
+GOMEMLIMIT=10GiB GOGC=50 m -j8 WsaBridge systemextimage
+OUTPUT_DIRECTORY=/mnt/c/Users/<you>/AppData/Local/WsaWhp/images/c2 \
+  WSA_PACKAGE_OVERWRITE=1 WSA_PACKAGE_INCLUDE_TEST_APKS=1 bash "$WSA_REPO/tools/package-whp-aosp.sh"
+```
+
+3. **[Windows 普通用户 Medium Integrity，0 ADB]** 关闭 WSL 后执行 F5 专项验收及 C1(v1.8)/F3/F4/C3 回归：
+
+```powershell
+wsl --shutdown
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-f5.ps1 -SkipBuild
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-c1.ps1 -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f5-c1-reg"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-f3.ps1 -SkipBuild -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f5-f3-reg"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-f4.ps1 -SkipBuild -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f5-f4-reg"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-c3.ps1 -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f5-c3-reg"
+```
+
+4. **日常网络诊断与手动覆盖（`wsa-ctl net`）：**
+
+```powershell
+host\ctl\bin\Release\x64\wsa-ctl.exe net status
+host\ctl\bin\Release\x64\wsa-ctl.exe net pulse
+host\ctl\bin\Release\x64\wsa-ctl.exe net set-dns auto
+host\ctl\bin\Release\x64\wsa-ctl.exe net set-proxy auto
+host\ctl\bin\Release\x64\wsa-ctl.exe net set-proxy 127.0.0.1:1080 --exclusions localhost,127.0.0.1
+host\ctl\bin\Release\x64\wsa-ctl.exe net set-proxy off
+```
+
+预期 `%LOCALAPPDATA%\WsaWhp\logs\f5\f5-summary.json` 输出 `protocol="1.8"`、`virtio_net_status_acked=true`、`dns_hot_switch_pass=true`、`carrier_offline_hits=0`、`carrier_online_recovery_hits>=1`、`carrier_link_sync_pass=true`、`proxy_tunnel_connections>=1`、`host_loopback_canary_hits=0`、`scoped_proxy_sync_pass=true`、`daemon_exit_code=0`、`wsa_bridge_avc_denials=0` 与 0 残留进程，且 C1（`26/26`、`org.wsa.bridge/0.8.0`）、F3、F4、C3 全部 `PASS`。
+
 ## 5. B1：Hyper-V UEFI 到早期用户空间
 
 需要 A2 生成的 `out/host/linux-x86/bin/extract-ikconfig`，以及 Windows 自带的 `C:\Program Files\WSL\tools\kernel`。

@@ -49,7 +49,7 @@
     <Link>
       <SubSystem>Console</SubSystem>
       <EntryPointSymbol>wmainCRTStartup</EntryPointSymbol>
-      <AdditionalDependencies>windowsapp.lib;bcrypt.lib;ole32.lib;psapi.lib;shell32.lib;user32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>windowsapp.lib;bcrypt.lib;ole32.lib;psapi.lib;shell32.lib;user32.lib;iphlpapi.lib;ws2_32.lib;winhttp.lib;advapi32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
@@ -67,22 +67,26 @@
   <ItemGroup>
     <ClCompile Include="VmSupervisor.cpp" />
     <ClCompile Include="MemoryGovernor.cpp" />
+    <ClCompile Include="NetworkMonitor.cpp" />
     <ClCompile Include="BridgeGateway.cpp" />
     <ClCompile Include="TrayIcon.cpp" />
     <ClCompile Include="main.cpp" />
     <ClCompile Include="..\core\BridgeProtocol.cpp" />
     <ClCompile Include="..\core\DisplayControl.cpp" />
+    <ClCompile Include="..\core\NetControl.cpp" />
     <ClCompile Include="..\core\GeometryTxEngine.cpp" />
     <ClCompile Include="..\core\DaemonRpc.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="VmSupervisor.h" />
     <ClInclude Include="MemoryGovernor.h" />
+    <ClInclude Include="NetworkMonitor.h" />
     <ClInclude Include="BridgeGateway.h" />
     <ClInclude Include="TrayIcon.h" />
     <ClInclude Include="..\core\TextUtil.h" />
     <ClInclude Include="..\core\BridgeProtocol.h" />
     <ClInclude Include="..\core\DisplayControl.h" />
+    <ClInclude Include="..\core\NetControl.h" />
     <ClInclude Include="..\core\GeometryTxEngine.h" />
     <ClInclude Include="..\core\DaemonRpc.h" />
   </ItemGroup>

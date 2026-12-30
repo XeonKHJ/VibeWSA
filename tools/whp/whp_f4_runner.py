@@ -225,10 +225,12 @@ def main() -> int:
             klog_avcs = [ln for ln in ktxt.splitlines() if "avc: denied" in ln and "wsa_bridge" in ln]
         results["kernel_log_bridge_avc_denials"] = str(len(klog_avcs))
 
+        proto_str = summary_kv.get("protocol", "0.0")
+        proto_parts = tuple(int(x) for x in proto_str.split(".")[:2]) if "." in proto_str else (0, 0)
         ok = (
             proc.returncode == 0
             and summary_kv.get("result") == "PASS"
-            and summary_kv.get("protocol") == "1.7"
+            and proto_parts >= (1, 7)
             and summary_kv.get("luid_matched") == "true"
             and all(guest_checks.values())
             and getenforce == "Enforcing"

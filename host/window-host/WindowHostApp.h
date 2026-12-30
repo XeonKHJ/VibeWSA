@@ -111,7 +111,7 @@ private:
     std::unique_ptr<GeometryTxEngine> m_geometryTx;
     std::unique_ptr<DaemonRpcClient> m_daemonClient;
     std::unique_ptr<DaemonRpcServer> m_uiRpcServer;
-    std::atomic<uint32_t> m_daemonMinor{7};
+    std::atomic<uint32_t> m_daemonMinor{8};
     std::atomic<bool> m_launcherOpen{false};
     winrt::Microsoft::UI::Xaml::Window m_launcherWindow{nullptr};
     mutable std::mutex m_windowsMutex;

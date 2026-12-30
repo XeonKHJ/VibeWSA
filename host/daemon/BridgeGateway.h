@@ -16,6 +16,8 @@
 #include "MemoryGovernor.h"
 #include "VmSupervisor.h"
 
+class NetworkMonitor;
+
 struct DaemonWindowRecord
 {
     uint32_t windowId{};
@@ -54,10 +56,16 @@ public:
         const winrt::Windows::Data::Json::JsonObject& req);
 
     void SetShutdownCallback(std::function<void()> cb) { m_onShutdown = std::move(cb); }
+    void SetNetworkMonitor(NetworkMonitor* netMon) noexcept { m_netMon = netMon; }
+
+    /** Sends Protocol v1.8 SetNetworkConfig to WsaBridge under m_bridgeMutex. */
+    winrt::Windows::Data::Json::JsonObject SetGuestNetworkConfig(
+        const winrt::Windows::Data::Json::JsonObject& payload);
 
 private:
     VmSupervisor& m_vm;
     MemoryGovernor& m_memGov;
+    NetworkMonitor* m_netMon = nullptr;
     std::wstring m_daemonPipePath;
     std::filesystem::path m_windowHostExe;
     std::function<void()> m_onShutdown;
@@ -110,5 +118,16 @@ private:
     winrt::Windows::Data::Json::JsonObject HandleWinFastInput(
         const winrt::Windows::Data::Json::JsonObject& req);
     winrt::Windows::Data::Json::JsonObject HandleWinFastTouchMove(
+        const winrt::Windows::Data::Json::JsonObject& req);
+
+    // Dynamic host networking RPCs (F5)
+    winrt::Windows::Data::Json::JsonObject HandleNetStatus();
+    winrt::Windows::Data::Json::JsonObject HandleNetSetLink(
+        const winrt::Windows::Data::Json::JsonObject& req);
+    winrt::Windows::Data::Json::JsonObject HandleNetPulseLink(
+        const winrt::Windows::Data::Json::JsonObject& req);
+    winrt::Windows::Data::Json::JsonObject HandleNetSetDns(
+        const winrt::Windows::Data::Json::JsonObject& req);
+    winrt::Windows::Data::Json::JsonObject HandleNetSetProxy(
         const winrt::Windows::Data::Json::JsonObject& req);
 };

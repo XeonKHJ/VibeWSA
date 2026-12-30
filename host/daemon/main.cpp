@@ -1,5 +1,6 @@
 #include "BridgeGateway.h"
 #include "MemoryGovernor.h"
+#include "NetworkMonitor.h"
 #include "TrayIcon.h"
 #include "VmSupervisor.h"
 #include "../core/DaemonRpc.h"
@@ -193,6 +194,11 @@ int wmain(int argc, wchar_t** argv)
         gatewayPtr = &gateway;
         gateway.SetShutdownCallback([] { RequestShutdown(); });
 
+        NetworkMonitor netMon(vm, [&gateway](const auto& req) {
+            return gateway.SetGuestNetworkConfig(req);
+        });
+        gateway.SetNetworkMonitor(&netMon);
+
         // Start RPC server early so `wsa-ctl status` can observe boot progress
         DaemonRpcServer rpc(opt.daemonPipe, [&gateway](const auto& req) {
             return gateway.HandleRpc(req);
@@ -202,6 +208,7 @@ int wmain(int argc, wchar_t** argv)
 
         vm.Start();
         gateway.Connect(std::chrono::seconds(opt.connectWaitSeconds));
+        netMon.Start();
         memGov.Start();
         std::cout << "daemon_ready crosvm_pid=" << vm.CrosvmPid()
                   << " protocol=1." << gateway.NegotiatedMinor()
@@ -248,6 +255,7 @@ int wmain(int argc, wchar_t** argv)
             tray->Stop();
         }
         memGov.Stop();
+        netMon.Stop();
         rpc.Stop();
         gateway.Disconnect();
         const int vmExit = vm.Stop(std::chrono::seconds(45));

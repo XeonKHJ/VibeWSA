@@ -2,13 +2,13 @@
 # Windows host control protocol on AF_VSOCK. See docs/protocol.md.
 type wsa_bridge_app, domain, coredomain;
 app_domain(wsa_bridge_app)
+net_domain(wsa_bridge_app)
 
-# Accept AF_VSOCK connections bridged from the Windows host via crosvm.
-# The bridge never connects out. domain.te forbids vsock outside AVF services;
-# here Android is itself the guest and the peer is its hypervisor host.
+# Accept AF_VSOCK control connections (port 22355) and open scoped host proxy
+# tunnel connections (CID=2, port 22357) bridged by crosvm.
 typeattribute wsa_bridge_app unconstrained_vsock_violators;
 allow wsa_bridge_app self:vsock_socket {
-  create bind listen accept read write getattr getopt setopt shutdown
+  create bind listen accept connect read write getattr getopt setopt shutdown
 };
 
 # Framework services used for install, launch, task removal, display density, and input injection.

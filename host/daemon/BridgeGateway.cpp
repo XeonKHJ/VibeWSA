@@ -1,4 +1,5 @@
 #include "BridgeGateway.h"
+#include "NetworkMonitor.h"
 #include "../core/DaemonRpc.h"
 #include "../core/TextUtil.h"
 
@@ -160,7 +161,17 @@ void BridgeGateway::EnsureWindowHostRunning(bool openLauncher)
     std::lock_guard lk(m_uiProcMutex);
     if (IsWindowHostAliveLocked())
     {
-        return;
+        // Guard against a closing wsa-window-host whose UI RPC pipe already stopped while WinUI tears down.
+        DaemonRpcClient probe(UiPipePath());
+        if (probe.Ping(std::chrono::milliseconds(1000)))
+        {
+            return;
+        }
+        if (::WaitForSingleObject(m_uiProc, 1500) != WAIT_OBJECT_0)
+        {
+            ::TerminateProcess(m_uiProc, 0);
+            ::WaitForSingleObject(m_uiProc, 2000);
+        }
     }
     if (m_uiProc)
     {
@@ -281,6 +292,11 @@ JsonObject BridgeGateway::HandleRpc(const JsonObject& req)
     if (cmd == "win_input") return HandleWinInput(req);
     if (cmd == "win_fast_input") return HandleWinFastInput(req);
     if (cmd == "win_fast_touch_move") return HandleWinFastTouchMove(req);
+    if (cmd == "net_status") return HandleNetStatus();
+    if (cmd == "net_set_link") return HandleNetSetLink(req);
+    if (cmd == "net_pulse_link") return HandleNetPulseLink(req);
+    if (cmd == "net_set_dns") return HandleNetSetDns(req);
+    if (cmd == "net_set_proxy") return HandleNetSetProxy(req);
     if (cmd == "shutdown")
     {
         auto resp = MakeOk();
@@ -396,20 +412,31 @@ JsonObject BridgeGateway::HandleLaunch(const JsonObject& req)
     // Always restore full VM RAM before opening an Android window
     m_memGov.DeflateForActivity();
     m_memGov.NotifyWindowActivity();
-    EnsureWindowHostRunning(false);
 
     const uint32_t winId = m_nextWindowId.fetch_add(1, std::memory_order_acq_rel);
     JsonObject uiReq = JsonObject::Parse(req.Stringify());
     uiReq.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"open_window"));
     uiReq.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(winId));
 
-    DaemonRpcClient uiClient(UiPipePath());
-    const auto uiResp = uiClient.Call(uiReq, std::chrono::seconds(90));
-    if (!uiResp.GetNamedBoolean(L"ok", false))
+    for (int attempt = 0; attempt < 2; ++attempt)
     {
-        return uiResp;
+        EnsureWindowHostRunning(false);
+        DaemonRpcClient uiClient(UiPipePath());
+        try
+        {
+            return uiClient.Call(uiReq, std::chrono::seconds(90));
+        }
+        catch (const std::exception&)
+        {
+            if (attempt == 1)
+            {
+                throw;
+            }
+            // Retry once if wsa-window-host auto-exited on idle right before open_window arrived.
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        }
     }
-    return uiResp;
+    return MakeErr("launch failed after retry");
 }
 
 JsonObject BridgeGateway::HandleOpenLauncher()
@@ -654,4 +681,77 @@ JsonObject BridgeGateway::HandleWinFastTouchMove(const JsonObject& req)
     std::lock_guard lk(m_bridgeMutex);
     m_control->SendFastTouchMove(pkt);
     return MakeOk();
+}
+
+JsonObject BridgeGateway::SetGuestNetworkConfig(const JsonObject& payload)
+{
+    if (!IsReady())
+    {
+        return MakeErr("bridge not ready");
+    }
+    std::lock_guard lk(m_bridgeMutex);
+    if (!m_control)
+    {
+        return MakeErr("bridge disconnected");
+    }
+    if (m_control->NegotiatedMinor() < 8u)
+    {
+        return MakeErr(
+            "guest WsaBridge protocol 1." + std::to_string(m_control->NegotiatedMinor())
+            + " does not support SetNetworkConfig (requires 1.8)");
+    }
+    auto resp = m_control->SetNetworkConfig(payload);
+    resp.SetNamedValue(L"ok", JsonValue::CreateBooleanValue(true));
+    return resp;
+}
+
+JsonObject BridgeGateway::HandleNetStatus()
+{
+    if (!m_netMon) return MakeErr("network monitor not initialized");
+    auto resp = m_netMon->GetStatusJson();
+    resp.SetNamedValue(L"protocolMinor", JsonValue::CreateNumberValue(NegotiatedMinor()));
+    return resp;
+}
+
+JsonObject BridgeGateway::HandleNetSetLink(const JsonObject& req)
+{
+    if (!m_netMon) return MakeErr("network monitor not initialized");
+    const bool up = req.GetNamedBoolean(L"up", true);
+    return m_netMon->SetLinkManual(up);
+}
+
+JsonObject BridgeGateway::HandleNetPulseLink(const JsonObject& req)
+{
+    if (!m_netMon) return MakeErr("network monitor not initialized");
+    const uint32_t downMs = static_cast<uint32_t>(req.GetNamedNumber(L"downMs", 300));
+    return m_netMon->PulseLinkManual(downMs);
+}
+
+JsonObject BridgeGateway::HandleNetSetDns(const JsonObject& req)
+{
+    if (!m_netMon) return MakeErr("network monitor not initialized");
+    std::vector<std::string> servers;
+    if (req.HasKey(L"servers"))
+    {
+        const auto arr = req.GetNamedArray(L"servers");
+        for (uint32_t i = 0; i < arr.Size(); ++i)
+        {
+            const std::string s = ToUtf8(arr.GetStringAt(i).c_str());
+            if (!s.empty())
+            {
+                servers.push_back(s);
+            }
+        }
+    }
+    return m_netMon->SetDnsOverride(servers);
+}
+
+JsonObject BridgeGateway::HandleNetSetProxy(const JsonObject& req)
+{
+    if (!m_netMon) return MakeErr("network monitor not initialized");
+    const std::string mode = ToUtf8(req.GetNamedString(L"mode", L"auto").c_str());
+    const std::string host = ToUtf8(req.GetNamedString(L"host", L"").c_str());
+    const uint16_t port = static_cast<uint16_t>(req.GetNamedNumber(L"port", 0));
+    const std::string exclusions = ToUtf8(req.GetNamedString(L"exclusions", L"").c_str());
+    return m_netMon->SetProxyMode(mode, host, port, exclusions);
 }

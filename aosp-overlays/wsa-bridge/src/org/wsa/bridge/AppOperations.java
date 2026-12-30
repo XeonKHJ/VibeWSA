@@ -7,6 +7,7 @@ import android.app.PendingIntent;
 import android.content.ActivityNotFoundException;
 import android.content.BroadcastReceiver;
 import android.content.ComponentName;
+import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -19,14 +20,26 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.RemoteException;
 import android.os.SystemClock;
+import android.provider.Settings;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
+import android.system.VmSocketAddress;
+import android.util.Log;
 import android.view.Display;
 
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.FileDescriptor;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
@@ -41,13 +54,16 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
-/** Package install, activity launch, input injection, and task removal on behalf of the host. */
+/** Package install, activity launch, input injection, scoped proxy tunnel, and task removal. */
 final class AppOperations {
+    private static final String TAG = "WsaBridge";
     private static final String INSTALL_RESULT_ACTION = "org.wsa.bridge.INSTALL_RESULT.";
 
     private final Context context;
     private final Handler handler;
     private final InputInjector inputInjector;
+    private final Object proxyLock = new Object();
+    private ProxyTunnel proxyTunnel;
 
     AppOperations(Context context) {
         this.context = context;
@@ -406,6 +422,252 @@ final class AppOperations {
             return ActivityTaskManager.getService().removeTask(taskId);
         } catch (RemoteException | SecurityException e) {
             throw new BridgeError("INTERNAL", "removeTask failed: " + e, false);
+        }
+    }
+
+    /**
+     * Protocol v1.8 SetNetworkConfig: synchronizes host HTTP proxy into Android's global proxy.
+     * When useVsockTunnel=true, listens strictly on guest loopback 127.0.0.1:18080 and bridges
+     * each connection over AF_VSOCK(CID=2, port=22357) to wsa-daemon's allowlisted forwarder.
+     */
+    JSONObject setNetworkConfig(JSONObject request) throws BridgeError {
+        JSONObject proxyObj = request.optJSONObject("httpProxy");
+        boolean enabled = proxyObj != null && proxyObj.optBoolean("enabled", false);
+        boolean useVsock = proxyObj != null && proxyObj.optBoolean("useVsockTunnel", false);
+        String host = proxyObj != null ? proxyObj.optString("host", "").trim() : "";
+        int port = proxyObj != null ? proxyObj.optInt("port", 0) : 0;
+        String exclusions = proxyObj != null ? proxyObj.optString("exclusionList", "").trim() : "";
+
+        ContentResolver resolver = context.getContentResolver();
+        String appliedProxy = "";
+        int tunnelPort = 0;
+
+        synchronized (proxyLock) {
+            if (!enabled) {
+                stopProxyTunnelLocked();
+                // Writing ":0" triggers ConnectivityService ProxyTracker.loadDeprecatedGlobalHttpProxy()
+                // to call setGlobalProxy(empty) -> clears mGlobalProxy and broadcasts PROXY_CHANGE_ACTION.
+                Settings.Global.putString(resolver, Settings.Global.HTTP_PROXY, ":0");
+                Settings.Global.putString(resolver, Settings.Global.GLOBAL_HTTP_PROXY_HOST, "");
+                Settings.Global.putInt(resolver, Settings.Global.GLOBAL_HTTP_PROXY_PORT, 0);
+                Settings.Global.putString(
+                        resolver, Settings.Global.GLOBAL_HTTP_PROXY_EXCLUSION_LIST, "");
+                Log.i(TAG, "SetNetworkConfig: cleared global HTTP proxy");
+            } else if (useVsock) {
+                tunnelPort = ensureProxyTunnelLocked();
+                appliedProxy = "127.0.0.1:" + tunnelPort;
+                Settings.Global.putString(resolver, Settings.Global.HTTP_PROXY, appliedProxy);
+                if (!exclusions.isEmpty()) {
+                    Settings.Global.putString(
+                            resolver, Settings.Global.GLOBAL_HTTP_PROXY_EXCLUSION_LIST, exclusions);
+                }
+                Log.i(TAG, "SetNetworkConfig: enabled scoped vsock proxy at " + appliedProxy
+                        + " -> AF_VSOCK CID=2 port=" + Protocol.PROXY_VSOCK_PORT);
+            } else {
+                if (host.isEmpty() || port <= 0 || port > 65535) {
+                    throw BridgeError.badRequest(
+                            "httpProxy requires valid host and port (1..65535) when enabled");
+                }
+                stopProxyTunnelLocked();
+                appliedProxy = host + ":" + port;
+                Settings.Global.putString(resolver, Settings.Global.HTTP_PROXY, appliedProxy);
+                if (!exclusions.isEmpty()) {
+                    Settings.Global.putString(
+                            resolver, Settings.Global.GLOBAL_HTTP_PROXY_EXCLUSION_LIST, exclusions);
+                }
+                Log.i(TAG, "SetNetworkConfig: enabled direct HTTP proxy " + appliedProxy);
+            }
+        }
+
+        try {
+            return new JSONObject()
+                    .put("httpProxyEnabled", enabled)
+                    .put("appliedProxy", appliedProxy)
+                    .put("tunnelPort", tunnelPort);
+        } catch (JSONException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    void clearProxyTunnelQuietly() {
+        synchronized (proxyLock) {
+            stopProxyTunnelLocked();
+            try {
+                ContentResolver resolver = context.getContentResolver();
+                Settings.Global.putString(resolver, Settings.Global.HTTP_PROXY, ":0");
+            } catch (RuntimeException ignored) {
+                // Best-effort cleanup on disconnect.
+            }
+        }
+    }
+
+    private int ensureProxyTunnelLocked() throws BridgeError {
+        if (proxyTunnel != null && proxyTunnel.isAlive()) {
+            return proxyTunnel.localPort();
+        }
+        stopProxyTunnelLocked();
+        try {
+            proxyTunnel = new ProxyTunnel(Protocol.LOCAL_PROXY_PORT, Protocol.PROXY_VSOCK_PORT);
+            proxyTunnel.start();
+            return proxyTunnel.localPort();
+        } catch (IOException e) {
+            throw new BridgeError("INTERNAL", "cannot start proxy tunnel: " + e.getMessage(), false);
+        }
+    }
+
+    private void stopProxyTunnelLocked() {
+        if (proxyTunnel != null) {
+            proxyTunnel.close();
+            proxyTunnel = null;
+        }
+    }
+
+    /** Loopback-only guest TCP server forwarding connections to host AF_VSOCK port 22357. */
+    private static final class ProxyTunnel {
+        private final ServerSocket serverSocket;
+        private final int vsockPort;
+        private volatile boolean closed;
+
+        ProxyTunnel(int preferredPort, int vsockPort) throws IOException {
+            this.vsockPort = vsockPort;
+            InetAddress ipv4Loopback = InetAddress.getByAddress(new byte[] {127, 0, 0, 1});
+            ServerSocket bound;
+            try {
+                bound = new ServerSocket(preferredPort, 32, ipv4Loopback);
+            } catch (IOException e) {
+                bound = new ServerSocket(0, 32, ipv4Loopback);
+            }
+            this.serverSocket = bound;
+        }
+
+        int localPort() {
+            return serverSocket.getLocalPort();
+        }
+
+        boolean isAlive() {
+            return !closed && !serverSocket.isClosed();
+        }
+
+        void start() {
+            Thread accept = new Thread(this::acceptLoop, "wsa-proxy-tunnel-accept");
+            accept.setDaemon(true);
+            accept.start();
+        }
+
+        void close() {
+            closed = true;
+            try {
+                serverSocket.close();
+            } catch (IOException ignored) {
+                // Closing listener.
+            }
+        }
+
+        private void acceptLoop() {
+            while (!closed) {
+                Socket client;
+                try {
+                    client = serverSocket.accept();
+                } catch (IOException e) {
+                    if (!closed) {
+                        Log.w(TAG, "proxy tunnel accept stopped: " + e.getMessage());
+                    }
+                    return;
+                }
+                Thread worker = new Thread(() -> bridgeClient(client), "wsa-proxy-tunnel-conn");
+                worker.setDaemon(true);
+                worker.start();
+            }
+        }
+
+        private void bridgeClient(Socket client) {
+            FileDescriptor vsockFd = null;
+            try {
+                client.setTcpNoDelay(true);
+                vsockFd = Os.socket(
+                        OsConstants.AF_VSOCK,
+                        OsConstants.SOCK_STREAM | OsConstants.SOCK_CLOEXEC,
+                        0);
+                Os.connect(vsockFd, new VmSocketAddress(vsockPort, OsConstants.VMADDR_CID_HOST));
+
+                final FileDescriptor fdRef = vsockFd;
+                final InputStream tcpIn = client.getInputStream();
+                final OutputStream tcpOut = client.getOutputStream();
+
+                Thread up = new Thread(() -> {
+                    byte[] buf = new byte[16 * 1024];
+                    try {
+                        int n;
+                        while ((n = tcpIn.read(buf)) > 0) {
+                            int off = 0;
+                            while (off < n) {
+                                int wrote;
+                                try {
+                                    wrote = Os.write(fdRef, buf, off, n - off);
+                                } catch (ErrnoException e) {
+                                    if (e.errno == OsConstants.EINTR) {
+                                        continue;
+                                    }
+                                    return;
+                                }
+                                if (wrote <= 0) {
+                                    return;
+                                }
+                                off += wrote;
+                            }
+                        }
+                    } catch (IOException ignored) {
+                        // Peer closed.
+                    } finally {
+                        try {
+                            Os.shutdown(fdRef, OsConstants.SHUT_WR);
+                        } catch (ErrnoException ignored) {
+                        }
+                    }
+                }, "wsa-proxy-up");
+                up.setDaemon(true);
+                up.start();
+
+                byte[] downBuf = new byte[16 * 1024];
+                while (true) {
+                    int n;
+                    try {
+                        n = Os.read(fdRef, downBuf, 0, downBuf.length);
+                    } catch (ErrnoException e) {
+                        if (e.errno == OsConstants.EINTR) {
+                            continue;
+                        }
+                        throw e;
+                    }
+                    if (n <= 0) {
+                        break;
+                    }
+                    tcpOut.write(downBuf, 0, n);
+                    tcpOut.flush();
+                }
+                try {
+                    client.shutdownOutput();
+                } catch (IOException ignored) {
+                }
+                try {
+                    up.join(2000);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            } catch (ErrnoException | IOException e) {
+                Log.w(TAG, "proxy tunnel bridge ended: " + e.getMessage());
+            } finally {
+                try {
+                    client.close();
+                } catch (IOException ignored) {
+                }
+                if (vsockFd != null) {
+                    try {
+                        Os.close(vsockFd);
+                    } catch (ErrnoException ignored) {
+                    }
+                }
+            }
         }
     }
 }

@@ -55,6 +55,9 @@ public:
     std::wstring ControlPipe() const;
     std::wstring DisplayCtrlPipe() const;
     std::wstring ZeroCopyPipe() const;
+    std::wstring NetCtrlPipe() const;
+    std::wstring SlirpCtrlPipe() const;
+    std::wstring ProxyVsockPipe() const;
     std::wstring ConsolePipe() const { return m_consolePipe; }
     const VmConfig& Config() const noexcept { return m_config; }
 

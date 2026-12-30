@@ -1,0 +1,1060 @@
+diff --git a/devices/src/virtio/vhost_user_backend/handler.rs b/devices/src/virtio/vhost_user_backend/handler.rs
+--- a/devices/src/virtio/vhost_user_backend/handler.rs
++++ b/devices/src/virtio/vhost_user_backend/handler.rs
+@@ -862,7 +862,7 @@
+     }
+ 
+     /// Send `VHOST_USER_CONFIG_CHANGE_MSG` to the frontend
+-    fn send_config_changed(&self) -> anyhow::Result<()> {
++    pub fn send_config_changed(&self) -> anyhow::Result<()> {
+         let mut shared = self.shared.lock();
+         shared
+             .conn
+diff --git a/devices/device_virtio_net/src/lib.rs b/devices/device_virtio_net/src/lib.rs
+--- a/devices/device_virtio_net/src/lib.rs
++++ b/devices/device_virtio_net/src/lib.rs
+@@ -475,13 +475,20 @@
+ }
+ 
+ pub fn build_config(vq_pairs: u16, mtu: u16, mac: Option<[u8; 6]>) -> VirtioNetConfig {
++    build_config_with_status(vq_pairs, mtu, mac, virtio_net::VIRTIO_NET_S_LINK_UP as u16)
++}
++
++pub fn build_config_with_status(
++    vq_pairs: u16,
++    mtu: u16,
++    mac: Option<[u8; 6]>,
++    status: u16,
++) -> VirtioNetConfig {
+     VirtioNetConfig {
++        status: Le16::from(status),
+         max_vq_pairs: Le16::from(vq_pairs),
+         mtu: Le16::from(mtu),
+         mac: mac.unwrap_or_default(),
+-        // Other field has meaningful value when the corresponding feature
+-        // is enabled, but all these features aren't supported now.
+-        // So set them to default.
+         ..Default::default()
+     }
+ }
+diff --git a/devices/device_virtio_net/src/vhost_user.rs b/devices/device_virtio_net/src/vhost_user.rs
+--- a/devices/device_virtio_net/src/vhost_user.rs
++++ b/devices/device_virtio_net/src/vhost_user.rs
+@@ -5,6 +5,14 @@
+ pub mod sys;
+ 
+ use std::cell::OnceCell;
++#[cfg(all(windows, feature = "slirp"))]
++use std::sync::atomic::AtomicBool;
++#[cfg(all(windows, feature = "slirp"))]
++use std::sync::atomic::Ordering;
++#[cfg(all(windows, feature = "slirp"))]
++use std::sync::Arc;
++#[cfg(all(windows, feature = "slirp"))]
++use std::sync::Mutex;
+ 
+ use anyhow::anyhow;
+ use anyhow::Context;
+@@ -17,6 +25,8 @@
+ use devices::virtio;
+ use devices::virtio::vhost_user_backend::handler::DeviceRequestHandler;
+ use devices::virtio::vhost_user_backend::handler::Error as DeviceError;
++#[cfg(all(windows, feature = "slirp"))]
++use devices::virtio::vhost_user_backend::handler::VhostBackendReqConnection;
+ use devices::virtio::vhost_user_backend::handler::VhostUserDevice;
+ use devices::virtio::vhost_user_backend::VhostUserDeviceBuilder;
+ use devices::virtio::Queue;
+@@ -30,11 +40,16 @@
+ use snapshot::AnySnapshot;
+ pub use sys::start_device as run_net_device;
+ pub use sys::Options;
++#[cfg(all(windows, feature = "slirp"))]
++use virtio_sys::virtio_net;
+ use vm_memory::GuestMemory;
+ use vmm_vhost::message::VhostUserProtocolFeatures;
+ use zerocopy::IntoBytes;
+ 
++#[cfg(not(all(windows, feature = "slirp")))]
+ use crate::build_config;
++#[cfg(all(windows, feature = "slirp"))]
++use crate::build_config_with_status;
+ use crate::process_ctrl;
+ use crate::process_tx;
+ use crate::virtio_features_to_tap_offload;
+@@ -113,6 +128,12 @@
+     mtu: u16,
+     #[cfg(all(windows, feature = "slirp"))]
+     slirp_kill_event: base::Event,
++    #[cfg(all(windows, feature = "slirp"))]
++    link_up: Arc<AtomicBool>,
++    #[cfg(all(windows, feature = "slirp"))]
++    status_acked: Arc<AtomicBool>,
++    #[cfg(all(windows, feature = "slirp"))]
++    backend_req_conn: Arc<Mutex<Option<VhostBackendReqConnection>>>,
+     workers: [Option<(TaskHandle<Queue>, oneshot::Sender<()>)>; MAX_QUEUE_NUM],
+ }
+ 
+@@ -153,6 +174,11 @@
+ 
+     fn ack_features(&mut self, value: u64) -> anyhow::Result<()> {
+         self.acked_features |= value;
++        #[cfg(all(windows, feature = "slirp"))]
++        {
++            let has_status = (self.acked_features & (1 << virtio_net::VIRTIO_NET_F_STATUS)) != 0;
++            self.status_acked.store(has_status, Ordering::Release);
++        }
+ 
+         self.tap
+             .set_offload(virtio_features_to_tap_offload(self.acked_features))
+@@ -162,10 +188,36 @@
+     }
+ 
+     fn protocol_features(&self) -> VhostUserProtocolFeatures {
+-        VhostUserProtocolFeatures::CONFIG | VhostUserProtocolFeatures::DEVICE_STATE
++        #[cfg(all(windows, feature = "slirp"))]
++        {
++            VhostUserProtocolFeatures::CONFIG
++                | VhostUserProtocolFeatures::DEVICE_STATE
++                | VhostUserProtocolFeatures::BACKEND_REQ
++        }
++        #[cfg(not(all(windows, feature = "slirp")))]
++        {
++            VhostUserProtocolFeatures::CONFIG | VhostUserProtocolFeatures::DEVICE_STATE
++        }
++    }
++
++    #[cfg(all(windows, feature = "slirp"))]
++    fn set_backend_req_connection(&mut self, conn: VhostBackendReqConnection) {
++        if let Ok(mut guard) = self.backend_req_conn.lock() {
++            *guard = Some(conn);
++        }
+     }
+ 
+     fn read_config(&self, offset: u64, data: &mut [u8]) {
++        #[cfg(all(windows, feature = "slirp"))]
++        let config_space = {
++            let status = if self.link_up.load(Ordering::Acquire) {
++                virtio_net::VIRTIO_NET_S_LINK_UP as u16
++            } else {
++                0
++            };
++            build_config_with_status(Self::max_vq_pairs() as u16, self.mtu, None, status)
++        };
++        #[cfg(not(all(windows, feature = "slirp")))]
+         let config_space = build_config(Self::max_vq_pairs() as u16, self.mtu, None);
+         virtio::copy_config(data, 0, config_space.as_bytes(), offset);
+     }
+diff --git a/devices/device_virtio_net/src/vhost_user/sys/windows.rs b/devices/device_virtio_net/src/vhost_user/sys/windows.rs
+--- a/devices/device_virtio_net/src/vhost_user/sys/windows.rs
++++ b/devices/device_virtio_net/src/vhost_user/sys/windows.rs
+@@ -1,6 +1,15 @@
+ // Copyright 2022 The ChromiumOS Authors
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++
++#[cfg(feature = "slirp")]
++use std::sync::atomic::AtomicBool;
++#[cfg(feature = "slirp")]
++use std::sync::atomic::Ordering;
++#[cfg(feature = "slirp")]
++use std::sync::Arc;
++#[cfg(feature = "slirp")]
++use std::sync::Mutex;
+ 
+ use anyhow::bail;
+ use anyhow::Context;
+@@ -21,6 +30,8 @@
+ use devices::virtio::vhost_user_backend::handler::sys::windows::read_from_tube_transporter;
+ use devices::virtio::vhost_user_backend::handler::sys::windows::run_handler;
+ use devices::virtio::vhost_user_backend::handler::DeviceRequestHandler;
++#[cfg(feature = "slirp")]
++use devices::virtio::vhost_user_backend::handler::VhostBackendReqConnection;
+ use devices::virtio::vhost_user_backend::handler::VhostUserDevice;
+ use devices::virtio::Queue;
+ use futures::channel::oneshot;
+@@ -60,6 +71,7 @@
+         slirp_kill_event: Event,
+     ) -> anyhow::Result<NetBackend<Slirp>> {
+         let avail_features = base_features(ProtectionType::Unprotected)
++            | 1 << virtio_net::VIRTIO_NET_F_STATUS
+             | 1 << virtio_net::VIRTIO_NET_F_CTRL_VQ
+             | 1 << VHOST_USER_F_PROTOCOL_FEATURES;
+         let slirp = Slirp::new_for_multi_process(guest_pipe).map_err(NetError::SlirpCreateError)?;
+@@ -70,6 +82,9 @@
+             acked_features: 0,
+             mtu: 1500,
+             slirp_kill_event,
++            link_up: Arc::new(AtomicBool::new(true)),
++            status_acked: Arc::new(AtomicBool::new(false)),
++            backend_req_conn: Arc::new(Mutex::new(None)),
+             workers: Default::default(),
+         })
+     }
+@@ -298,6 +313,18 @@
+     )
+     .unwrap();
+ 
++    if let Ok(pipe_name) = std::env::var("WSA_NET_CTRL_PIPE") {
++        if !pipe_name.trim().is_empty() {
++            let link_up = dev.link_up.clone();
++            let status_acked = dev.status_acked.clone();
++            let backend_req_conn = dev.backend_req_conn.clone();
++            info!("vhost-user net: starting WSA_NET_CTRL_PIPE server on {}", pipe_name);
++            std::thread::spawn(move || {
++                run_wsa_net_ctrl_server(pipe_name, link_up, status_acked, backend_req_conn);
++            });
++        }
++    }
++
+     let handler = DeviceRequestHandler::new(dev);
+ 
+     let ex = Executor::new().context("failed to create executor")?;
+@@ -324,3 +351,144 @@
+     .context("run_until error")?
+     .context("run_handler error")
+ }
++
++#[cfg(feature = "slirp")]
++fn notify_link_change(backend_req_conn: &Arc<Mutex<Option<VhostBackendReqConnection>>>) -> bool {
++    if let Ok(guard) = backend_req_conn.lock() {
++        if let Some(conn) = guard.as_ref() {
++            if let Err(e) = conn.send_config_changed() {
++                error!("wsa_net_ctrl: send_config_changed failed: {:#}", e);
++                return false;
++            }
++            return true;
++        }
++    }
++    false
++}
++
++#[cfg(feature = "slirp")]
++fn parse_u64_field(json: &str, key: &str) -> Option<u64> {
++    let needle = format!("\"{}\"", key);
++    let pos = json.find(&needle)?;
++    let rest = &json[pos + needle.len()..];
++    let colon = rest.find(':')?;
++    let after = rest[colon + 1..].trim_start();
++    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
++    if digits.is_empty() {
++        None
++    } else {
++        digits.parse().ok()
++    }
++}
++
++#[cfg(feature = "slirp")]
++fn parse_bool_field(json: &str, key: &str) -> Option<bool> {
++    let needle = format!("\"{}\"", key);
++    let pos = json.find(&needle)?;
++    let rest = &json[pos + needle.len()..];
++    let colon = rest.find(':')?;
++    let after = rest[colon + 1..].trim_start();
++    if after.starts_with("true") {
++        Some(true)
++    } else if after.starts_with("false") {
++        Some(false)
++    } else {
++        None
++    }
++}
++
++#[cfg(feature = "slirp")]
++fn run_wsa_net_ctrl_server(
++    pipe_name: String,
++    link_up: Arc<AtomicBool>,
++    status_acked: Arc<AtomicBool>,
++    backend_req_conn: Arc<Mutex<Option<VhostBackendReqConnection>>>,
++) {
++    use std::io::BufRead;
++    use std::io::Write;
++    loop {
++        let pipe = match base::named_pipes::create_multi_instance_server_pipe(
++            &pipe_name,
++            &base::named_pipes::FramingMode::Byte,
++            &base::named_pipes::BlockingMode::Wait,
++            0,
++            64 * 1024,
++            false,
++        ) {
++            Ok(p) => p,
++            Err(e) => {
++                error!("wsa_net_ctrl pipe create failed: {}", e);
++                std::thread::sleep(std::time::Duration::from_millis(200));
++                continue;
++            }
++        };
++        if let Err(e) = pipe.wait_for_client_connection() {
++            error!("wsa_net_ctrl wait_for_client_connection failed: {}", e);
++            continue;
++        }
++        let mut writer = match pipe.try_clone() {
++            Ok(p) => p,
++            Err(_) => continue,
++        };
++        let mut reader = std::io::BufReader::new(pipe);
++        let mut line = String::new();
++        while let Ok(n) = reader.read_line(&mut line) {
++            if n == 0 {
++                break;
++            }
++            let trimmed = line.trim().to_string();
++            line.clear();
++            if trimmed.is_empty() {
++                continue;
++            }
++            let reply = if trimmed.contains("\"set_link\"") {
++                if let Some(up) = parse_bool_field(&trimmed, "up") {
++                    let prev = link_up.swap(up, Ordering::AcqRel);
++                    let notified = notify_link_change(&backend_req_conn);
++                    info!(
++                        "wsa_net_ctrl: set_link up={} (prev={}) notified={}",
++                        up, prev, notified
++                    );
++                    format!(
++                        "{{\"ok\":true,\"link_up\":{},\"notified\":{},\"status_acked\":{}}}",
++                        up,
++                        notified,
++                        status_acked.load(Ordering::Acquire)
++                    )
++                } else {
++                    r#"{"ok":false,"error":"set_link requires boolean up"}"#.to_string()
++                }
++            } else if trimmed.contains("\"pulse_link\"") {
++                let down_ms = parse_u64_field(&trimmed, "down_ms")
++                    .unwrap_or(300)
++                    .clamp(50, 5000);
++                link_up.store(false, Ordering::Release);
++                let n1 = notify_link_change(&backend_req_conn);
++                std::thread::sleep(std::time::Duration::from_millis(down_ms));
++                link_up.store(true, Ordering::Release);
++                let n2 = notify_link_change(&backend_req_conn);
++                info!(
++                    "wsa_net_ctrl: pulse_link down_ms={} notified={}/{}",
++                    down_ms, n1, n2
++                );
++                format!(
++                    "{{\"ok\":true,\"link_up\":true,\"down_ms\":{},\"notified\":{},\"status_acked\":{}}}",
++                    down_ms,
++                    n1 && n2,
++                    status_acked.load(Ordering::Acquire)
++                )
++            } else if trimmed.contains("\"status\"") {
++                format!(
++                    "{{\"ok\":true,\"link_up\":{},\"status_acked\":{}}}",
++                    link_up.load(Ordering::Acquire),
++                    status_acked.load(Ordering::Acquire)
++                )
++            } else {
++                r#"{"ok":false,"error":"unknown net ctrl cmd"}"#.to_string()
++            };
++            if writeln!(writer, "{}", reply).is_err() {
++                break;
++            }
++        }
++    }
++}
+diff --git a/third_party/libslirp-rs/src/context.rs b/third_party/libslirp-rs/src/context.rs
+--- a/third_party/libslirp-rs/src/context.rs
++++ b/third_party/libslirp-rs/src/context.rs
+@@ -549,15 +549,17 @@
+         loop {
+             match self.callback_handler.end_read_from_guest() {
+                 Ok(ethernet_frame) => {
+-                    // SAFETY:
+-                    // Safe because the buffer (ethernet_frame) is valid & libslirp is provided
+-                    // with the data's underlying length.
+-                    unsafe {
+-                        slirp_input(
+-                            self.slirp,
+-                            ethernet_frame.as_ptr(),
+-                            ethernet_frame.len() as i32,
+-                        );
++                    if !ethernet_frame.is_empty() {
++                        // SAFETY:
++                        // Safe because the buffer (ethernet_frame) is valid & libslirp is provided
++                        // with the data's underlying length.
++                        unsafe {
++                            slirp_input(
++                                self.slirp,
++                                ethernet_frame.as_ptr(),
++                                ethernet_frame.len() as i32,
++                            );
++                        }
+                     }
+                 }
+                 Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+@@ -596,6 +598,11 @@
+         Ok(())
+     }
+ 
++    /// Sends a host-synthesized Ethernet frame directly to the guest (e.g., active-route DNS reply).
++    pub fn send_packet_to_guest(&mut self, buf: &[u8]) -> std::io::Result<usize> {
++        self.callback_handler.send_packet(buf)
++    }
++
+     pub fn connection_info(&mut self) -> &str {
+         str::from_utf8(
+             // TODO(b/315998194): Add safety comment
+diff --git a/net_util/src/slirp/sys/windows/handler.rs b/net_util/src/slirp/sys/windows/handler.rs
+--- a/net_util/src/slirp/sys/windows/handler.rs
++++ b/net_util/src/slirp/sys/windows/handler.rs
+@@ -3,6 +3,7 @@
+ // found in the LICENSE file.
+ 
+ use std::collections::HashMap;
++use std::collections::VecDeque;
+ #[cfg(any(feature = "slirp-ring-capture", feature = "slirp-debug"))]
+ use std::fs::File;
+ use std::io;
+@@ -10,10 +11,19 @@
+ use std::io::BufWriter;
+ use std::net::Ipv4Addr;
+ use std::net::Ipv6Addr;
++use std::net::SocketAddr;
++use std::net::UdpSocket;
++use std::sync::atomic::AtomicU32;
++use std::sync::atomic::AtomicU64;
++use std::sync::atomic::Ordering as AtomicOrdering;
++use std::sync::mpsc;
++use std::sync::Arc;
++use std::sync::Mutex;
+ use std::time::Duration;
+ use std::time::Instant;
+ 
+ use base::error;
++use base::info;
+ use base::named_pipes::OverlappedWrapper;
+ use base::named_pipes::PipeConnection;
+ use base::warn;
+@@ -89,6 +99,7 @@
+     timer_callbacks: HashMap<RawDescriptor, Box<dyn FnMut()>>,
+     tx_logger: PeriodicLogger,
+     rx_logger: PeriodicLogger,
++    dns_state: Arc<WsaDnsState>,
+     #[allow(unused)]
+     handler_debug: Option<HandlerDebug>,
+ }
+@@ -250,6 +261,9 @@
+ 
+                 // Log as tx from the guest's perspective
+                 self.tx_logger.log(len as i64);
++                if self.dns_state.try_intercept_dns(ethernet_pkt) {
++                    return Ok(&[]);
++                }
+                 Ok(ethernet_pkt)
+             }
+             Ok(len) => Err(io::Error::new(
+@@ -538,9 +552,29 @@
+     // runs on the Rust side.
+     let _wsa_context = WSAContext::new()?;
+ 
++    let dns_reply_event =
++        Event::new_auto_reset().map_err(|e| Error::Slirp(SlirpError::SlirpPollError(e)))?;
++    let dns_reply_event_handle = dns_reply_event.as_raw_descriptor();
++    let dns_state = Arc::new(WsaDnsState::new(
++        dns_reply_event
++            .try_clone()
++            .map_err(|e| Error::Slirp(SlirpError::SlirpPollError(e)))?,
++    ));
++    dns_state.start_workers();
++    if let Ok(pipe_name) = std::env::var("WSA_SLIRP_CTRL_PIPE") {
++        if !pipe_name.trim().is_empty() {
++            let state_clone = dns_state.clone();
++            info!("slirp: starting WSA_SLIRP_CTRL_PIPE server on {}", pipe_name);
++            std::thread::spawn(move || {
++                run_wsa_slirp_ctrl_server(pipe_name, state_clone);
++            });
++        }
++    }
++
+     let (mut context, host_pipe_notifier_handle) = create_slirp_context(
+         host_pipe,
+         disable_access_to_host,
++        dns_state.clone(),
+         #[cfg(any(feature = "slirp-ring-capture", feature = "slirp-debug"))]
+         slirp_capture_file,
+     )?;
+@@ -590,6 +624,7 @@
+ 
+         let host_pipe_notifier = Descriptor(host_pipe_notifier_handle);
+         handles.push(&host_pipe_notifier);
++        handles.push(&dns_reply_event);
+         handles.push(&shutdown_event);
+ 
+         let (handle_results, socket_results) = poll(
+@@ -606,6 +641,13 @@
+                     // Collect input from the guest & inject into Slirp. It seems that this input
+                     // step should be between pollfds_fill & pollfds_poll.
+                     context.handle_guest_input()?;
++                }
++                h if h == dns_reply_event_handle => {
++                    for frame in dns_state.drain_replies() {
++                        if let Err(e) = context.send_packet_to_guest(&frame) {
++                            warn!("slirp: failed sending active-route DNS reply to guest: {}", e);
++                        }
++                    }
+                 }
+                 h if h == shutdown_event_handle => {
+                     break 'slirp;
+@@ -631,6 +673,7 @@
+ fn create_slirp_context(
+     host_pipe: PipeConnection,
+     disable_access_to_host: bool,
++    dns_state: Arc<WsaDnsState>,
+     #[cfg(any(feature = "slirp-ring-capture", feature = "slirp-debug"))] slirp_capture_file: Option<
+         String,
+     >,
+@@ -690,6 +733,7 @@
+             .unwrap(),
+         rx_logger: PeriodicLogger::new(MetricEventType::NetworkRxRate, Duration::from_secs(1))
+             .unwrap(),
++        dns_state,
+         handler_debug,
+     };
+ 
+@@ -738,6 +782,544 @@
+     ))
+ }
+ 
++struct DnsJob {
++    guest_mac: [u8; 6],
++    slirp_mac: [u8; 6],
++    guest_ip: [u8; 4],
++    guest_port: u16,
++    query: Vec<u8>,
++}
++
++struct DnsCache {
++    auto_servers: Vec<SocketAddr>,
++    override_servers: Vec<SocketAddr>,
++    last_refresh: Instant,
++}
++
++struct WsaDnsState {
++    cache: Mutex<DnsCache>,
++    reply_queue: Mutex<VecDeque<Vec<u8>>>,
++    reply_event: Event,
++    job_tx: Mutex<Option<mpsc::SyncSender<DnsJob>>>,
++    queries_intercepted: AtomicU64,
++    replies_sent: AtomicU64,
++    last_best_if_index: AtomicU32,
++}
++
++impl WsaDnsState {
++    fn new(reply_event: Event) -> Self {
++        let (if_idx, servers) = query_windows_active_route_dns();
++        info!(
++            "slirp: active-route DNS initialized if_index={} servers={:?}",
++            if_idx, servers
++        );
++        Self {
++            cache: Mutex::new(DnsCache {
++                auto_servers: servers,
++                override_servers: Vec::new(),
++                last_refresh: Instant::now(),
++            }),
++            reply_queue: Mutex::new(VecDeque::new()),
++            reply_event,
++            job_tx: Mutex::new(None),
++            queries_intercepted: AtomicU64::new(0),
++            replies_sent: AtomicU64::new(0),
++            last_best_if_index: AtomicU32::new(if_idx),
++        }
++    }
++
++    fn start_workers(self: &Arc<Self>) {
++        let (tx, rx) = mpsc::sync_channel::<DnsJob>(128);
++        if let Ok(mut guard) = self.job_tx.lock() {
++            *guard = Some(tx);
++        }
++        let shared_rx = Arc::new(Mutex::new(rx));
++        for worker_id in 0..4 {
++            let rx_clone = shared_rx.clone();
++            let state_clone = self.clone();
++            let _ = std::thread::Builder::new()
++                .name(format!("wsa-slirp-dns-{}", worker_id))
++                .spawn(move || loop {
++                    let job = {
++                        let guard = match rx_clone.lock() {
++                            Ok(g) => g,
++                            Err(_) => break,
++                        };
++                        match guard.recv() {
++                            Ok(j) => j,
++                            Err(_) => break,
++                        }
++                    };
++                    state_clone.process_dns_job(job);
++                });
++        }
++    }
++
++    fn refresh_auto_dns(&self) -> (u32, Vec<SocketAddr>) {
++        let (if_idx, servers) = query_windows_active_route_dns();
++        self.last_best_if_index
++            .store(if_idx, AtomicOrdering::Release);
++        if let Ok(mut cache) = self.cache.lock() {
++            cache.auto_servers = servers.clone();
++            cache.last_refresh = Instant::now();
++        }
++        info!(
++            "slirp: active-route DNS refreshed if_index={} servers={:?}",
++            if_idx, servers
++        );
++        (if_idx, servers)
++    }
++
++    fn set_override_dns(&self, servers: Vec<SocketAddr>) -> (Vec<SocketAddr>, bool) {
++        if servers.is_empty() {
++            if let Ok(mut cache) = self.cache.lock() {
++                cache.override_servers.clear();
++            }
++            let (_, auto) = self.refresh_auto_dns();
++            (auto, false)
++        } else {
++            if let Ok(mut cache) = self.cache.lock() {
++                cache.override_servers = servers.clone();
++            }
++            info!("slirp: active-route DNS override set servers={:?}", servers);
++            (servers, true)
++        }
++    }
++
++    fn current_dns_targets(&self) -> Vec<SocketAddr> {
++        let needs_refresh = {
++            if let Ok(cache) = self.cache.lock() {
++                if !cache.override_servers.is_empty() {
++                    return cache.override_servers.clone();
++                }
++                cache.last_refresh.elapsed() >= Duration::from_secs(10)
++                    || cache.auto_servers.is_empty()
++            } else {
++                false
++            }
++        };
++        if needs_refresh {
++            let (_, servers) = self.refresh_auto_dns();
++            return servers;
++        }
++        self.cache
++            .lock()
++            .map(|c| c.auto_servers.clone())
++            .unwrap_or_default()
++    }
++
++    fn try_intercept_dns(&self, eth_frame: &[u8]) -> bool {
++        // Ethernet (14) + IPv4 (>=20) + UDP (8) + DNS header (>=12)
++        if eth_frame.len() < 54 {
++            return false;
++        }
++        if eth_frame[12] != 0x08 || eth_frame[13] != 0x00 {
++            return false;
++        }
++        let ip = &eth_frame[14..];
++        if (ip[0] >> 4) != 4 {
++            return false;
++        }
++        let ihl = ((ip[0] & 0x0f) as usize) * 4;
++        if ihl < 20 || ip.len() < ihl + 8 {
++            return false;
++        }
++        // Must be unfragmented UDP to 10.0.2.3:53
++        let frag = u16::from_be_bytes([ip[6], ip[7]]) & 0x3fff;
++        if frag != 0 || ip[9] != 17 {
++            return false;
++        }
++        if ip[16..20] != [10, 0, 2, 3] {
++            return false;
++        }
++        let udp = &ip[ihl..];
++        let src_port = u16::from_be_bytes([udp[0], udp[1]]);
++        let dst_port = u16::from_be_bytes([udp[2], udp[3]]);
++        if dst_port != 53 {
++            return false;
++        }
++        let udp_len = u16::from_be_bytes([udp[4], udp[5]]) as usize;
++        if udp_len < 20 || udp_len > udp.len() {
++            return false;
++        }
++        let mut slirp_mac = [0u8; 6];
++        let mut guest_mac = [0u8; 6];
++        let mut guest_ip = [0u8; 4];
++        slirp_mac.copy_from_slice(&eth_frame[0..6]);
++        guest_mac.copy_from_slice(&eth_frame[6..12]);
++        guest_ip.copy_from_slice(&ip[12..16]);
++        let query = udp[8..udp_len].to_vec();
++
++        if let Ok(guard) = self.job_tx.lock() {
++            if let Some(tx) = guard.as_ref() {
++                if tx
++                    .try_send(DnsJob {
++                        guest_mac,
++                        slirp_mac,
++                        guest_ip,
++                        guest_port: src_port,
++                        query,
++                    })
++                    .is_ok()
++                {
++                    self.queries_intercepted
++                        .fetch_add(1, AtomicOrdering::Relaxed);
++                    return true;
++                }
++            }
++        }
++        false
++    }
++
++    fn process_dns_job(&self, job: DnsJob) {
++        let targets = self.current_dns_targets();
++        let mut reply_payload: Option<Vec<u8>> = None;
++
++        for server in targets.iter().take(3) {
++            let sock = match UdpSocket::bind("0.0.0.0:0") {
++                Ok(s) => s,
++                Err(_) => continue,
++            };
++            let _ = sock.set_read_timeout(Some(Duration::from_millis(1500)));
++            let _ = sock.set_write_timeout(Some(Duration::from_millis(1000)));
++            if sock.send_to(&job.query, server).is_err() {
++                continue;
++            }
++            let mut buf = [0u8; 1500];
++            if let Ok((n, _)) = sock.recv_from(&mut buf) {
++                if n >= 12 && buf[0] == job.query[0] && buf[1] == job.query[1] {
++                    let mut data = buf[..n].to_vec();
++                    if data.len() > 1472 {
++                        data.truncate(1472);
++                        data[2] |= 0x02; // set TC bit so resolver retries over TCP
++                    }
++                    reply_payload = Some(data);
++                    break;
++                }
++            }
++        }
++
++        let dns_reply = reply_payload.unwrap_or_else(|| synthesize_dns_servfail(&job.query));
++        let frame = build_dns_reply_ethernet_frame(
++            job.guest_mac,
++            job.slirp_mac,
++            job.guest_ip,
++            job.guest_port,
++            &dns_reply,
++        );
++        if let Ok(mut q) = self.reply_queue.lock() {
++            q.push_back(frame);
++        }
++        self.replies_sent.fetch_add(1, AtomicOrdering::Relaxed);
++        let _ = self.reply_event.signal();
++    }
++
++    fn drain_replies(&self) -> Vec<Vec<u8>> {
++        let mut out = Vec::new();
++        if let Ok(mut q) = self.reply_queue.lock() {
++            while let Some(frame) = q.pop_front() {
++                out.push(frame);
++            }
++        }
++        out
++    }
++
++    fn status_json(&self) -> String {
++        let (servers, is_override) = if let Ok(cache) = self.cache.lock() {
++            if !cache.override_servers.is_empty() {
++                (cache.override_servers.clone(), true)
++            } else {
++                (cache.auto_servers.clone(), false)
++            }
++        } else {
++            (Vec::new(), false)
++        };
++        let list: Vec<String> = servers.iter().map(|s| format!("\"{}\"", s)).collect();
++        format!(
++            "{{\"ok\":true,\"active_dns_servers\":[{}],\"override\":{},\"if_index\":{},\"dns_queries_intercepted\":{},\"dns_replies_sent\":{}}}",
++            list.join(","),
++            is_override,
++            self.last_best_if_index.load(AtomicOrdering::Acquire),
++            self.queries_intercepted.load(AtomicOrdering::Relaxed),
++            self.replies_sent.load(AtomicOrdering::Relaxed),
++        )
++    }
++}
++
++fn synthesize_dns_servfail(query: &[u8]) -> Vec<u8> {
++    if query.len() < 12 {
++        return Vec::new();
++    }
++    let mut out = query.to_vec();
++    out[2] = (out[2] | 0x80) & !0x02; // QR=1, TC=0
++    out[3] = (out[3] & 0x70) | 0x82; // RA=1, RCODE=2 (SERVFAIL)
++    out[6] = 0;
++    out[7] = 0;
++    out[8] = 0;
++    out[9] = 0;
++    out
++}
++
++fn internet_checksum(data: &[u8]) -> u16 {
++    let mut sum: u32 = 0;
++    let mut chunks = data.chunks_exact(2);
++    for chunk in &mut chunks {
++        sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
++    }
++    if let Some(&rem) = chunks.remainder().first() {
++        sum += (rem as u32) << 8;
++    }
++    while (sum >> 16) != 0 {
++        sum = (sum & 0xffff) + (sum >> 16);
++    }
++    !(sum as u16)
++}
++
++fn build_dns_reply_ethernet_frame(
++    guest_mac: [u8; 6],
++    slirp_mac: [u8; 6],
++    guest_ip: [u8; 4],
++    guest_port: u16,
++    dns_payload: &[u8],
++) -> Vec<u8> {
++    let src_ip = [10u8, 0, 2, 3];
++    let udp_len = (8 + dns_payload.len()) as u16;
++    let ip_total_len = (20 + udp_len as usize) as u16;
++    let mut frame = Vec::with_capacity(14 + ip_total_len as usize);
++
++    // Ethernet header (14 bytes)
++    frame.extend_from_slice(&guest_mac);
++    frame.extend_from_slice(&slirp_mac);
++    frame.extend_from_slice(&[0x08, 0x00]);
++
++    // IPv4 header (20 bytes)
++    let ip_start = frame.len();
++    frame.extend_from_slice(&[
++        0x45,
++        0x00,
++        (ip_total_len >> 8) as u8,
++        (ip_total_len & 0xff) as u8,
++        0x00,
++        0x00,
++        0x40,
++        0x00,
++        64,
++        17,
++        0x00,
++        0x00,
++        src_ip[0],
++        src_ip[1],
++        src_ip[2],
++        src_ip[3],
++        guest_ip[0],
++        guest_ip[1],
++        guest_ip[2],
++        guest_ip[3],
++    ]);
++    let ip_csum = internet_checksum(&frame[ip_start..ip_start + 20]);
++    frame[ip_start + 10] = (ip_csum >> 8) as u8;
++    frame[ip_start + 11] = (ip_csum & 0xff) as u8;
++
++    // UDP header (8 bytes) + payload
++    let udp_start = frame.len();
++    frame.extend_from_slice(&53u16.to_be_bytes());
++    frame.extend_from_slice(&guest_port.to_be_bytes());
++    frame.extend_from_slice(&udp_len.to_be_bytes());
++    frame.extend_from_slice(&[0x00, 0x00]);
++    frame.extend_from_slice(dns_payload);
++
++    // UDP checksum with IPv4 pseudo-header
++    let mut pseudo = Vec::with_capacity(12 + udp_len as usize);
++    pseudo.extend_from_slice(&src_ip);
++    pseudo.extend_from_slice(&guest_ip);
++    pseudo.push(0);
++    pseudo.push(17);
++    pseudo.extend_from_slice(&udp_len.to_be_bytes());
++    pseudo.extend_from_slice(&frame[udp_start..]);
++    let mut udp_csum = internet_checksum(&pseudo);
++    if udp_csum == 0 {
++        udp_csum = 0xffff;
++    }
++    frame[udp_start + 6] = (udp_csum >> 8) as u8;
++    frame[udp_start + 7] = (udp_csum & 0xff) as u8;
++    frame
++}
++
++fn query_windows_active_route_dns() -> (u32, Vec<SocketAddr>) {
++    use winapi::shared::ifdef::IfOperStatusUp;
++    use winapi::shared::ipifcons::IF_TYPE_SOFTWARE_LOOPBACK;
++    use winapi::shared::winerror::ERROR_BUFFER_OVERFLOW;
++    use winapi::shared::winerror::ERROR_SUCCESS;
++    use winapi::shared::ws2def::AF_INET;
++    use winapi::shared::ws2def::SOCKADDR_IN;
++    use winapi::um::iphlpapi::GetAdaptersAddresses;
++    use winapi::um::iphlpapi::GetBestInterface;
++    use winapi::um::iptypes::GAA_FLAG_SKIP_ANYCAST;
++    use winapi::um::iptypes::GAA_FLAG_SKIP_FRIENDLY_NAME;
++    use winapi::um::iptypes::GAA_FLAG_SKIP_MULTICAST;
++    use winapi::um::iptypes::IP_ADAPTER_ADDRESSES_LH;
++
++    let mut best_if: u32 = 0;
++    // Palindrome public IPs (8.8.8.8 / 1.1.1.1) so byte order is unambiguous.
++    let rc_best = unsafe { GetBestInterface(0x0808_0808, &mut best_if) };
++    if rc_best != ERROR_SUCCESS {
++        let rc2 = unsafe { GetBestInterface(0x0101_0101, &mut best_if) };
++        if rc2 != ERROR_SUCCESS {
++            best_if = 0;
++        }
++    }
++
++    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_FRIENDLY_NAME;
++    let mut buf_len: u32 = 32 * 1024;
++    let mut buf = vec![0u8; buf_len as usize];
++    for _ in 0..3 {
++        let rc = unsafe {
++            GetAdaptersAddresses(
++                AF_INET as u32,
++                flags,
++                std::ptr::null_mut(),
++                buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
++                &mut buf_len,
++            )
++        };
++        if rc == ERROR_BUFFER_OVERFLOW {
++            buf.resize(buf_len as usize, 0);
++            continue;
++        }
++        if rc != ERROR_SUCCESS {
++            return (best_if, Vec::new());
++        }
++        break;
++    }
++
++    let mut candidates: Vec<(bool, u32, Vec<SocketAddr>)> = Vec::new();
++    let mut ptr = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
++    while !ptr.is_null() {
++        let adapter = unsafe { &*ptr };
++        if adapter.OperStatus == IfOperStatusUp && adapter.IfType != IF_TYPE_SOFTWARE_LOOPBACK {
++            let if_idx = unsafe { (*adapter.u.s()).IfIndex };
++            let metric = adapter.Ipv4Metric;
++            let mut dns_list = Vec::new();
++            let mut dns_ptr = adapter.FirstDnsServerAddress;
++            while !dns_ptr.is_null() {
++                let dns_entry = unsafe { &*dns_ptr };
++                if !dns_entry.Address.lpSockaddr.is_null() {
++                    let family = unsafe { (*dns_entry.Address.lpSockaddr).sa_family };
++                    if family == AF_INET as u16 {
++                        let sin = unsafe { &*(dns_entry.Address.lpSockaddr as *const SOCKADDR_IN) };
++                        let octets = unsafe { *sin.sin_addr.S_un.S_addr() }.to_ne_bytes();
++                        let ip = Ipv4Addr::from(octets);
++                        if !ip.is_loopback() && !ip.is_unspecified() {
++                            dns_list.push(SocketAddr::from((ip, 53)));
++                        }
++                    }
++                }
++                dns_ptr = dns_entry.Next;
++            }
++            if !dns_list.is_empty() {
++                candidates.push((best_if != 0 && if_idx == best_if, metric, dns_list));
++            }
++        }
++        ptr = adapter.Next;
++    }
++
++    // Active default-route adapter first, then other UP adapters ordered by ascending IPv4 metric.
++    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
++    let mut out = Vec::new();
++    for (_, _, list) in candidates {
++        for addr in list {
++            if !out.contains(&addr) {
++                out.push(addr);
++            }
++        }
++    }
++    (best_if, out)
++}
++
++fn parse_servers_array(json: &str) -> Vec<SocketAddr> {
++    let mut out = Vec::new();
++    let Some(pos) = json.find("\"servers\"") else {
++        return out;
++    };
++    let rest = &json[pos + 9..];
++    let Some(lb) = rest.find('[') else {
++        return out;
++    };
++    let Some(rb) = rest[lb..].find(']') else {
++        return out;
++    };
++    let body = &rest[lb + 1..lb + rb];
++    for raw in body.split(',') {
++        let token = raw.trim().trim_matches('"').trim();
++        if token.is_empty() {
++            continue;
++        }
++        if let Ok(sa) = token.parse::<SocketAddr>() {
++            out.push(sa);
++        } else if let Ok(ip) = token.parse::<Ipv4Addr>() {
++            out.push(SocketAddr::from((ip, 53)));
++        }
++    }
++    out
++}
++
++fn run_wsa_slirp_ctrl_server(pipe_name: String, dns_state: Arc<WsaDnsState>) {
++    use std::io::BufRead;
++    use std::io::Write;
++    loop {
++        let pipe = match base::named_pipes::create_multi_instance_server_pipe(
++            &pipe_name,
++            &base::named_pipes::FramingMode::Byte,
++            &base::named_pipes::BlockingMode::Wait,
++            0,
++            64 * 1024,
++            false,
++        ) {
++            Ok(p) => p,
++            Err(e) => {
++                error!("wsa_slirp_ctrl pipe create failed: {}", e);
++                std::thread::sleep(std::time::Duration::from_millis(200));
++                continue;
++            }
++        };
++        if let Err(e) = pipe.wait_for_client_connection() {
++            error!("wsa_slirp_ctrl wait_for_client_connection failed: {}", e);
++            continue;
++        }
++        let mut writer = match pipe.try_clone() {
++            Ok(p) => p,
++            Err(_) => continue,
++        };
++        let mut reader = std::io::BufReader::new(pipe);
++        let mut line = String::new();
++        while let Ok(n) = reader.read_line(&mut line) {
++            if n == 0 {
++                break;
++            }
++            let trimmed = line.trim().to_string();
++            line.clear();
++            if trimmed.is_empty() {
++                continue;
++            }
++            let reply = if trimmed.contains("\"refresh_dns\"") {
++                dns_state.refresh_auto_dns();
++                dns_state.status_json()
++            } else if trimmed.contains("\"set_dns\"") {
++                let parsed = parse_servers_array(&trimmed);
++                dns_state.set_override_dns(parsed);
++                dns_state.status_json()
++            } else if trimmed.contains("\"status\"") {
++                dns_state.status_json()
++            } else {
++                r#"{"ok":false,"error":"unknown slirp ctrl cmd"}"#.to_string()
++            };
++            if writeln!(writer, "{}", reply).is_err() {
++                break;
++            }
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use std::net::UdpSocket;

@@ -8,7 +8,7 @@ public static class BridgeProtocol
     public const uint Magic = 0x42415357;
     public const int HeaderSize = 16;
     public const int Major = 1;
-    public const int Minor = 7;
+    public const int Minor = 8;
     public const int MaxJson = 64 * 1024;
     public const int MaxData = 1024 * 1024;
     public const int FastInputSize = 32;
@@ -26,6 +26,7 @@ public static class BridgeProtocol
     public const ushort SetFocus = 0x0023;
     public const ushort Input = 0x0024;
     public const ushort FastInput = 0x0025;
+    public const ushort SetNetworkConfig = 0x0026;
     public const ushort StreamHello = 0x0030;
     public const ushort VideoFrame = 0x0031;
     public const ushort Response = 0x8000;

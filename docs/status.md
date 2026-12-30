@@ -1,8 +1,8 @@
 # 交接记录
 
-**状态：WHP + `crosvm` + `virtio-gpu / gfxstream` 跨进程零拷贝 WinUI 3 全路线里程碑（A1–A3、PoC 1–4、B1–B2、C1–C3、D1、E1 及 v1.1+ 全部 F1–F4，协议 v1.7 / `WsaBridge 0.7.0`）已全部通过实机验收（2026-12-30，最终 7/7 硬件门控全绿）；历史 Hyper-V Gen 2 A1–D1 里程碑归档于 `milestone/hyperv-gen2-d1-pass`。**
+**状态：WHP + `crosvm` + `virtio-gpu / gfxstream` 跨进程零拷贝 WinUI 3 全路线里程碑（A1–A3、PoC 1–4、B1–B2、C1–C3、D1、E1 及 v1.1+ 全部 F1–F5，协议 v1.8 / `WsaBridge 0.8.0`）已全部通过实机验收（2026-12-30）；历史 Hyper-V Gen 2 A1–D1 里程碑归档于 `milestone/hyperv-gen2-d1-pass`。**
 
-**下一项：全部既定计划（A1–F4）已完成并实机验收通过；可进入人工交互体验验收或按需规划 v2 扩展。**
+**下一项：全部既定计划（A1–F5）已完成并实机验收通过；可进入人工交互体验验收或按需规划后续扩展。**
 
 | 项目 | 当前记录 |
 |---|---|
@@ -11,11 +11,34 @@
 | Cuttlefish 对照 | `aosp_cf_x86_64_only_phone-cp4a-userdebug`；平台 17；Build ID `CP4A.261205.010`；安全补丁 `2026-12-05` |
 | WSL 2 构建环境 | Ubuntu 26.04 LTS x86_64；WSL 30 GiB RAM / 20 GiB swap；源码和输出均在 ext4；必需工具检查通过（已清理旧 Gen 2 内核与无用产品输出释放 ~30 GiB） |
 | Windows WHP 宿主 | Windows 11 x64；`HypervisorPlatform=Enabled`（`WHvGetCapability(HypervisorPresent)=1`）；GPU `Intel(R) Arc(TM) 140V GPU (16GB)` 驱动 `32.0.101.8991` / Vulkan `1.4.356`；活动显示器 `DELL S3225QC`（`3840×2160`，支持 `120 Hz` 且启用 Windows 11 DRR 动态刷新率）；Rust `1.88.0`、LLVM `23.1.7`（`clang-cl`）、VS 18 Community（MSVC `14.51.36231`）、Vulkan SDK `1.4.370.0`、Windows SDK `10.0.28000.0`、.NET 10 |
-| WHP 运行时（F3/F4） | `%LOCALAPPDATA%\WsaWhp\runtime\`：`crosvm.exe`（`9,286,144 B`，SHA-256 `7d3d05759a7415b1...`，含 `whp-balloon-perf.patch`）、`gfxstream_backend.dll`（`5,815,296 B`，SHA-256 `493530ed1b5c83ba...`，含 `WsaZcAttachReqV2` GPU LUID 握手）、`libslirp-0.dll`（`af8f2ed82fa4d3bd...`） |
+| WHP 运行时（F5） | `%LOCALAPPDATA%\WsaWhp\runtime\`：`crosvm.exe`（`9,387,008 B`，SHA-256 `26b9a4c202b32685...`，含 `whp-balloon-perf.patch` 与 `whp-net-dynamic.patch`）、`gfxstream_backend.dll`（`5,815,296 B`，SHA-256 `493530ed1b5c83ba...`，含 `WsaZcAttachReqV2` GPU LUID 握手）、`libslirp-0.dll`（`af8f2ed82fa4d3bd...`） |
 | WHP PoC 1–4 实测 | **全部通过（2026-12-29，普通用户 Medium Integrity）**：冷启动 109.1 s / 暖启动 12.5–16.1 s、SELinux `Enforcing`、真实 Intel Arc 140V Vulkan 1.4 / ANGLE GLES 3.2（零 SwiftShader）、跨进程零拷贝 WinUI 3（60 Hz `60.09 fps / P50 0.36 ms`；120 Hz **`118.51 fps / P50 0.33 ms / P95 0.46 ms`**，零 H.264、零 CPU 拷贝、零 TDR）、`libslirp` HTTP 200/301、非管理员 `AF_VSOCK` / `virtio-console` Named Pipe |
 | 历史 Gen 2 基线 | Git 标签 `milestone/hyperv-gen2-d1-pass`（`a6848e2`）：Gen 2 H.264 C2 `30.9 fps / P95 27.194 ms`，C3 双窗 `29.1–31.0 fps / P95 10.6–45.5 ms`，D1 `user` 无 ADB PASS |
-| 验收进度（WHP 路线） | **A1、A2、WHP PoC 1–4、A3、B1、B2、C1、C2、C3、D1、E1、F1、F2、F3、F4 全部通过** |
+| 验收进度（WHP 路线） | **A1、A2、WHP PoC 1–4、A3、B1、B2、C1、C2、C3、D1、E1、F1、F2、F3、F4、F5 全部通过** |
 | 已知未验证边界 | 1) 活动显示器 `DELL S3225QC`（`3840×2160`、最大 `120 Hz`）开启了 Windows 11 DRR（动态刷新率），空闲测量时 `DwmGetCompositionTimingInfo` 报告 `60.00 Hz`（脚本未调用 `SetDisplayConfig` 强改刷新率），因此 120 Hz 实测仍为来宾 120 Hz VSync 到宿主 Flip-Discard 全速零拷贝吞吐（`119.690–120.004 fps`），固定非 DRR 物理 120 Hz DWM 锁相与真实跨多 DPI 显示器拖动保持“未验证”；2) D1 使用仓库外自有校验密钥生成 `dev-keys` raw 构建，正式对外发布须替换为受保护外部密钥签名产生 `release-keys`；3) F2 已在 Intel Arc 140V 实机验证 `WsaZcAttachReqV2` GPU LUID 握手与对齐（`luid_matched=true`），NVIDIA/AMD 异构双卡机实机换卡热路径待有对应物理设备时复验；4) F4 已在真机 WHP 完成协议 v1.7 多指/触控笔/压感/倾角/橡皮擦与双窗零串触端到端实测，实体多点触控屏/数位笔硬件手势体验待接入物理触控设备时复验。 |
+
+### F5（WHP） — 2026-12-30 — 通过
+
+- **实现与构建：**
+  - **`crosvm` 动态活跃路由 DNS 与 VirtIO-Net 载波补丁（[Windows 原生]）：** 新增标准补丁 `runtime-patches/crosvm/whp-net-dynamic.patch`（6 文件，已验证 `apply-whp-host-patches.py` 幂等跳过）：1）`device_virtio_net` 协商 `VIRTIO_NET_F_STATUS` + `VhostUserProtocolFeatures::BACKEND_REQ` 并暴露 `WSA_NET_CTRL_PIPE`（`set_link`/`pulse_link`/`status`），通过 `VhostBackendReqConnection::send_config_changed()` 实时向来宾发送 VirtIO 配置变更中断；2）`net_util/src/slirp/sys/windows/handler.rs` 拦截发往 `10.0.2.3:53` 的 IPv4 UDP DNS 查询并按 Windows `GetBestInterface` + `GetAdaptersAddresses` 活动路由 DNS 转发（4 线程转发池 + RFC 1071/768 校验和 + `SERVFAIL` 回包），暴露 `WSA_SLIRP_CTRL_PIPE`（`refresh_dns`/`set_dns`/`status`）。经 `tools\whp\build-whp-runtime.ps1 -SkipGfxstream` 零错重编 `crosvm.exe`（`9,387,008 B`，SHA-256 `26b9a4c202b32685...`）；
+  - **协议 v1.8 与来宾 `WsaBridge 0.8.0`（[WSL]）：** 更新 [docs/protocol.md](protocol.md)（新增 `0x0026 SetNetworkConfig`）、`Protocol.java`（`MINOR=8`、`PROXY_VSOCK_PORT=22357`、`LOCAL_PROXY_PORT=18080`）、`BridgeSession.java`、`AppOperations.java`（仅绑定 IPv4 `127.0.0.1:18080` 的 `ProxyTunnel` 通过 `Os.read`/`Os.write` 直连 `AF_VSOCK(CID=2, 22357)`，更新 `Settings.Global.HTTP_PROXY` 及 `":0"` 清零）、`AndroidManifest.xml`（`0.8.0` + `INTERNET`）与 `sepolicy/wsa_bridge_app.te`（`net_domain(wsa_bridge_app)` + `vsock_socket { connect }`）；通过 `stage-aosp-overlays.sh`、`verify-aosp-tree.sh`（7/7 PASS）、`m -j8 WsaBridge systemextimage`（含 `apex_sepolicy_tests` 全通）并打包至 `%LOCALAPPDATA%\WsaWhp\images\c2`（`os_img_sha256=8dc6a40ef944b72f...`）；
+  - **Windows 宿主全栈（[Windows 原生]）：** 新增 `host/core/NetControl.{h,cpp}`、更新 `host/core/BridgeProtocol.{h,cpp}` 与 `host/src/Wsa.Host.Bridge/BridgeProtocol.cs`（v1.8）、在 `host/daemon/` 新增 `NetworkMonitor.{h,cpp}`（`NotifyRouteChange2` + `NotifyIpInterfaceChange` + `WinHttpGetIEProxyConfigForCurrentUser` + `RegNotifyChangeKeyValue` + `\\.\pipe\<host-guid>\vsock-22357` 单目标白名单转发器 `ScopedProxyForwarder`）并接入 `VmSupervisor` / `BridgeGateway` / `main.cpp`，新增 `wsa-ctl net {status,set-link,pulse,set-dns,set-proxy}` 子命令；顺带加固 `BridgeGateway::EnsureWindowHostRunning` 管道活性探测与 `WindowHostApp::Finalize` 守护进程退场看门狗。`wsa-daemon.exe`、`wsa-ctl.exe`、`wsa-window-host.exe`、`wsa-hostctl` 全部 Release x64 0 警告 0 错误编通。
+- **关键试错与修复：**
+  1. `wsa-window-host.exe` 在连续多轮短生命周期窗口关闭自动退出时，WinUI 3 `Application::Exit()` 清理偶发滞留导致 `EnsureWindowHostRunning` 误判进程仍在运行并苦等已停机的 `wsa-ui` 管道；在 `EnsureWindowHostRunning` 增加 `Ping(1000ms)` 探测与自动清理重拉、在 `HandleLaunch` 增加一次重试、在 `Finalize` 增加 1.5 s 守护进程退场看门狗后彻底消除；
+  2. Android 17 `InetAddress.getLoopbackAddress()` 固定返回 IPv6 `::1`，导致 `ProxyTunnel` 仅监听 `[::1]:18080` 而 `127.0.0.1:18080` 被拒并令 `HttpURLConnection` 回退直连；改为显式 `InetAddress.getByAddress(new byte[]{127,0,0,1})` 并用 `Os.read`/`Os.write` 直读写 `AF_VSOCK` 后，代理隧道一次命中且 0 AVC；
+  3. 同步更新 `tools/whp/whp_f4_runner.py` 协议版本断言从 `== "1.7"` 改为 `>= (1, 7)` 以兼容 v1.8+。
+- **实际命令与结果（全部为 Windows 普通用户 Medium Integrity `S-1-16-8192`、0 个 `adb.exe`，关闭 WSL 后 5 套实机验证全通，结束后 0 残留进程）：**
+  - **F5 动态网络专项**：`tools\probe-whp-f5.ps1 -SkipBuild` → **`WHP F5 ACCEPTANCE PASSED`**（`protocol=1.8`、`pe_mf_codec_imports=0` 对 `wsa-window-host.exe` 与 `wsa-daemon.exe` 均通过）：
+    - 初始 `wsa-ctl net status`：`hostOnline=true`、`hostBestIfIndex=24`、`hostDnsServers=["192.168.50.1"]` == `slirpDns.active_dns_servers=["192.168.50.1:53"]`、`virtioNet.status_acked=true`、`virtioNet.link_up=true`；
+    - **动态 DNS 热切**：`set-dns 127.0.0.1:<dnsA>` → 来宾解析 `f5-route-a.wsa.local` 命中 HTTP `1` 次；热切 `set-dns 127.0.0.1:<dnsB>` + `net pulse --down-ms 250`（`notified=true`）立即触发 Android `ConnectivityService` 向 `dnsB` 重探连通性并解析 `f5-route-b.wsa.local` 命中 HTTP `1` 次；`set-dns auto` 恢复 `192.168.50.1:53`，累计拦截并应答 `31/31`；
+    - **VirtIO-Net 载波同步**：`set-link down`（`notified=true`）后 HTTP 探测命中 **`0`**（完全阻断）；`set-link up`（`notified=true`）后自动恢复命中 **`1`**；
+    - **隔离系统代理与零宿主回环暴露**：`set-proxy 127.0.0.1:<proxyPort>` → 来宾解析不存在域名 `http://proxy-probe.wsa.local/f5-check` 经 `127.0.0.1:18080 → AF_VSOCK 22357` 命中宿主本地代理（`proxy_requests_matched=1`、`proxy_tunnel_connections=1`）；`set-proxy off` 干净清空（`appliedProxy=""`、`tunnelPort=0`）；直连未授权宿主回环哨兵 `http://10.0.2.2:<canaryPort>/escape` 命中 **`0`**（确认 `disable_access_to_host=true` 安全边界完好）；
+    - 平滑 S5 关机 `daemon_exit_code=0`、残留进程 `crosvm=0 / wsa-window-host=0 / wsa-daemon=0 / adb=0`、SELinux `Enforcing`、`wsa_bridge_avc_denials=0`；
+  - **C1 协议 v1.8 回归（必跑）**：`tools\probe-whp-c1.ps1 -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f5-c1-reg"` → **`checks_passed=26/26`、`result=PASS`**，`server=org.wsa.bridge/0.8.0`，`unsupported_version_reply` 报告 `{"major":1,"minor":8}`，0 AVC；
+  - **F3 守护进程与内存回收回归**：`tools\probe-whp-f3.ps1 -SkipBuild -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f5-f3-reg"` → **`PASS`**（`protocol=1.8`、暖启 **`0.94 s`**、`balloon=947 MiB`、工作集 **`4819.7 → 119.2 MiB`（净回收 `4700.5 MiB`）**、自动放气回 `0 MiB`、`launcher_opened=true`、`daemon_exit_code=0`、0 残留、0 AVC）；
+  - **F4 多点触控与触控笔回归**：`tools\probe-whp-f4.ps1 -SkipBuild -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f5-f4-reg"` → **`result=PASS`**（`protocol=1.8`、`luid_matched=true`、9/9 来宾触控/触控笔/零串触检查全 PASS、0 AVC）；
+  - **C3 双窗零拷贝回归**：`tools\probe-whp-c3.ps1 -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f5-c3-reg"` → **`result=PASS`**（双窗 `57.50 / 57.50 fps`、P95 `0.39 / 0.36 ms`、0 丢帧、`luid_matched=true`、9/9 来宾隔离与旋转检查 PASS、`vram_end_mb=13.9`、0 AVC）。
+- **证据位置（不提交仓库）：** `%LOCALAPPDATA%\WsaWhp\logs\{f5,f5-c1-reg,f5-f3-reg,f5-f4-reg,f5-c3-reg}\`。
 
 ### F4（WHP） — 2026-12-30 — 通过
 

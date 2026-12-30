@@ -1507,6 +1507,14 @@ void WindowHostApp::Finalize(int exitCode)
                 m_exitCodeOut->store(exitCode, std::memory_order_release);
             }
             std::cout << "exit_code=" << exitCode << '\n';
+            std::cout.flush();
+            if (m_options.IsDaemonAttached())
+            {
+                std::thread([exitCode] {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+                    ::ExitProcess(static_cast<UINT>(exitCode));
+                }).detach();
+            }
             Application::Current().Exit();
         });
     }).detach();

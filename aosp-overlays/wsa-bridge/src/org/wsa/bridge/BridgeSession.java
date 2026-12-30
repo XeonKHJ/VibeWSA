@@ -33,6 +33,7 @@ final class BridgeSession implements Runnable {
     private String sessionId;
     private int protocolMinor;
     private AppOperations.PendingInstall install;
+    private boolean sessionConfiguredProxy;
     private volatile boolean replaced;
 
     BridgeSession(BridgeServer server, Connection connection, AppOperations operations,
@@ -57,6 +58,10 @@ final class BridgeSession implements Runnable {
             if (install != null) {
                 install.abandon();
                 install = null;
+            }
+            if (sessionConfiguredProxy) {
+                operations.clearProxyTunnelQuietly();
+                sessionConfiguredProxy = false;
             }
             registry.releaseAll(taskController, label());
             server.sessionEnded(this);
@@ -156,6 +161,14 @@ final class BridgeSession implements Runnable {
                 return;
             case Protocol.INPUT:
                 respond(frame, inputRouter.handleInput(json(frame), protocolMinor, registry));
+                return;
+            case Protocol.SET_NETWORK_CONFIG:
+                if (protocolMinor < 8) {
+                    throw BridgeError.badRequest("SetNetworkConfig requires protocol minor 8");
+                }
+                JSONObject netResp = operations.setNetworkConfig(json(frame));
+                sessionConfiguredProxy = netResp.optBoolean("httpProxyEnabled", false);
+                respond(frame, netResp);
                 return;
             default:
                 throw new BridgeError("UNKNOWN_TYPE",
