@@ -102,9 +102,9 @@ A2 已提供 [测试夹具](../aosp-overlays/wsa-tests/README.md)。未裁剪的
 
 ---
 
-## G. v2 桌面互通、生态扩展与 MSIX / Microsoft Store 发行（规划中）
+## G. v2 桌面互通、生态扩展与 MSIX 打包发行（规划中）
 
-> 以下阶段为在 A1–F5 已验证基线之上规划的 v2 演进路线；默认延续普通用户 Medium Integrity、0 ADB、SELinux `Enforcing` 与跨进程 GPU 零拷贝原则。涉及上架 Microsoft Store 的构建必须严格遵守开源/自有许可与 `user` 发行态约束。
+> 以下阶段为在 A1–F5 已验证基线之上规划的 v2 演进路线；默认延续普通用户 Medium Integrity、0 ADB、SELinux `Enforcing` 与跨进程 GPU 零拷贝原则。当前发行目标优先落地本地/直链分发 MSIX 打包与安装体验，暂不纳入 Microsoft Store 上架审核流程。
 
 - [ ] **G1：双向剪贴板同步与受控文件共享。** 依赖：F5。验收：G1 + C1（协议新版本）回归。
   - **双向剪贴板（协议 v1.9）**：在 `WsaBridge` 与 `wsa-daemon` / `wsa-window-host` 之间同步 Windows ↔ Android 文本剪贴板（带来源防环路标记与长度上限，后续可扩展位图/图片）；
@@ -117,14 +117,13 @@ A2 已提供 [测试夹具](../aosp-overlays/wsa-tests/README.md)。未裁剪的
   - **开始菜单与图标提取**：扩展 `ListApps` 返回应用图标 PNG；安装或刷新应用时在 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\WSA\` 自动生成 `.lnk` 快捷方式（指向 `wsa-ctl` / MSIX `AppExecutionAlias` 的 `launch <package>`）并附带 `.ico`，卸载时自动清理；
   - **APK 文件关联与通知桥接**：支持 Windows 双击 `.apk` 调用守护进程安装，并将 Android 应用通知转发为 Windows 原生 Toast 通知（点击通知可直达对应 Android 窗口）。
 
-- [ ] **G4：ARM64（`arm64-v8a`）二进制转译评估与可选扩展。** 依赖：F5。验收：代表性 `arm64-v8a` JNI/渲染 APK 实机验证与许可合规审计。
-  - 调研并评估开源 `berberis`（AOSP 开源基线）与外部专有转译方案（`libndk_translation` / `libhoudini`）的技术可行性、性能与版权边界；
-  - **商店合规硬边界**：任何闭源/专有转译二进制严禁混入公开发行或上架 Microsoft Store 的镜像/MSIX 包，仅可作为独立可选研发评估或用户自行提供的外部组件；公开发行包仅集成许可完全合规的开源组件。
+- [ ] **G4：ARM64（`arm64-v8a`）二进制转译评估与可选扩展。** 依赖：F5。验收：代表性 `arm64-v8a` JNI/渲染 APK 实机验证。
+  - 调研并评估开源 `berberis`（AOSP 开源基线）与可选二进制转译层（如 `libndk_translation` / `libhoudini`）的技术可行性、兼容性与性能；保持仓库本身不提交闭源/受版权约束的第三方二进制。
 
-- [ ] **G5：MSIX 打包、只读系统盘分离与 Microsoft Store 上架适配。** 依赖：G1–G3（可先于 G4 独立推进）。验收：基于 F5+ 的 `user` 发行版 D1/E1 终验 + MSIX 本地安装/升级/卸载保数据 + Windows App Certification Kit（WACK）检查通过。
-  - **100% 只读 `os.img` 架构改造**：将当前位于 `os.img` 尾部的可写 `metadata`/`misc`/`frp` 分区拆迁至独立小盘（或并入 `userdata` 盘），使 ~2.6 GiB 的 `os.img` 与 `kernel`/`initrd.img` 可直接以只读方式留在 `C:\Program Files\WindowsApps\<Package>\` 供 `crosvm` 挂载，避免启动时翻倍复制磁盘并实现 MSIX 版本更新时无损保留 `%LOCALAPPDATA%\Packages\<PFN>\LocalState\` 内的 `userdata.img`；
-  - **MSIX 清单与商店能力**：新增 MSIX 打包项目（`AppxManifest.xml` 声明 `rescap:runFullTrust`、`AppExecutionAlias`、`.apk` 文件类型关联、自包含 WinUI 3 + `crosvm.exe` + `gfxstream_backend.dll` + `libslirp-0.dll` + 只读 `user` 发行态 `os.img`）；路径全面适配 `Package.Current.InstalledLocation` 与 `ApplicationData.Current.LocalFolder`；
-  - **WHP 前置检测与商店合规**：启动前检测 `WHvGetCapability(HypervisorPresent)`，若用户未开启 Windows 可选功能“Windows 虚拟机监控程序平台（HypervisorPlatform）”则呈现清晰引导界面（含一键提权开启并重启向导，绝不静默崩溃）；补齐外部安全密钥签名的 `release-keys` 发行构建与 `user` 发行态（0 ADB、无测试 APK、无调试串口）终验，通过 WACK 商店认证工具检查。
+- [ ] **G5：MSIX 安装包打包与只读系统盘分离（暂不上架 Microsoft Store）。** 依赖：G1–G3（也可先于 G1–G4 独立推进）。验收：基于最新 `user` 发行态的 D1/E1 回归 + MSIX 本地侧载安装/升级保数据/卸载清理实机通过。
+  - **100% 只读 `os.img` 架构改造**：将当前位于 `os.img` 尾部的可写 `metadata`/`misc`/`frp` 分区拆迁至独立小盘（或并入 `userdata` 盘），使 ~2.6 GiB 的 `os.img` 与 `kernel`/`initrd.img` 可直接以只读方式留在 `C:\Program Files\WindowsApps\<Package>\` 供 `crosvm` 挂载，避免启动时翻倍复制磁盘并实现 MSIX 版本覆盖升级时无损保留 `%LOCALAPPDATA%\Packages\<PFN>\LocalState\` 内的 `userdata.img`；
+  - **MSIX 打包与路径适配**：新增 MSIX 清单与自动化打包脚本（`AppxManifest.xml` 声明 `rescap:runFullTrust`、`AppExecutionAlias`、`.apk` 文件类型关联，打包自包含 WinUI 3 宿主、`wsa-daemon`、`wsa-ctl`、`crosvm.exe`、`gfxstream_backend.dll`、`libslirp-0.dll` 与只读 `os.img`）；运行时路径全面适配 `Package.Current.InstalledLocation`（只读包目录）与 `ApplicationData.Current.LocalFolder`（可写用户数据/日志目录）；
+  - **WHP 前置检测与本地侧载脚本**：启动前检测 `WHvGetCapability(HypervisorPresent)`，未开启“Windows 虚拟机监控程序平台（`HypervisorPlatform`）”时给出清晰引导界面（含一键引导开启并重启）；提供可复现的本地代码签名证书生成与 MSIX 侧载安装/升级脚本（签名私钥不入库）。
 
 - [ ] **G6：真实物理硬件边界复验。** 依赖：具备对应物理设备。
   - 关闭 DRR 后的物理固定 120 Hz 显示器 DWM 锁相实测；
