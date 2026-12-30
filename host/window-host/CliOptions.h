@@ -34,6 +34,7 @@ struct CliOptions
     bool acceptance = false;
     bool c3Acceptance = false;
     bool f1Acceptance = false;
+    bool f4Acceptance = false;
     bool staticApp = false;
     bool skipInstall = false;
     uint32_t durationSeconds = 10;
@@ -45,12 +46,12 @@ struct CliOptions
 
     bool IsMultiWindow() const noexcept
     {
-        return c3Acceptance || !secondActivity.empty() || stressCycles > 0;
+        return c3Acceptance || f4Acceptance || !secondActivity.empty() || stressCycles > 0;
     }
 
     bool IsAutomated() const noexcept
     {
-        return acceptance || c3Acceptance || f1Acceptance || stressCycles > 0;
+        return acceptance || c3Acceptance || f1Acceptance || f4Acceptance || stressCycles > 0;
     }
 
     bool IsDaemonAttached() const noexcept

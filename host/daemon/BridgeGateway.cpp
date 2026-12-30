@@ -280,6 +280,7 @@ JsonObject BridgeGateway::HandleRpc(const JsonObject& req)
     if (cmd == "win_close") return HandleWinClose(req);
     if (cmd == "win_input") return HandleWinInput(req);
     if (cmd == "win_fast_input") return HandleWinFastInput(req);
+    if (cmd == "win_fast_touch_move") return HandleWinFastTouchMove(req);
     if (cmd == "shutdown")
     {
         auto resp = MakeOk();
@@ -621,5 +622,36 @@ JsonObject BridgeGateway::HandleWinFastInput(const JsonObject& req)
     pkt.metaState = static_cast<uint32_t>(req.GetNamedNumber(L"metaState", 0));
     std::lock_guard lk(m_bridgeMutex);
     m_control->SendFastInput(pkt);
+    return MakeOk();
+}
+
+JsonObject BridgeGateway::HandleWinFastTouchMove(const JsonObject& req)
+{
+    if (!IsReady()) return MakeErr("bridge not ready");
+    if (!req.HasKey(L"pointers")) return MakeErr("win_fast_touch_move requires pointers");
+    const auto arr = req.GetNamedArray(L"pointers");
+    const uint32_t count = std::min<uint32_t>(arr.Size(), static_cast<uint32_t>(kMaxTouchPointers));
+    if (count == 0) return MakeErr("pointers empty");
+    FastTouchMovePacket pkt{};
+    pkt.header.windowId = static_cast<uint32_t>(req.GetNamedNumber(L"windowId", 0));
+    pkt.header.geometryVersion = static_cast<uint32_t>(req.GetNamedNumber(L"geometryVersion", 0));
+    pkt.header.kind = kFastInputTouchMove;
+    pkt.header.source = static_cast<uint8_t>(req.GetNamedNumber(L"source", 0));
+    pkt.header.pointerCount = static_cast<uint8_t>(count);
+    pkt.header.metaState = static_cast<uint32_t>(req.GetNamedNumber(L"metaState", 0));
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        const auto p = arr.GetObjectAt(i);
+        pkt.pointers[i].pointerId = static_cast<uint16_t>(p.GetNamedNumber(L"id", 0));
+        pkt.pointers[i].toolType = static_cast<uint8_t>(p.GetNamedNumber(L"toolType", 1));
+        pkt.pointers[i].x = static_cast<float>(p.GetNamedNumber(L"x", 0.0));
+        pkt.pointers[i].y = static_cast<float>(p.GetNamedNumber(L"y", 0.0));
+        pkt.pointers[i].pressure = static_cast<float>(p.GetNamedNumber(L"pressure", 1.0));
+        pkt.pointers[i].touchMajor = static_cast<float>(p.GetNamedNumber(L"touchMajor", 0.0));
+        pkt.pointers[i].touchMinor = static_cast<float>(p.GetNamedNumber(L"touchMinor", 0.0));
+        pkt.pointers[i].tilt = static_cast<float>(p.GetNamedNumber(L"tilt", 0.0));
+    }
+    std::lock_guard lk(m_bridgeMutex);
+    m_control->SendFastTouchMove(pkt);
     return MakeOk();
 }

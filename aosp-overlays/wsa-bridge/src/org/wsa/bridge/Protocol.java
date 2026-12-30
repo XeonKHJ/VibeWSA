@@ -1,16 +1,21 @@
 package org.wsa.bridge;
 
-/** Wire constants of the host bridge protocol, version 1.6 (docs/protocol.md). */
+/** Wire constants of the host bridge protocol, version 1.7 (docs/protocol.md). */
 final class Protocol {
     static final int VSOCK_PORT = 0x5753;
     static final int MAGIC = 0x42415357;
     static final int HEADER_SIZE = 16;
     static final int MAJOR = 1;
-    static final int MINOR = 6;
+    static final int MINOR = 7;
 
     static final int MAX_JSON = 64 * 1024;
     static final int MAX_DATA = 1024 * 1024;
     static final int FAST_INPUT_SIZE = 32;
+    static final int MAX_TOUCH_POINTERS = 10;
+    static final int FAST_TOUCH_HEADER_SIZE = 16;
+    static final int FAST_TOUCH_POINTER_SIZE = 28;
+    static final int FAST_INPUT_MAX_SIZE =
+            FAST_TOUCH_HEADER_SIZE + MAX_TOUCH_POINTERS * FAST_TOUCH_POINTER_SIZE;
     static final long MAX_APK_SIZE = 1L << 30;
     static final int MAX_CONNECTIONS = 4;
 
@@ -49,13 +54,14 @@ final class Protocol {
 
     static final int FAST_INPUT_POINTER_MOVE = 1;
     static final int FAST_INPUT_SCROLL = 2;
+    static final int FAST_INPUT_TOUCH_MOVE = 3;
 
     static int maxPayload(int type) {
         if (type == INSTALL_DATA) {
             return MAX_DATA;
         }
         if (type == FAST_INPUT) {
-            return FAST_INPUT_SIZE;
+            return FAST_INPUT_MAX_SIZE;
         }
         return MAX_JSON;
     }

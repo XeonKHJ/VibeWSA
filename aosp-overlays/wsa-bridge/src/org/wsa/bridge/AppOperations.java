@@ -345,6 +345,21 @@ final class AppOperations {
                 displayId, targetUid, width, height, x, y, vScroll, hScroll, metaState);
     }
 
+    void injectFastTouchMove(int displayId, int targetUid, int width, int height,
+            int sourceCode, int pointerCount, int metaState, java.nio.ByteBuffer pointerData,
+            InputInjector.State state) {
+        inputInjector.injectFastTouchMove(
+                displayId,
+                targetUid,
+                width,
+                height,
+                sourceCode,
+                pointerCount,
+                metaState,
+                pointerData,
+                state);
+    }
+
     JSONArray listLaunchableApps() {
         PackageManager pm = context.getPackageManager();
         Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);

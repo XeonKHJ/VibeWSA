@@ -109,4 +109,6 @@ private:
         const winrt::Windows::Data::Json::JsonObject& req);
     winrt::Windows::Data::Json::JsonObject HandleWinFastInput(
         const winrt::Windows::Data::Json::JsonObject& req);
+    winrt::Windows::Data::Json::JsonObject HandleWinFastTouchMove(
+        const winrt::Windows::Data::Json::JsonObject& req);
 };

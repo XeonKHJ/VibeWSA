@@ -27,6 +27,9 @@ final class InputRouter {
         if (("scroll".equals(kind) || "text".equals(kind)) && protocolMinor < 5) {
             throw BridgeError.badRequest("input kind " + kind + " requires protocol minor 5");
         }
+        if ("touch".equals(kind) && protocolMinor < 7) {
+            throw BridgeError.badRequest("input kind touch requires protocol minor 7");
+        }
         int windowId = TaskController.windowId(request);
         WindowRegistry.WindowRecord record;
         int width;
@@ -85,23 +88,19 @@ final class InputRouter {
     }
 
     /**
-     * Protocol v1.6 one-way fire-and-forget binary fast input (32-byte little-endian struct,
-     * 0 JSON allocations, 0 reply frame). Silently drops stale geometryVersion or unfocused packets.
+     * Protocol v1.6/v1.7 one-way fire-and-forget binary fast input (0 JSON allocations, 0 reply).
+     * - v1.6: 32-byte fixed struct (kind=1 pointer_move, kind=2 scroll)
+     * - v1.7: 16 + N*28 byte multi-touch move (kind=3 touch_move, N in 1..10)
+     * Silently drops stale geometryVersion or unfocused packets.
      */
     void handleFastInput(byte[] payload, int protocolMinor, WindowRegistry registry) {
-        if (protocolMinor < 6 || payload == null || payload.length != Protocol.FAST_INPUT_SIZE) {
+        if (protocolMinor < 6 || payload == null || payload.length < Protocol.FAST_TOUCH_HEADER_SIZE) {
             return;
         }
         ByteBuffer buf = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN);
         int windowId = buf.getInt();
         int geometryVersion = buf.getInt();
         int kind = buf.get() & 0xff;
-        buf.position(12); // skip 3 reserved bytes
-        float x = buf.getFloat();
-        float y = buf.getFloat();
-        float vScrollOrPressure = buf.getFloat();
-        float hScroll = buf.getFloat();
-        int metaState = buf.getInt();
 
         WindowRegistry.WindowRecord record;
         int width;
@@ -116,6 +115,43 @@ final class InputRouter {
             height = record.height;
         }
         try {
+            if (kind == Protocol.FAST_INPUT_TOUCH_MOVE) {
+                if (protocolMinor < 7) {
+                    return;
+                }
+                int sourceCode = buf.get() & 0xff;
+                int pointerCount = buf.get() & 0xff;
+                buf.get(); // reserved
+                int metaState = buf.getInt();
+                if (pointerCount < 1 || pointerCount > Protocol.MAX_TOUCH_POINTERS) {
+                    return;
+                }
+                int expectedBytes = Protocol.FAST_TOUCH_HEADER_SIZE
+                        + pointerCount * Protocol.FAST_TOUCH_POINTER_SIZE;
+                if (payload.length != expectedBytes) {
+                    return;
+                }
+                operations.injectFastTouchMove(
+                        record.displayId,
+                        record.targetUid,
+                        width,
+                        height,
+                        sourceCode,
+                        pointerCount,
+                        metaState,
+                        buf,
+                        record.inputState);
+                return;
+            }
+            if (payload.length != Protocol.FAST_INPUT_SIZE) {
+                return;
+            }
+            buf.position(12); // skip 3 reserved bytes
+            float x = buf.getFloat();
+            float y = buf.getFloat();
+            float vScrollOrPressure = buf.getFloat();
+            float hScroll = buf.getFloat();
+            int metaState = buf.getInt();
             if (kind == Protocol.FAST_INPUT_POINTER_MOVE) {
                 operations.injectFastPointerMove(
                         record.displayId,

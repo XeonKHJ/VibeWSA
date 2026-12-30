@@ -1,4 +1,4 @@
-# 宿主桥协议 v1.6
+# 宿主桥协议 v1.7
 
 Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBridge](../aosp-overlays/wsa-bridge/README.md)，宿主 [Wsa.Host.Bridge](../host/README.md)。本文是两端的共同规范；改协议时两端与本文同一提交更新。
 
@@ -39,7 +39,7 @@ Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBrid
 
 | type | 名称 | 方向 | 负载 | 成功响应负载 |
 |---|---|---|---|---|
-| `0x0001` | `Hello` | 宿主→来宾 | `{"major":1,"minor":N,"client":"..."}` | `{"major":1,"minor":min(N,6),"server":"...","sessionId":"<16 hex>","maxJson":65536,"maxData":1048576,"sdk":37,"fingerprint":"...","buildType":"user|userdebug","buildTags":"dev-keys|release-keys|test-keys","secure":true,"debuggable":false,"selinuxEnforced":true,"adbTcpPort":-1}` |
+| `0x0001` | `Hello` | 宿主→来宾 | `{"major":1,"minor":N,"client":"..."}` | `{"major":1,"minor":min(N,7),"server":"...","sessionId":"<16 hex>","maxJson":65536,"maxData":1048576,"sdk":37,"fingerprint":"...","buildType":"user|userdebug","buildTags":"dev-keys|release-keys|test-keys","secure":true,"debuggable":false,"selinuxEnforced":true,"adbTcpPort":-1}` |
 | `0x0002` | `Ping` | 宿主→来宾 | 空 | `{}` |
 | `0x0010` | `InstallBegin` | 宿主→来宾 | `{"packageName":"...","size":N,"sha256":"<64 hex>"}` | `{}` |
 | `0x0011` | `InstallData` | 宿主→来宾 | APK 字节片段 | 无（出错时回 `Error`） |
@@ -49,8 +49,8 @@ Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBrid
 | `0x0021` | `CloseWindow` | 宿主→来宾 | `{"windowId":W}` | `{"windowId":W,"taskRemoved":true,"streamClosed":false,"displayReleased":bool}` |
 | `0x0022` | `UpdateGeometry` | 宿主→来宾 | v1.4+：`{"windowId":W,"width":X,"height":Y,"densityDpi":D,"expectedGeometryVersion":G}` | `{"windowId":W,"width":X,"height":Y,"densityDpi":D,"displayId":N,"geometryVersion":G2,"streamReset":false}` |
 | `0x0023` | `SetFocus` | 宿主→来宾 | `{"windowId":W,"focused":true}` | `{"windowId":W,"focused":true}` |
-| `0x0024` | `Input` | 宿主→来宾 | `{"windowId":W,"geometryVersion":G,"kind":"pointer|scroll|key|text",...}`；合并后的 pointer `move` 可加 `coalesced:true`；v1.5 新增 `scroll`（`x`,`y`,`vScroll`,`hScroll`）与 `text`（UTF-8 `text` 1..4096 字符） | `{"windowId":W,"accepted":true,"kind":"..."}` |
-| `0x0025` | `FastInput` | 宿主→来宾 | v1.6 固定 32 字节小端二进制结构（零 JSON 分配，单向不回包，见下节） | 无（单向 Fire-and-Forget） |
+| `0x0024` | `Input` | 宿主→来宾 | `{"windowId":W,"geometryVersion":G,"kind":"pointer|scroll|key|text|touch",...}`；v1.5 新增 `scroll` 与 `text`；v1.7 新增多点触控与触控笔 `touch`（`pointers[]`、`actionIndex`、压感/接触尺寸/倾角、`toolType`） | `{"windowId":W,"accepted":true,"kind":"..."}` |
+| `0x0025` | `FastInput` | 宿主→来宾 | v1.6 32 字节单向高频输入（`kind=1` pointer_move / `kind=2` scroll）；v1.7 扩展变长二进制多指移动帧（`kind=3` touch_move，16 + 28×N 字节，上限 296 字节），均不回包 | 无（单向 Fire-and-Forget） |
 | `0x8000 \| type` | 响应 | 来宾→宿主 | 见上 | |
 | `0xFFFF` | `Error` | 来宾→宿主 | `{"code":"...","message":"...","fatal":bool}` | |
 
@@ -127,6 +127,18 @@ WHP 路线彻底移除来宾 `MediaCodec` H.264 编码器、私有 `VirtualDispl
 | 20 | f32 | `vScroll` | `kind=2` 时为垂直滚轮增量；`kind=1` 时为压力 `pressure` |
 | 24 | f32 | `hScroll` | `kind=2` 时为水平滚轮增量；`kind=1` 时填 0 |
 | 28 | u32 | `metaState` | Android 修饰键位掩码 |
+
+### v1.7 原生多点触控与触控笔扩展（Touch / Pen）
+
+1. **多指/触控笔离散与完整事件（`0x0024 Input`，`kind: "touch"`，需 `minor >= 7`）：**
+   - 负载：`{"windowId":W,"geometryVersion":G,"kind":"touch","action":"down|pointer_down|move|pointer_up|up|cancel","actionIndex":I,"source":"touchscreen|stylus","metaState":M,"pointers":[{"id":P,"toolType":"finger|stylus|eraser|mouse","x":X,"y":Y,"pressure":PR,"touchMajor":MAJ,"touchMinor":MIN,"orientation":ORI,"tilt":TILT},...]}`；
+   - `pointers` 包含当前所有活跃触点（`1..10` 个，同一快照内 `id` 互异，`x` ∈ `0..width`，`y` ∈ `0..height`）；`pointer_down` 与 `pointer_up` 需至少 2 个触点且 `actionIndex` ∈ `0..count-1` 标识增减触点；
+   - `source` 为 `"touchscreen"`（`SOURCE_TOUCHSCREEN`）或 `"stylus"`（`SOURCE_STYLUS | SOURCE_TOUCHSCREEN`）；`toolType` 映射 `TOOL_TYPE_FINGER` / `TOOL_TYPE_STYLUS` / `TOOL_TYPE_ERASER` / `TOOL_TYPE_MOUSE`；同时填充 `PointerCoords.pressure`、`touchMajor`、`touchMinor`、`orientation` 与 `AXIS_TILT`；
+   - 窗口失焦、最小化或几何切换时，宿主自动补发 `action: "cancel"` 清理活跃触点；来宾严格按该窗口独占 `displayId` 注入，窗口间零串触。
+2. **高频多指移动单向二进制帧（`0x0025 FastInput`，`kind = 3`，需 `minor >= 7`）：**
+   - 用于 60/120 Hz 多指捏合拖动与触控笔连续书写 `ACTION_MOVE`，负载长度 `16 + pointerCount * 28` 字节（`pointerCount` ∈ `1..10`，上限 296 字节），小端序、不回响应帧，几何版本失配或失焦时静默丢弃：
+     - 16 字节头：`u32 windowId`、`u32 geometryVersion`、`u8 kind=3`、`u8 source`（`0=touchscreen, 1=stylus`）、`u8 pointerCount`、`u8 reserved`、`u32 metaState`；
+     - 随后 `pointerCount` 项 28 字节触点：`u16 pointerId`、`u8 toolType`（`1=finger, 2=stylus, 3=mouse, 4=eraser`）、`u8 reserved`、`f32 x`、`f32 y`、`f32 pressure`、`f32 touchMajor`、`f32 touchMinor`、`f32 tilt`。
 
 ### v1.3 发行观察扩展
 

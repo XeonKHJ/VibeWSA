@@ -489,6 +489,47 @@ host\ctl\bin\Release\x64\wsa-ctl.exe shutdown
 
 预期 `%LOCALAPPDATA%\WsaWhp\logs\f3\f3-summary.json` 输出 `ui_host_auto_exited_on_idle=true`、`balloon_inflated_mb>=512`、`ws_reclaimed_mb>=500`、`balloon_post_deflate_mb=0`、`launcher_opened=true`、`daemon_exit_code=0`、`wsa_bridge_avc_denials=0` 与 0 进程残留。
 
+## 4.15 F4（WHP）：原生多点触控与触控笔（协议 v1.7）及终验全量回归
+
+F4 将宿主桥协议升级至 v1.7（`WsaBridge 0.7.0`），新增多指与触控笔 `kind: "touch"` 与单向零 JSON 二进制 `FastTouchMove`（`kind = 3`），并在 WinUI 3 `AndroidWindow` 支持 `PointerDeviceType::Touch` / `Pen` 最多 10 点并发触控、压感、接触椭圆、笔尖倾角、橡皮擦与失焦自动 `ACTION_CANCEL`。
+
+1. **[WSL]** 暂存包含 `WsaBridge 0.7.0` 与 `WsaDexProbe` 的 overlay、校树并增量编译打包至 `images/c2`：
+
+```bash
+export AOSP_SOURCE_ROOT=~/aosp/src
+bash "$WSA_REPO/tools/stage-aosp-overlays.sh"
+bash "$WSA_REPO/tools/verify-aosp-tree.sh"
+cd ~/aosp/src && source build/envsetup.sh && lunch aosp_whp_x86_64-cp4a-userdebug
+GOMEMLIMIT=10GiB GOGC=50 m -j8 WsaBridge WsaDexProbe systemextimage
+OUTPUT_DIRECTORY=/mnt/c/Users/<you>/AppData/Local/WsaWhp/images/c2 \
+  WSA_PACKAGE_OVERWRITE=1 WSA_PACKAGE_INCLUDE_TEST_APKS=1 bash "$WSA_REPO/tools/package-whp-aosp.sh"
+```
+
+2. **[Windows 原生]** 构建 `wsa-hostctl`、`wsa-daemon`、`wsa-ctl` 与 `wsa-window-host`（Release x64）：
+
+```powershell
+dotnet build host\src\wsa-hostctl\wsa-hostctl.csproj -c Release
+$msbuild = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -requires Microsoft.Component.MSBuild -find "MSBuild\**\Bin\MSBuild.exe" | Select-Object -First 1
+& $msbuild host\daemon\wsa-daemon.vcxproj /p:Configuration=Release /p:Platform=x64 /m /v:minimal
+& $msbuild host\ctl\wsa-ctl.vcxproj /p:Configuration=Release /p:Platform=x64 /m /v:minimal
+& $msbuild host\window-host\wsa-window-host.vcxproj /p:Configuration=Release /p:Platform=x64 /m /v:minimal
+```
+
+3. **[Windows 普通用户 Medium Integrity，0 ADB]** 关闭 WSL 后执行 F4 专项验收及完整 6 套回归（C1 v1.7 / F3 / F1 / C2 / C3 / E1）：
+
+```powershell
+wsl --shutdown
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-f4.ps1 -SkipBuild
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-c1.ps1 -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f4-c1-reg"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-f3.ps1 -SkipBuild -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f4-f3-reg"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-f1.ps1 -SkipBuild -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f4-f1-reg"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-c2.ps1 -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f4-c2-reg"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-c3.ps1 -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f4-c3-reg"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-e1.ps1 -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f4-e1-reg"
+```
+
+预期 7 套验证全部 `result=PASS`，`f4-summary.txt` 输出 `protocol=1.7`、9 项来宾多指/触控笔/零串触检查全 `PASS`、`pe_mf_codec_imports=0`、`wsa_bridge_avc_denials=0`，`c1-summary.txt` 输出 `server=org.wsa.bridge/0.7.0` 与 `checks_passed=26/26`。
+
 ## 5. B1：Hyper-V UEFI 到早期用户空间
 
 需要 A2 生成的 `out/host/linux-x86/bin/extract-ikconfig`，以及 Windows 自带的 `C:\Program Files\WSL\tools\kernel`。

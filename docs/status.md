@@ -1,21 +1,36 @@
 # 交接记录
 
-**状态：WHP + `crosvm` + `virtio-gpu / gfxstream` 跨进程零拷贝 WinUI 3 首版全路线（PoC 1–4、A3、B1、B2、C1、C2、C3、D1、E1）及 v1.1 桌面体验打磨（F1）、体系结构整改（F2）与常驻守护进程/空闲内存回收（F3）已全部通过实机验收（2026-12-30）；A1、A2 基线沿用；历史 Hyper-V Gen 2 A1–D1 里程碑归档于 `milestone/hyperv-gen2-d1-pass`。**
+**状态：WHP + `crosvm` + `virtio-gpu / gfxstream` 跨进程零拷贝 WinUI 3 全路线里程碑（A1–A3、PoC 1–4、B1–B2、C1–C3、D1、E1 及 v1.1+ 全部 F1–F4，协议 v1.7 / `WsaBridge 0.7.0`）已全部通过实机验收（2026-12-30，最终 7/7 硬件门控全绿）；历史 Hyper-V Gen 2 A1–D1 里程碑归档于 `milestone/hyperv-gen2-d1-pass`。**
 
-**下一项：F4（原生多点触控与触控笔 Touch / Pen 支持，协议 v1.7）**。
+**下一项：全部既定计划（A1–F4）已完成并实机验收通过；可进入人工交互体验验收或按需规划 v2 扩展。**
 
 | 项目 | 当前记录 |
 |---|---|
-| AOSP 源码 | WSL 的 `~/aosp/src`；`android-17.0.0_r2`；1,086 个项目；约 177 GiB（未手工修改） |
+| AOSP 源码 | WSL 的 `~/aosp/src`；`android-17.0.0_r2`；1,086 个项目；约 177 GiB（未手工修改，`verify-aosp-tree.sh` 7/7 PASS） |
 | 锁定 manifest | [android-17.0.0_r2.lock.xml](../manifests/android-17.0.0_r2.lock.xml)；SHA-256 `b8f54f6ecc2b72bbff2cc0a1295c6fd3763ea64aa267d46ffb926f32aaf09fee` |
 | Cuttlefish 对照 | `aosp_cf_x86_64_only_phone-cp4a-userdebug`；平台 17；Build ID `CP4A.261205.010`；安全补丁 `2026-12-05` |
 | WSL 2 构建环境 | Ubuntu 26.04 LTS x86_64；WSL 30 GiB RAM / 20 GiB swap；源码和输出均在 ext4；必需工具检查通过（已清理旧 Gen 2 内核与无用产品输出释放 ~30 GiB） |
 | Windows WHP 宿主 | Windows 11 x64；`HypervisorPlatform=Enabled`（`WHvGetCapability(HypervisorPresent)=1`）；GPU `Intel(R) Arc(TM) 140V GPU (16GB)` 驱动 `32.0.101.8991` / Vulkan `1.4.356`；活动显示器 `DELL S3225QC`（`3840×2160`，支持 `120 Hz` 且启用 Windows 11 DRR 动态刷新率）；Rust `1.88.0`、LLVM `23.1.7`（`clang-cl`）、VS 18 Community（MSVC `14.51.36231`）、Vulkan SDK `1.4.370.0`、Windows SDK `10.0.28000.0`、.NET 10 |
-| WHP 运行时（F3） | `%LOCALAPPDATA%\WsaWhp\runtime\`：`crosvm.exe`（`9,286,144 B`，SHA-256 `7d3d05759a7415b1...`，含 `whp-balloon-perf.patch`）、`gfxstream_backend.dll`（`5,815,296 B`，SHA-256 `493530ed1b5c83ba...`，含 `WsaZcAttachReqV2` GPU LUID 握手）、`libslirp-0.dll`（`af8f2ed82fa4d3bd...`） |
+| WHP 运行时（F3/F4） | `%LOCALAPPDATA%\WsaWhp\runtime\`：`crosvm.exe`（`9,286,144 B`，SHA-256 `7d3d05759a7415b1...`，含 `whp-balloon-perf.patch`）、`gfxstream_backend.dll`（`5,815,296 B`，SHA-256 `493530ed1b5c83ba...`，含 `WsaZcAttachReqV2` GPU LUID 握手）、`libslirp-0.dll`（`af8f2ed82fa4d3bd...`） |
 | WHP PoC 1–4 实测 | **全部通过（2026-12-29，普通用户 Medium Integrity）**：冷启动 109.1 s / 暖启动 12.5–16.1 s、SELinux `Enforcing`、真实 Intel Arc 140V Vulkan 1.4 / ANGLE GLES 3.2（零 SwiftShader）、跨进程零拷贝 WinUI 3（60 Hz `60.09 fps / P50 0.36 ms`；120 Hz **`118.51 fps / P50 0.33 ms / P95 0.46 ms`**，零 H.264、零 CPU 拷贝、零 TDR）、`libslirp` HTTP 200/301、非管理员 `AF_VSOCK` / `virtio-console` Named Pipe |
 | 历史 Gen 2 基线 | Git 标签 `milestone/hyperv-gen2-d1-pass`（`a6848e2`）：Gen 2 H.264 C2 `30.9 fps / P95 27.194 ms`，C3 双窗 `29.1–31.0 fps / P95 10.6–45.5 ms`，D1 `user` 无 ADB PASS |
-| 验收进度（WHP 路线） | **A1、A2、WHP PoC 1–4、A3、B1、B2、C1、C2、C3、D1、E1、F1、F2、F3 全部通过** |
-| 已知未验证边界 | 1) 活动显示器 `DELL S3225QC`（`3840×2160`、最大 `120 Hz`）开启了 Windows 11 DRR（动态刷新率），空闲测量时 `DwmGetCompositionTimingInfo` 报告 `60.00 Hz`（脚本未调用 `SetDisplayConfig` 强改刷新率），因此 120 Hz 实测仍为来宾 120 Hz VSync 到宿主 Flip-Discard 全速零拷贝吞吐（`119.690–120.004 fps`），固定非 DRR 物理 120 Hz DWM 锁相与真实跨多 DPI 显示器拖动保持“未验证”；2) D1 使用仓库外自有校验密钥生成 `dev-keys` raw 构建，正式对外发布须替换为受保护外部密钥签名产生 `release-keys`；3) F2 已在 Intel Arc 140V 实机验证 `WsaZcAttachReqV2` GPU LUID 握手与对齐（`luid_matched=true`），NVIDIA/AMD 异构双卡机实机换卡热路径待有对应物理设备时复验。 |
+| 验收进度（WHP 路线） | **A1、A2、WHP PoC 1–4、A3、B1、B2、C1、C2、C3、D1、E1、F1、F2、F3、F4 全部通过** |
+| 已知未验证边界 | 1) 活动显示器 `DELL S3225QC`（`3840×2160`、最大 `120 Hz`）开启了 Windows 11 DRR（动态刷新率），空闲测量时 `DwmGetCompositionTimingInfo` 报告 `60.00 Hz`（脚本未调用 `SetDisplayConfig` 强改刷新率），因此 120 Hz 实测仍为来宾 120 Hz VSync 到宿主 Flip-Discard 全速零拷贝吞吐（`119.690–120.004 fps`），固定非 DRR 物理 120 Hz DWM 锁相与真实跨多 DPI 显示器拖动保持“未验证”；2) D1 使用仓库外自有校验密钥生成 `dev-keys` raw 构建，正式对外发布须替换为受保护外部密钥签名产生 `release-keys`；3) F2 已在 Intel Arc 140V 实机验证 `WsaZcAttachReqV2` GPU LUID 握手与对齐（`luid_matched=true`），NVIDIA/AMD 异构双卡机实机换卡热路径待有对应物理设备时复验；4) F4 已在真机 WHP 完成协议 v1.7 多指/触控笔/压感/倾角/橡皮擦与双窗零串触端到端实测，实体多点触控屏/数位笔硬件手势体验待接入物理触控设备时复验。 |
+
+### F4（WHP） — 2026-12-30 — 通过
+
+- **实现与构建：**
+  - **协议 v1.7 与来宾 `WsaBridge 0.7.0` + `WsaDexProbe`（[WSL]）：** 更新 [docs/protocol.md](protocol.md)、`Protocol.java`（`MINOR=7`、`FAST_INPUT_TOUCH_MOVE=3`、`FAST_INPUT_MAX_SIZE=296`）、`InputRouter.java`、`AppOperations.java`、`InputInjector.java`（`touchEvent` 支持 1–10 点 `down`/`pointer_down`/`move`/`pointer_up`/`up`/`cancel`、压感/接触椭圆/倾角/方向、`SOURCE_TOUCHSCREEN` / `SOURCE_STYLUS`、`TOOL_TYPE_FINGER` / `STYLUS` / `ERASER` / `MOUSE` 及零 JSON 二进制 `injectFastTouchMove`）与 `WsaDexProbe/MainActivity.java`（`log_touch=true` 时结构化记录 `F4_TOUCH`）；`stage-aosp-overlays.sh` + `verify-aosp-tree.sh`（7/7 PASS）+ `m -j8 WsaBridge WsaDexProbe systemextimage`（1m30s）并打包至 `%LOCALAPPDATA%\WsaWhp\images\c2`（`os_img_sha256=69f6d7937d5bfa09...`）；
+  - **Windows 宿主全栈（[Windows 原生]）：** 更新 `host/core/BridgeProtocol.{h,cpp}`（`FastTouchMovePacket` 16 + 28×N 字节）、`host/daemon/BridgeGateway.{h,cpp}`（`win_fast_touch_move` 代理）、`host/window-host/AndroidWindow.{h,cpp}`（`ManipulationModes::None`、`PointerDeviceType::Touch/Pen` 活跃触点表、`Pressure`/`ContactRect`/`XTilt`/`YTilt`/`IsEraser` 与失焦/最小化/捕获丢失自动 `ACTION_CANCEL`）、`host/tests/AcceptanceSuite.{h,cpp}`（`RunF4Acceptance`）与 `host/src/Wsa.Host.Bridge/BridgeProtocol.cs`（`Minor=7`）；`wsa-hostctl`、`wsa-daemon.exe`、`wsa-ctl.exe`、`wsa-window-host.exe` 全部 Release x64 0 警告 0 错误编通。
+- **实际命令与结果（全部为 Windows 普通用户 Medium Integrity `S-1-16-8192`、0 个 `adb.exe`，关闭 WSL 后 7 套终验门控顺序执行 `6m59s` 全部一次通过，结束后 0 残留进程）：**
+  - **F4 原生多点触控与触控笔专项**：`tools\probe-whp-f4.ps1 -SkipBuild` → **`result=PASS`**（`protocol=1.7`、`luid_matched=true`、`w1_touch_events=31`、`w2_touch_events=5`、`w1_pinch_min_span_px=120.0 → w1_pinch_max_span_px=420.0`、9/9 来宾检查全 PASS：`guest_single_finger_drag`、`guest_two_finger_pinch_zoom`、`guest_three_finger_multitouch`、`guest_stylus_pressure_tilt`（压感 `0.75→0.90` / 倾角 `0.45→0.48`）、`guest_stylus_eraser`、`guest_touch_cancel`、`guest_touch_mouse_switch_scroll`、`guest_w2_own_pinch`、`guest_zero_cross_window_leak`、`pe_mf_codec_imports=0`、`cpu_pixel_copy_bytes=0`、`device_removed_hr=0x0`、`Enforcing`、`0 AVC`、`shutdown_rc=0`）；
+  - **C1 协议 v1.7 回归（必跑）**：`tools\probe-whp-c1.ps1 -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f4-c1-reg"` → **`checks_passed=26/26`、`result=PASS`**，`server=org.wsa.bridge/0.7.0`，`unsupported_version_reply` 报告 `{"major":1,"minor":7}`，0 AVC；
+  - **F3 守护进程与内存回收回归**：`tools\probe-whp-f3.ps1 -SkipBuild -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f4-f3-reg"` → **`PASS`**（`protocol=1.7`、暖启 **`0.63 s`**、`balloon=1536 MiB`、工作集 **`4781.8 → 67.8 MiB`（净回收 `4714.0 MiB`）**、自动放气回 `0 MiB`、`launcher_opened=true`、`daemon_exit_code=0`、0 残留进程、0 AVC）；
+  - **F1/F2 回归**：`tools\probe-whp-f1.ps1 -SkipBuild -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f4-f1-reg"` → **`result=PASS`**（`protocol=1.7`、`listed_apps=10`、`luid_matched=true`、4K `8,294,400/8,294,400`、滚轮/返回/中文 IME/2K/4K 全 PASS、0 AVC）；
+  - **C2 单窗回归**：`tools\probe-whp-c2.ps1 -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f4-c2-reg"` → **`result=PASS`**（`32.101 fps`、`P50 0.26 ms / P95 0.40 ms`、0 丢帧、`luid_matched=true`、0 AVC）；
+  - **C3 双窗回归**：`tools\probe-whp-c3.ps1 -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f4-c3-reg"` → **`result=PASS`**（`48.31 / 48.30 fps`、`P95 0.42 / 0.37 ms`、0 丢帧、9/9 来宾隔离与旋转检查 PASS、`vram_end_mb=13.9`、0 AVC）；
+  - **E1 60/120 Hz 3D 与显存压测回归**：`tools\probe-whp-e1.ps1 -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f4-e1-reg"` → **`result=PASS`**（60 Hz **`60.001 fps`** / P95 `0.38 ms` / `6.1%` CPU；120 Hz **`120.004 fps`** / P95 `0.40 ms` / `9.3%` CPU；6 轮双窗 3D VRAM `39.0 → 43.5 → 13.8 MB` 无泄漏、`0x0` TDR、`pe_mf_codec_imports=0`、0 AVC）。
+- **证据位置（不提交仓库）：** `%LOCALAPPDATA%\WsaWhp\logs\{f4,f4-c1-reg,f4-f3-reg,f4-f1-reg,f4-c2-reg,f4-c3-reg,f4-e1-reg}\`。
 
 ### F3（WHP） — 2026-12-30 — 通过
 

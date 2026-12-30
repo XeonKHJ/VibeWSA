@@ -11,18 +11,27 @@ import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-/** Injects host pointer, scroll, keyboard, and IME UTF-8 text input into one window's display and UID. */
+import java.nio.ByteBuffer;
+import java.util.HashSet;
+import java.util.Set;
+
+/** Injects host pointer, multi-touch/stylus, scroll, keyboard, and IME UTF-8 text input into one window's display and UID. */
 final class InputInjector {
     static final class State {
         private long downTime;
         private boolean pointerDown;
+        private long touchDownTime;
+        private boolean touchDown;
 
         void reset() {
             downTime = 0;
             pointerDown = false;
+            touchDownTime = 0;
+            touchDown = false;
         }
     }
 
@@ -44,20 +53,25 @@ final class InputInjector {
         }
         long previousDownTime = state.downTime;
         boolean previousPointerDown = state.pointerDown;
+        long previousTouchDownTime = state.touchDownTime;
+        boolean previousTouchDown = state.touchDown;
         InputEvent event;
         boolean pointer = "pointer".equals(kind);
+        boolean touch = "touch".equals(kind);
         boolean scroll = "scroll".equals(kind);
         if (pointer) {
             event = pointerEvent(request, displayId, width, height, state);
+        } else if (touch) {
+            event = touchEvent(request, displayId, width, height, state);
         } else if (scroll) {
             event = scrollEvent(request, displayId, width, height);
         } else if ("key".equals(kind)) {
             event = keyEvent(request, displayId);
         } else {
-            throw BridgeError.badRequest("input kind must be pointer, scroll, key or text");
+            throw BridgeError.badRequest("input kind must be pointer, touch, scroll, key or text");
         }
         try {
-            int syncMode = (scroll || (fastPointerMoves && pointer
+            int syncMode = (scroll || (fastPointerMoves && (pointer || touch)
                     && "move".equals(request.optString("action", ""))))
                     ? InputEventInjectionSync.WAIT_FOR_RESULT
                     : InputEventInjectionSync.WAIT_FOR_FINISHED;
@@ -77,11 +91,19 @@ final class InputInjector {
                 state.downTime = previousDownTime;
                 state.pointerDown = previousPointerDown;
             }
+            if (touch) {
+                state.touchDownTime = previousTouchDownTime;
+                state.touchDown = previousTouchDown;
+            }
             throw e;
         } catch (SecurityException | IllegalArgumentException | IllegalStateException e) {
             if (pointer) {
                 state.downTime = previousDownTime;
                 state.pointerDown = previousPointerDown;
+            }
+            if (touch) {
+                state.touchDownTime = previousTouchDownTime;
+                state.touchDown = previousTouchDown;
             }
             throw new BridgeError("INPUT_REJECTED",
                     "cannot inject input for display " + displayId + ": " + e.getMessage(), false);
@@ -89,6 +111,10 @@ final class InputInjector {
             if (pointer) {
                 state.downTime = previousDownTime;
                 state.pointerDown = previousPointerDown;
+            }
+            if (touch) {
+                state.touchDownTime = previousTouchDownTime;
+                state.touchDown = previousTouchDown;
             }
             throw e;
         } finally {
@@ -182,6 +208,260 @@ final class InputInjector {
         } finally {
             event.recycle();
         }
+    }
+
+    /** Protocol v1.7 zero-JSON multi-finger / stylus ACTION_MOVE fast input. */
+    void injectFastTouchMove(int displayId, int targetUid, int width, int height,
+            int sourceCode, int pointerCount, int metaState, ByteBuffer pointerData, State state) {
+        if (!state.touchDown || pointerCount < 1 || pointerCount > Protocol.MAX_TOUCH_POINTERS) {
+            return;
+        }
+        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[pointerCount];
+        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[pointerCount];
+        for (int i = 0; i < pointerCount; i++) {
+            int pointerId = pointerData.getShort() & 0xffff;
+            int toolCode = pointerData.get() & 0xff;
+            pointerData.get(); // reserved
+            float x = pointerData.getFloat();
+            float y = pointerData.getFloat();
+            float pressure = pointerData.getFloat();
+            float touchMajor = pointerData.getFloat();
+            float touchMinor = pointerData.getFloat();
+            float tilt = pointerData.getFloat();
+            if (!Float.isFinite(x) || !Float.isFinite(y)
+                    || x < 0f || y < 0f || x > width || y > height) {
+                return;
+            }
+            MotionEvent.PointerProperties p = new MotionEvent.PointerProperties();
+            p.id = pointerId;
+            p.toolType = decodeBinaryToolType(toolCode);
+            props[i] = p;
+
+            MotionEvent.PointerCoords c = new MotionEvent.PointerCoords();
+            c.x = x;
+            c.y = y;
+            c.pressure = (Float.isFinite(pressure) && pressure > 0f)
+                    ? Math.min(pressure, 1.0f) : 1.0f;
+            c.size = 1.0f;
+            c.touchMajor = (Float.isFinite(touchMajor) && touchMajor >= 0f) ? touchMajor : 0f;
+            c.touchMinor = (Float.isFinite(touchMinor) && touchMinor >= 0f) ? touchMinor : 0f;
+            if (Float.isFinite(tilt) && tilt > 0f) {
+                c.setAxisValue(MotionEvent.AXIS_TILT, Math.min(tilt, (float) (Math.PI / 2.0)));
+            }
+            coords[i] = c;
+        }
+        int source = (sourceCode == 1)
+                ? (InputDevice.SOURCE_STYLUS | InputDevice.SOURCE_TOUCHSCREEN)
+                : InputDevice.SOURCE_TOUCHSCREEN;
+        long now = SystemClock.uptimeMillis();
+        MotionEvent event = MotionEvent.obtain(
+                state.touchDownTime,
+                now,
+                MotionEvent.ACTION_MOVE,
+                pointerCount,
+                props,
+                coords,
+                metaState,
+                0,
+                1.0f,
+                1.0f,
+                0,
+                0,
+                source,
+                displayId,
+                0);
+        try {
+            if (displayId != Display.DEFAULT_DISPLAY) {
+                inputManager.injectInputEvent(event, InputEventInjectionSync.WAIT_FOR_RESULT);
+            } else {
+                inputManager.injectInputEvent(
+                        event, InputEventInjectionSync.WAIT_FOR_RESULT, targetUid);
+            }
+        } finally {
+            event.recycle();
+        }
+    }
+
+    private static int decodeBinaryToolType(int toolCode) {
+        switch (toolCode) {
+            case 2:
+                return MotionEvent.TOOL_TYPE_STYLUS;
+            case 3:
+                return MotionEvent.TOOL_TYPE_MOUSE;
+            case 4:
+                return MotionEvent.TOOL_TYPE_ERASER;
+            default:
+                return MotionEvent.TOOL_TYPE_FINGER;
+        }
+    }
+
+    private static int parseToolType(String name) throws BridgeError {
+        if (name == null || name.isEmpty() || "finger".equals(name)) {
+            return MotionEvent.TOOL_TYPE_FINGER;
+        }
+        if ("stylus".equals(name)) {
+            return MotionEvent.TOOL_TYPE_STYLUS;
+        }
+        if ("eraser".equals(name)) {
+            return MotionEvent.TOOL_TYPE_ERASER;
+        }
+        if ("mouse".equals(name)) {
+            return MotionEvent.TOOL_TYPE_MOUSE;
+        }
+        throw BridgeError.badRequest("touch toolType must be finger, stylus, eraser or mouse");
+    }
+
+    private static MotionEvent touchEvent(JSONObject request, int displayId, int width,
+            int height, State state) throws BridgeError {
+        JSONArray pointersJson = request.optJSONArray("pointers");
+        if (pointersJson == null || pointersJson.length() < 1
+                || pointersJson.length() > Protocol.MAX_TOUCH_POINTERS) {
+            throw BridgeError.badRequest(
+                    "touch pointers must be a JSON array of 1.." + Protocol.MAX_TOUCH_POINTERS);
+        }
+        int count = pointersJson.length();
+        String actionName = request.optString("action", "");
+        int actionIndex = request.optInt("actionIndex", 0);
+        if (actionIndex < 0 || actionIndex >= count) {
+            throw BridgeError.badRequest("touch actionIndex is out of range");
+        }
+        long now = SystemClock.uptimeMillis();
+        long downTime = state.touchDownTime;
+        int action;
+        switch (actionName) {
+            case "down":
+                downTime = now;
+                action = MotionEvent.ACTION_DOWN;
+                break;
+            case "pointer_down":
+                if (!state.touchDown || count < 2) {
+                    throw BridgeError.badRequest(
+                            "touch pointer_down requires active touch and >= 2 pointers");
+                }
+                action = MotionEvent.ACTION_POINTER_DOWN
+                        | (actionIndex << MotionEvent.ACTION_POINTER_INDEX_SHIFT);
+                break;
+            case "move":
+                if (!state.touchDown) {
+                    throw BridgeError.badRequest("touch move requires a preceding down");
+                }
+                action = MotionEvent.ACTION_MOVE;
+                break;
+            case "pointer_up":
+                if (!state.touchDown || count < 2) {
+                    throw BridgeError.badRequest(
+                            "touch pointer_up requires active touch and >= 2 pointers");
+                }
+                action = MotionEvent.ACTION_POINTER_UP
+                        | (actionIndex << MotionEvent.ACTION_POINTER_INDEX_SHIFT);
+                break;
+            case "up":
+                if (!state.touchDown) {
+                    throw BridgeError.badRequest("touch up requires a preceding down");
+                }
+                action = MotionEvent.ACTION_UP;
+                break;
+            case "cancel":
+                if (!state.touchDown) {
+                    throw BridgeError.badRequest("touch cancel requires a preceding down");
+                }
+                action = MotionEvent.ACTION_CANCEL;
+                break;
+            default:
+                throw BridgeError.badRequest(
+                        "touch action must be down, pointer_down, move, pointer_up, up or cancel");
+        }
+
+        String sourceName = request.optString("source", "touchscreen");
+        int source;
+        if ("stylus".equals(sourceName)) {
+            source = InputDevice.SOURCE_STYLUS | InputDevice.SOURCE_TOUCHSCREEN;
+        } else if ("touchscreen".equals(sourceName)) {
+            source = InputDevice.SOURCE_TOUCHSCREEN;
+        } else {
+            throw BridgeError.badRequest("touch source must be touchscreen or stylus");
+        }
+
+        MotionEvent.PointerProperties[] props = new MotionEvent.PointerProperties[count];
+        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[count];
+        Set<Integer> seenIds = new HashSet<>(count * 2);
+        for (int i = 0; i < count; i++) {
+            JSONObject item = pointersJson.optJSONObject(i);
+            if (item == null) {
+                throw BridgeError.badRequest("touch pointer entry must be an object");
+            }
+            int id;
+            double x;
+            double y;
+            try {
+                id = item.getInt("id");
+                x = item.getDouble("x");
+                y = item.getDouble("y");
+            } catch (JSONException e) {
+                throw BridgeError.badRequest("touch pointer id, x and y are required");
+            }
+            if (id < 0 || id > 65535 || !seenIds.add(id)) {
+                throw BridgeError.badRequest("touch pointer ids must be unique within 0..65535");
+            }
+            if (!Double.isFinite(x) || !Double.isFinite(y)
+                    || x < 0.0 || y < 0.0 || x > width || y > height) {
+                throw BridgeError.badRequest(
+                        "touch coordinate must be within 0..width and 0..height");
+            }
+            MotionEvent.PointerProperties p = new MotionEvent.PointerProperties();
+            p.id = id;
+            p.toolType = parseToolType(item.optString("toolType", "finger"));
+            props[i] = p;
+
+            double rawPressure = item.optDouble("pressure",
+                    ("up".equals(actionName) || "cancel".equals(actionName)) ? 0.0 : 1.0);
+            float pressure = Double.isFinite(rawPressure)
+                    ? (float) Math.max(0.0, Math.min(1.0, rawPressure)) : 1.0f;
+            double rawMajor = item.optDouble("touchMajor", 0.0);
+            double rawMinor = item.optDouble("touchMinor", rawMajor);
+            double rawOrientation = item.optDouble("orientation", 0.0);
+            double rawTilt = item.optDouble("tilt", 0.0);
+
+            MotionEvent.PointerCoords c = new MotionEvent.PointerCoords();
+            c.x = (float) x;
+            c.y = (float) y;
+            c.pressure = pressure;
+            c.size = pressure > 0f ? 1.0f : 0.0f;
+            c.touchMajor = (Double.isFinite(rawMajor) && rawMajor >= 0.0) ? (float) rawMajor : 0f;
+            c.touchMinor = (Double.isFinite(rawMinor) && rawMinor >= 0.0) ? (float) rawMinor : 0f;
+            c.orientation = Double.isFinite(rawOrientation) ? (float) rawOrientation : 0f;
+            if (Double.isFinite(rawTilt) && rawTilt > 0.0) {
+                c.setAxisValue(
+                        MotionEvent.AXIS_TILT,
+                        (float) Math.min(rawTilt, Math.PI / 2.0));
+            }
+            coords[i] = c;
+        }
+
+        MotionEvent event = MotionEvent.obtain(
+                downTime,
+                now,
+                action,
+                count,
+                props,
+                coords,
+                request.optInt("metaState", 0),
+                0,
+                1.0f,
+                1.0f,
+                0,
+                0,
+                source,
+                displayId,
+                0);
+        if ("down".equals(actionName)) {
+            state.touchDown = true;
+            state.touchDownTime = now;
+        } else if ("up".equals(actionName) || "cancel".equals(actionName)) {
+            state.touchDown = false;
+            state.touchDownTime = 0;
+        }
+        return event;
     }
 
     private void injectText(JSONObject request, int displayId, int targetUid, String targetPackage)

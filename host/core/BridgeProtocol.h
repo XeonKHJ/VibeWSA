@@ -44,6 +44,8 @@ constexpr uint32_t kMaxData = 1024 * 1024;
 
 constexpr uint8_t kFastInputPointerMove = 1;
 constexpr uint8_t kFastInputScroll = 2;
+constexpr uint8_t kFastInputTouchMove = 3;
+constexpr size_t kMaxTouchPointers = 10;
 
 #pragma pack(push, 1)
 struct FastInputPacket
@@ -58,8 +60,46 @@ struct FastInputPacket
     float hScroll{};
     uint32_t metaState{};
 };
+
+struct FastTouchHeader
+{
+    uint32_t windowId{};
+    uint32_t geometryVersion{};
+    uint8_t kind{kFastInputTouchMove};
+    uint8_t source{};        // 0 = touchscreen, 1 = stylus
+    uint8_t pointerCount{};  // 1..10
+    uint8_t reserved{};
+    uint32_t metaState{};
+};
+
+struct FastTouchPointer
+{
+    uint16_t pointerId{};
+    uint8_t toolType{1};     // 1=finger, 2=stylus, 3=mouse, 4=eraser
+    uint8_t reserved{};
+    float x{};
+    float y{};
+    float pressure{1.0f};
+    float touchMajor{};
+    float touchMinor{};
+    float tilt{};
+};
+
+struct FastTouchMovePacket
+{
+    FastTouchHeader header{};
+    FastTouchPointer pointers[kMaxTouchPointers]{};
+
+    size_t ByteLength() const noexcept
+    {
+        const size_t n = std::min<size_t>(header.pointerCount, kMaxTouchPointers);
+        return sizeof(FastTouchHeader) + n * sizeof(FastTouchPointer);
+    }
+};
 #pragma pack(pop)
 static_assert(sizeof(FastInputPacket) == 32, "FastInputPacket must be 32 bytes");
+static_assert(sizeof(FastTouchHeader) == 16, "FastTouchHeader must be 16 bytes");
+static_assert(sizeof(FastTouchPointer) == 28, "FastTouchPointer must be 28 bytes");
 
 struct WireFrame
 {
@@ -140,6 +180,9 @@ public:
 
     /** Protocol v1.6 one-way fire-and-forget binary fast input (no reply frame, 0 JSON GC). */
     void SendFastInput(const FastInputPacket& packet);
+
+    /** Protocol v1.7 one-way fire-and-forget binary multi-touch / stylus move. */
+    void SendFastTouchMove(const FastTouchMovePacket& packet);
 
     const std::string& SessionId() const noexcept { return m_sessionId; }
     uint32_t NegotiatedMinor() const noexcept { return m_negotiatedMinor; }

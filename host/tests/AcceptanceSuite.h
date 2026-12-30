@@ -10,3 +10,4 @@ void RunC2Acceptance(WindowHostApp& app);
 void RunC3Acceptance(WindowHostApp& app);
 void RunE1Stress(WindowHostApp& app);
 void RunF1Acceptance(WindowHostApp& app);
+void RunF4Acceptance(WindowHostApp& app);

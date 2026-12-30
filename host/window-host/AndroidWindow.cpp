@@ -132,9 +132,11 @@ void AndroidWindow::Initialize(std::optional<PointInt32> initialPosition)
     root = Grid();
     root.Background(SolidColorBrush(Windows::UI::ColorHelper::FromArgb(255, 18, 18, 18)));
     root.IsTabStop(true);
+    root.ManipulationMode(ManipulationModes::None);
 
     panel = SwapChainPanel();
     panel.IsTabStop(false);
+    panel.ManipulationMode(ManipulationModes::None);
 
     imeBox = TextBox();
     imeBox.Width(1.0);
@@ -214,6 +216,7 @@ void AndroidWindow::ConfigureEvents()
         const bool activated = args.WindowActivationState() != WindowActivationState::Deactivated;
         if (!activated)
         {
+            CancelActiveTouches();
             pointerDown = false;
         }
         app->HandleActivation(*this, activated);
@@ -333,9 +336,11 @@ void AndroidWindow::ConfigureEvents()
         args.Handled(true);
     });
     root.PointerPressed([this](IInspectable const& sender, PointerRoutedEventArgs const& args) {
+        const auto deviceType = args.Pointer().PointerDeviceType();
         const auto point = args.GetCurrentPoint(root);
         const auto props = point.Properties();
-        if (props.IsRightButtonPressed() || props.IsXButton1Pressed())
+        if (deviceType == PointerDeviceType::Mouse
+            && (props.IsRightButtonPressed() || props.IsXButton1Pressed()))
         {
             SendBackKey();
             args.Handled(true);
@@ -350,6 +355,14 @@ void AndroidWindow::ConfigureEvents()
             imeBox.Margin(Thickness{x, y, 0, 0});
             imeBox.Focus(FocusState::Programmatic);
         }
+        if ((deviceType == PointerDeviceType::Touch || deviceType == PointerDeviceType::Pen)
+            && app->NegotiatedMinor() >= 7)
+        {
+            root.CapturePointer(args.Pointer());
+            HandleTouchPointer(sender, args, L"down");
+            args.Handled(true);
+            return;
+        }
         if (pointerDown)
         {
             args.Handled(true);
@@ -361,6 +374,17 @@ void AndroidWindow::ConfigureEvents()
         args.Handled(true);
     });
     root.PointerMoved([this](IInspectable const& sender, PointerRoutedEventArgs const& args) {
+        const auto deviceType = args.Pointer().PointerDeviceType();
+        if ((deviceType == PointerDeviceType::Touch || deviceType == PointerDeviceType::Pen)
+            && app->NegotiatedMinor() >= 7)
+        {
+            if (!touchContacts.empty() && args.Pointer().IsInContact())
+            {
+                HandleTouchPointer(sender, args, L"move");
+                args.Handled(true);
+            }
+            return;
+        }
         if (pointerDown && args.Pointer().IsInContact())
         {
             SendPointer(sender, args, L"move");
@@ -368,6 +392,18 @@ void AndroidWindow::ConfigureEvents()
         }
     });
     root.PointerReleased([this](IInspectable const& sender, PointerRoutedEventArgs const& args) {
+        const auto deviceType = args.Pointer().PointerDeviceType();
+        if ((deviceType == PointerDeviceType::Touch || deviceType == PointerDeviceType::Pen)
+            && app->NegotiatedMinor() >= 7)
+        {
+            if (!touchContacts.empty())
+            {
+                HandleTouchPointer(sender, args, L"up");
+            }
+            root.ReleasePointerCapture(args.Pointer());
+            args.Handled(true);
+            return;
+        }
         if (pointerDown)
         {
             SendPointer(sender, args, L"up");
@@ -377,6 +413,15 @@ void AndroidWindow::ConfigureEvents()
         args.Handled(true);
     });
     root.PointerCanceled([this](IInspectable const& sender, PointerRoutedEventArgs const& args) {
+        const auto deviceType = args.Pointer().PointerDeviceType();
+        if ((deviceType == PointerDeviceType::Touch || deviceType == PointerDeviceType::Pen)
+            && app->NegotiatedMinor() >= 7)
+        {
+            CancelActiveTouches();
+            root.ReleasePointerCapture(args.Pointer());
+            args.Handled(true);
+            return;
+        }
         if (pointerDown)
         {
             SendPointer(sender, args, L"cancel");
@@ -384,6 +429,14 @@ void AndroidWindow::ConfigureEvents()
         }
         root.ReleasePointerCapture(args.Pointer());
         args.Handled(true);
+    });
+    root.PointerCaptureLost([this](IInspectable const&, PointerRoutedEventArgs const& args) {
+        const auto deviceType = args.Pointer().PointerDeviceType();
+        if ((deviceType == PointerDeviceType::Touch || deviceType == PointerDeviceType::Pen)
+            && !touchContacts.empty())
+        {
+            CancelActiveTouches();
+        }
     });
 }
 
@@ -471,6 +524,7 @@ void AndroidWindow::Restore()
 
 void AndroidWindow::Minimize()
 {
+    CancelActiveTouches();
     appWindow.SetPresenter(AppWindowPresenterKind::Overlapped);
     if (const auto presenter = appWindow.Presenter().try_as<OverlappedPresenter>())
     {
@@ -499,6 +553,7 @@ void AndroidWindow::FocusImeBox()
 
 void AndroidWindow::ResetInputState()
 {
+    CancelActiveTouches();
     pointerDown = false;
     pressedKeyCodes.clear();
 }
@@ -570,6 +625,222 @@ void AndroidWindow::SendPointer(
     payload.SetNamedValue(
         L"button", JsonValue::CreateNumberValue(point.Properties().IsLeftButtonPressed() ? 1 : 0));
     app->SendInput(*this, payload, phase == L"move");
+}
+
+void AndroidWindow::HandleTouchPointer(
+    IInspectable const&, PointerRoutedEventArgs const& args, hstring phase)
+{
+    if (!app->IsControlReady()
+        || !focused.load(std::memory_order_acquire)
+        || geometryTransition.load(std::memory_order_acquire)
+        || app->NegotiatedMinor() < 7)
+    {
+        return;
+    }
+
+    const auto point = args.GetCurrentPoint(root);
+    const auto props = point.Properties();
+    const auto deviceType = args.Pointer().PointerDeviceType();
+    const uint32_t winPointerId = args.Pointer().PointerId();
+
+    const double actualWidth = std::max(root.ActualWidth(), 1.0);
+    const double actualHeight = std::max(root.ActualHeight(), 1.0);
+    const uint32_t curW = width.load(std::memory_order_acquire);
+    const uint32_t curH = height.load(std::memory_order_acquire);
+    const double scaleX = static_cast<double>(curW) / actualWidth;
+    const double scaleY = static_cast<double>(curH) / actualHeight;
+    const double maxX = std::max(0.0, static_cast<double>(curW) - 1.0);
+    const double maxY = std::max(0.0, static_cast<double>(curH) - 1.0);
+    const double mappedX = std::clamp(point.Position().X * scaleX, 0.0, maxX);
+    const double mappedY = std::clamp(point.Position().Y * scaleY, 0.0, maxY);
+
+    const auto rect = props.ContactRect();
+    const float contactW = static_cast<float>(std::max(0.0, rect.Width * scaleX));
+    const float contactH = static_cast<float>(std::max(0.0, rect.Height * scaleY));
+    const float touchMajor = std::max(contactW, contactH);
+    const float touchMinor = std::min(contactW, contactH);
+
+    constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+    const float xTiltRad = props.XTilt() * kDegToRad;
+    const float yTiltRad = props.YTilt() * kDegToRad;
+    const float tiltRad = std::min(
+        1.57079632679f, std::hypot(xTiltRad, yTiltRad));
+    const float orientRad = (tiltRad > 1e-4f) ? std::atan2(xTiltRad, -yTiltRad) : 0.0f;
+
+    const bool isPen = (deviceType == PointerDeviceType::Pen);
+    const bool isEraser = isPen && props.IsEraser();
+    const uint8_t toolCode = isEraser ? 4u : (isPen ? 2u : 1u);
+    const std::wstring toolType = isEraser ? L"eraser" : (isPen ? L"stylus" : L"finger");
+    const float rawPressure = props.Pressure();
+    const float pressure =
+        (phase == L"up" || phase == L"cancel")
+            ? 0.0f
+            : (rawPressure > 0.0f ? std::clamp(rawPressure, 0.0f, 1.0f) : 1.0f);
+
+    auto findContact = [this, winPointerId]() -> size_t {
+        for (size_t i = 0; i < touchContacts.size(); ++i)
+        {
+            if (touchContacts[i].pointerId == winPointerId)
+            {
+                return i;
+            }
+        }
+        return touchContacts.size();
+    };
+
+    if (phase == L"down")
+    {
+        if (touchContacts.size() >= kMaxTouchPointers)
+        {
+            return;
+        }
+        size_t idx = findContact();
+        if (idx == touchContacts.size())
+        {
+            if (touchContacts.empty())
+            {
+                nextTouchAndroidId = 0;
+                activeTouchSource = isPen ? L"stylus" : L"touchscreen";
+            }
+            ActiveTouchContact c;
+            c.pointerId = winPointerId;
+            c.androidId = nextTouchAndroidId++;
+            c.toolCode = toolCode;
+            c.toolType = toolType;
+            c.x = mappedX;
+            c.y = mappedY;
+            c.pressure = pressure;
+            c.touchMajor = touchMajor;
+            c.touchMinor = touchMinor;
+            c.orientation = orientRad;
+            c.tilt = tiltRad;
+            touchContacts.push_back(std::move(c));
+            idx = touchContacts.size() - 1;
+        }
+        if (touchContacts.size() == 1)
+        {
+            SendTouchSnapshot(L"down", 0, false);
+        }
+        else
+        {
+            SendTouchSnapshot(L"pointer_down", static_cast<uint32_t>(idx), false);
+        }
+        return;
+    }
+
+    const size_t idx = findContact();
+    if (idx == touchContacts.size())
+    {
+        return;
+    }
+    auto& c = touchContacts[idx];
+    c.x = mappedX;
+    c.y = mappedY;
+    c.pressure = pressure;
+    c.touchMajor = touchMajor;
+    c.touchMinor = touchMinor;
+    c.orientation = orientRad;
+    c.tilt = tiltRad;
+    c.toolCode = toolCode;
+    c.toolType = toolType;
+
+    if (phase == L"move")
+    {
+        SendTouchSnapshot(L"move", 0, true);
+    }
+    else if (phase == L"up")
+    {
+        if (touchContacts.size() > 1)
+        {
+            SendTouchSnapshot(L"pointer_up", static_cast<uint32_t>(idx), false);
+            touchContacts.erase(touchContacts.begin() + static_cast<ptrdiff_t>(idx));
+        }
+        else
+        {
+            SendTouchSnapshot(L"up", 0, false);
+            touchContacts.clear();
+        }
+    }
+}
+
+void AndroidWindow::CancelActiveTouches()
+{
+    if (touchContacts.empty())
+    {
+        return;
+    }
+    if (app && app->IsControlReady() && focused.load(std::memory_order_acquire)
+        && !geometryTransition.load(std::memory_order_acquire) && app->NegotiatedMinor() >= 7)
+    {
+        for (auto& c : touchContacts)
+        {
+            c.pressure = 0.0f;
+        }
+        SendTouchSnapshot(L"cancel", 0, false);
+    }
+    touchContacts.clear();
+}
+
+void AndroidWindow::SendTouchSnapshot(hstring action, uint32_t actionIndex, bool coalescableMove)
+{
+    if (touchContacts.empty())
+    {
+        return;
+    }
+    const uint32_t ver = geometryVersion.load(std::memory_order_acquire);
+    const uint32_t meta = CurrentModifierMetaState();
+    if (action == L"move" && app->NegotiatedMinor() >= 7)
+    {
+        FastTouchMovePacket pkt{};
+        pkt.header.windowId = windowId;
+        pkt.header.geometryVersion = ver;
+        pkt.header.kind = kFastInputTouchMove;
+        pkt.header.source = (activeTouchSource == L"stylus") ? 1u : 0u;
+        pkt.header.pointerCount = static_cast<uint8_t>(
+            std::min<size_t>(touchContacts.size(), kMaxTouchPointers));
+        pkt.header.metaState = meta;
+        for (size_t i = 0; i < pkt.header.pointerCount; ++i)
+        {
+            const auto& c = touchContacts[i];
+            pkt.pointers[i].pointerId = c.androidId;
+            pkt.pointers[i].toolType = c.toolCode;
+            pkt.pointers[i].x = static_cast<float>(c.x);
+            pkt.pointers[i].y = static_cast<float>(c.y);
+            pkt.pointers[i].pressure = c.pressure;
+            pkt.pointers[i].touchMajor = c.touchMajor;
+            pkt.pointers[i].touchMinor = c.touchMinor;
+            pkt.pointers[i].tilt = c.tilt;
+        }
+        app->SendFastTouchMove(*this, pkt, coalescableMove);
+        return;
+    }
+
+    Windows::Data::Json::JsonArray arr;
+    for (const auto& c : touchContacts)
+    {
+        JsonObject p;
+        p.SetNamedValue(L"id", JsonValue::CreateNumberValue(c.androidId));
+        p.SetNamedValue(L"toolType", JsonValue::CreateStringValue(c.toolType));
+        p.SetNamedValue(L"x", JsonValue::CreateNumberValue(c.x));
+        p.SetNamedValue(L"y", JsonValue::CreateNumberValue(c.y));
+        p.SetNamedValue(L"pressure", JsonValue::CreateNumberValue(c.pressure));
+        p.SetNamedValue(L"touchMajor", JsonValue::CreateNumberValue(c.touchMajor));
+        p.SetNamedValue(L"touchMinor", JsonValue::CreateNumberValue(c.touchMinor));
+        p.SetNamedValue(L"orientation", JsonValue::CreateNumberValue(c.orientation));
+        p.SetNamedValue(L"tilt", JsonValue::CreateNumberValue(c.tilt));
+        arr.Append(p);
+    }
+
+    JsonObject payload;
+    payload.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(windowId));
+    payload.SetNamedValue(L"geometryVersion", JsonValue::CreateNumberValue(ver));
+    payload.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"touch"));
+    payload.SetNamedValue(L"action", JsonValue::CreateStringValue(action));
+    payload.SetNamedValue(L"actionIndex", JsonValue::CreateNumberValue(actionIndex));
+    payload.SetNamedValue(L"source", JsonValue::CreateStringValue(activeTouchSource));
+    payload.SetNamedValue(L"metaState", JsonValue::CreateNumberValue(meta));
+    payload.SetNamedValue(L"pointers", arr);
+    app->SendInput(*this, payload, coalescableMove);
 }
 
 void AndroidWindow::FlushImeBox()

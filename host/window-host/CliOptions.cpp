@@ -180,6 +180,10 @@ CliOptions ParseCliOptions(int argc, wchar_t** argv)
         {
             result.f1Acceptance = true;
         }
+        else if (option == L"--f4-acceptance")
+        {
+            result.f4Acceptance = true;
+        }
         else if (option == L"--static-app")
         {
             result.staticApp = true;
@@ -268,15 +272,21 @@ CliOptions ParseCliOptions(int argc, wchar_t** argv)
                 "--apk must name a regular file unless --skip-install is set");
         }
     }
-    if ((result.acceptance && result.c3Acceptance)
-        || (result.f1Acceptance && (result.acceptance || result.c3Acceptance)))
+    const int modeCount =
+        (result.acceptance ? 1 : 0) + (result.c3Acceptance ? 1 : 0)
+        + (result.f1Acceptance ? 1 : 0) + (result.f4Acceptance ? 1 : 0);
+    if (modeCount > 1)
     {
         throw std::invalid_argument(
-            "--acceptance, --c3-acceptance and --f1-acceptance are mutually exclusive");
+            "--acceptance, --c3-acceptance, --f1-acceptance and --f4-acceptance are mutually exclusive");
     }
-    if (result.c3Acceptance && result.secondActivity.empty())
+    if ((result.c3Acceptance || result.f4Acceptance) && result.secondActivity.empty())
     {
         result.secondActivity = ".LockedActivity";
+    }
+    if (result.f4Acceptance)
+    {
+        result.stringExtras["log_touch"] = "true";
     }
     if ((result.acceptance || result.f1Acceptance) && result.screenshotPath.empty())
     {
@@ -315,6 +325,7 @@ void PrintUsage()
         "  --acceptance               run C2 zero-copy single-window acceptance\n"
         "  --c3-acceptance            run C3 dual-window geometry/lifecycle acceptance\n"
         "  --f1-acceptance            run F1/F2 native 4K + wheel + Back + Chinese IME + LUID acceptance\n"
+        "  --f4-acceptance            run F4 multi-touch + stylus pen + dual-window isolation acceptance\n"
         "  --stress-cycles N          run E1 multi-window resize/open/close VRAM leak stress\n"
         "  --static-app               skip frame-rate gate for static apps\n"
         "  --screenshot PATH          save one presented D3D11 backbuffer frame as PNG\n"

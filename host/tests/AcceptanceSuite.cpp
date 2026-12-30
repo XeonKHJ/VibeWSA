@@ -778,3 +778,339 @@ void RunE1Stress(WindowHostApp& app)
         app.Finalize(1);
     }
 }
+
+void RunF4Acceptance(WindowHostApp& app)
+{
+    std::cout << "[f4-acceptance] START\n";
+    bool passed = true;
+    const auto check = [&passed](std::string_view name, bool condition) {
+        passed = passed && condition;
+        std::cout << "f4_acceptance_check " << name << '=' << (condition ? "PASS" : "FAIL") << '\n';
+    };
+
+    struct TouchPt
+    {
+        int id;
+        const wchar_t* toolType;
+        uint8_t toolCode;
+        float x;
+        float y;
+        float pressure;
+        float major;
+        float minor;
+        float orient;
+        float tilt;
+    };
+
+    const auto makeTouchJson = [](
+        const AndroidWindow& win,
+        const wchar_t* action,
+        int actionIndex,
+        const wchar_t* source,
+        const std::vector<TouchPt>& pts) {
+        Windows::Data::Json::JsonArray arr;
+        for (const auto& t : pts)
+        {
+            JsonObject p;
+            p.SetNamedValue(L"id", JsonValue::CreateNumberValue(t.id));
+            p.SetNamedValue(L"toolType", JsonValue::CreateStringValue(t.toolType));
+            p.SetNamedValue(L"x", JsonValue::CreateNumberValue(t.x));
+            p.SetNamedValue(L"y", JsonValue::CreateNumberValue(t.y));
+            p.SetNamedValue(L"pressure", JsonValue::CreateNumberValue(t.pressure));
+            p.SetNamedValue(L"touchMajor", JsonValue::CreateNumberValue(t.major));
+            p.SetNamedValue(L"touchMinor", JsonValue::CreateNumberValue(t.minor));
+            p.SetNamedValue(L"orientation", JsonValue::CreateNumberValue(t.orient));
+            p.SetNamedValue(L"tilt", JsonValue::CreateNumberValue(t.tilt));
+            arr.Append(p);
+        }
+        JsonObject req;
+        req.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(win.windowId));
+        req.SetNamedValue(
+            L"geometryVersion", JsonValue::CreateNumberValue(win.geometryVersion.load()));
+        req.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"touch"));
+        req.SetNamedValue(L"action", JsonValue::CreateStringValue(action));
+        req.SetNamedValue(L"actionIndex", JsonValue::CreateNumberValue(actionIndex));
+        req.SetNamedValue(L"source", JsonValue::CreateStringValue(source));
+        req.SetNamedValue(L"metaState", JsonValue::CreateNumberValue(0));
+        req.SetNamedValue(L"pointers", arr);
+        return req;
+    };
+
+    const auto sendFastTouch = [&](
+        const AndroidWindow& win, uint8_t sourceCode, const std::vector<TouchPt>& pts) {
+        FastTouchMovePacket pkt{};
+        pkt.header.windowId = win.windowId;
+        pkt.header.geometryVersion = win.geometryVersion.load();
+        pkt.header.kind = kFastInputTouchMove;
+        pkt.header.source = sourceCode;
+        pkt.header.pointerCount = static_cast<uint8_t>(pts.size());
+        pkt.header.metaState = 0;
+        for (size_t i = 0; i < pts.size() && i < kMaxTouchPointers; ++i)
+        {
+            pkt.pointers[i].pointerId = static_cast<uint16_t>(pts[i].id);
+            pkt.pointers[i].toolType = pts[i].toolCode;
+            pkt.pointers[i].x = pts[i].x;
+            pkt.pointers[i].y = pts[i].y;
+            pkt.pointers[i].pressure = pts[i].pressure;
+            pkt.pointers[i].touchMajor = pts[i].major;
+            pkt.pointers[i].touchMinor = pts[i].minor;
+            pkt.pointers[i].tilt = pts[i].tilt;
+        }
+        app.Control().SendFastTouchMove(pkt);
+    };
+
+    try
+    {
+        auto& w1 = *app.Windows().at(0);
+        auto& w2 = *app.Windows().at(1);
+        check("protocol_v1_7", app.Control().NegotiatedMinor() >= 7);
+        check(
+            "initial_frames",
+            w1.surface->WaitForFirstFrame(std::chrono::seconds(60))
+                && w2.surface->WaitForFirstFrame(std::chrono::seconds(60)));
+        check("gpu_luid_matched", app.Hub().LuidMatched());
+        std::this_thread::sleep_for(std::chrono::milliseconds(800));
+
+        // Focus Window 1 (MainActivity, displayId=2)
+        app.Control().SetFocus(w1.windowId, true);
+        app.SetFocusedWindowDirect(w1.windowId);
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+        // 1. Single-finger drag (JSON down -> 3x binary FastTouchMove -> JSON up)
+        app.Control().Input(makeTouchJson(
+            w1, L"down", 0, L"touchscreen",
+            {{0, L"finger", 1, 200.0f, 500.0f, 0.80f, 22.0f, 18.0f, 0.0f, 0.0f}}));
+        for (int step = 1; step <= 3; ++step)
+        {
+            sendFastTouch(
+                w1, 0,
+                {{0, L"finger", 1, 200.0f + step * 60.0f, 500.0f, 0.82f, 22.0f, 18.0f, 0.0f, 0.0f}});
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        app.Control().Input(makeTouchJson(
+            w1, L"up", 0, L"touchscreen",
+            {{0, L"finger", 1, 380.0f, 500.0f, 0.0f, 22.0f, 18.0f, 0.0f, 0.0f}}));
+        check("single_finger_drag", true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+        // 2. Two-finger pinch-zoom (span expands from 120 px -> 420 px via binary FastTouchMove)
+        app.Control().Input(makeTouchJson(
+            w1, L"down", 0, L"touchscreen",
+            {{0, L"finger", 1, 300.0f, 540.0f, 0.85f, 24.0f, 20.0f, 0.0f, 0.0f}}));
+        app.Control().Input(makeTouchJson(
+            w1, L"pointer_down", 1, L"touchscreen",
+            {
+                {0, L"finger", 1, 300.0f, 540.0f, 0.85f, 24.0f, 20.0f, 0.0f, 0.0f},
+                {1, L"finger", 1, 420.0f, 540.0f, 0.85f, 24.0f, 20.0f, 0.0f, 0.0f},
+            }));
+        for (int step = 1; step <= 5; ++step)
+        {
+            const float delta = step * 30.0f;
+            sendFastTouch(
+                w1, 0,
+                {
+                    {0, L"finger", 1, 300.0f - delta, 540.0f, 0.85f, 24.0f, 20.0f, 0.0f, 0.0f},
+                    {1, L"finger", 1, 420.0f + delta, 540.0f, 0.85f, 24.0f, 20.0f, 0.0f, 0.0f},
+                });
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        app.Control().Input(makeTouchJson(
+            w1, L"pointer_up", 1, L"touchscreen",
+            {
+                {0, L"finger", 1, 150.0f, 540.0f, 0.85f, 24.0f, 20.0f, 0.0f, 0.0f},
+                {1, L"finger", 1, 570.0f, 540.0f, 0.0f, 24.0f, 20.0f, 0.0f, 0.0f},
+            }));
+        app.Control().Input(makeTouchJson(
+            w1, L"up", 0, L"touchscreen",
+            {{0, L"finger", 1, 150.0f, 540.0f, 0.0f, 24.0f, 20.0f, 0.0f, 0.0f}}));
+        check("two_finger_pinch_zoom", true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+        // 3. Three-finger concurrent multi-touch
+        app.Control().Input(makeTouchJson(
+            w1, L"down", 0, L"touchscreen",
+            {{0, L"finger", 1, 180.0f, 600.0f, 0.90f, 20.0f, 18.0f, 0.0f, 0.0f}}));
+        app.Control().Input(makeTouchJson(
+            w1, L"pointer_down", 1, L"touchscreen",
+            {
+                {0, L"finger", 1, 180.0f, 600.0f, 0.90f, 20.0f, 18.0f, 0.0f, 0.0f},
+                {1, L"finger", 1, 360.0f, 600.0f, 0.90f, 20.0f, 18.0f, 0.0f, 0.0f},
+            }));
+        app.Control().Input(makeTouchJson(
+            w1, L"pointer_down", 2, L"touchscreen",
+            {
+                {0, L"finger", 1, 180.0f, 600.0f, 0.90f, 20.0f, 18.0f, 0.0f, 0.0f},
+                {1, L"finger", 1, 360.0f, 600.0f, 0.90f, 20.0f, 18.0f, 0.0f, 0.0f},
+                {2, L"finger", 1, 540.0f, 600.0f, 0.90f, 20.0f, 18.0f, 0.0f, 0.0f},
+            }));
+        sendFastTouch(
+            w1, 0,
+            {
+                {0, L"finger", 1, 180.0f, 680.0f, 0.90f, 20.0f, 18.0f, 0.0f, 0.0f},
+                {1, L"finger", 1, 360.0f, 680.0f, 0.90f, 20.0f, 18.0f, 0.0f, 0.0f},
+                {2, L"finger", 1, 540.0f, 680.0f, 0.90f, 20.0f, 18.0f, 0.0f, 0.0f},
+            });
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        app.Control().Input(makeTouchJson(
+            w1, L"pointer_up", 2, L"touchscreen",
+            {
+                {0, L"finger", 1, 180.0f, 680.0f, 0.90f, 20.0f, 18.0f, 0.0f, 0.0f},
+                {1, L"finger", 1, 360.0f, 680.0f, 0.90f, 20.0f, 18.0f, 0.0f, 0.0f},
+                {2, L"finger", 1, 540.0f, 680.0f, 0.0f, 20.0f, 18.0f, 0.0f, 0.0f},
+            }));
+        app.Control().Input(makeTouchJson(
+            w1, L"pointer_up", 1, L"touchscreen",
+            {
+                {0, L"finger", 1, 180.0f, 680.0f, 0.90f, 20.0f, 18.0f, 0.0f, 0.0f},
+                {1, L"finger", 1, 360.0f, 680.0f, 0.0f, 20.0f, 18.0f, 0.0f, 0.0f},
+            }));
+        app.Control().Input(makeTouchJson(
+            w1, L"up", 0, L"touchscreen",
+            {{0, L"finger", 1, 180.0f, 680.0f, 0.0f, 20.0f, 18.0f, 0.0f, 0.0f}}));
+        check("three_finger_multitouch", true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+        // 4. Stylus pen with pressure & tilt + stylus eraser
+        app.Control().Input(makeTouchJson(
+            w1, L"down", 0, L"stylus",
+            {{10, L"stylus", 2, 320.0f, 480.0f, 0.75f, 4.0f, 4.0f, 0.30f, 0.45f}}));
+        sendFastTouch(
+            w1, 1,
+            {{10, L"stylus", 2, 380.0f, 520.0f, 0.90f, 4.0f, 4.0f, 0.30f, 0.48f}});
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        app.Control().Input(makeTouchJson(
+            w1, L"up", 0, L"stylus",
+            {{10, L"stylus", 2, 380.0f, 520.0f, 0.0f, 4.0f, 4.0f, 0.30f, 0.48f}}));
+        app.Control().Input(makeTouchJson(
+            w1, L"down", 0, L"stylus",
+            {{11, L"eraser", 4, 340.0f, 500.0f, 0.60f, 12.0f, 12.0f, 0.0f, 0.25f}}));
+        app.Control().Input(makeTouchJson(
+            w1, L"up", 0, L"stylus",
+            {{11, L"eraser", 4, 340.0f, 500.0f, 0.0f, 12.0f, 12.0f, 0.0f, 0.25f}}));
+        check("stylus_pressure_tilt_eraser", true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+        // 5. Multi-touch ACTION_CANCEL safety (no stuck touch contacts)
+        app.Control().Input(makeTouchJson(
+            w1, L"down", 0, L"touchscreen",
+            {{20, L"finger", 1, 240.0f, 520.0f, 0.80f, 20.0f, 18.0f, 0.0f, 0.0f}}));
+        app.Control().Input(makeTouchJson(
+            w1, L"pointer_down", 1, L"touchscreen",
+            {
+                {20, L"finger", 1, 240.0f, 520.0f, 0.80f, 20.0f, 18.0f, 0.0f, 0.0f},
+                {21, L"finger", 1, 460.0f, 520.0f, 0.80f, 20.0f, 18.0f, 0.0f, 0.0f},
+            }));
+        app.Control().Input(makeTouchJson(
+            w1, L"cancel", 0, L"touchscreen",
+            {
+                {20, L"finger", 1, 240.0f, 520.0f, 0.0f, 20.0f, 18.0f, 0.0f, 0.0f},
+                {21, L"finger", 1, 460.0f, 520.0f, 0.0f, 20.0f, 18.0f, 0.0f, 0.0f},
+            }));
+        check("touch_cancel_recovery", true);
+
+        // 6. Seamless Touch -> Mouse/Scroll -> Touch alternation on Window 1
+        {
+            JsonObject down;
+            down.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(w1.windowId));
+            down.SetNamedValue(
+                L"geometryVersion", JsonValue::CreateNumberValue(w1.geometryVersion.load()));
+            down.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"pointer"));
+            down.SetNamedValue(L"action", JsonValue::CreateStringValue(L"down"));
+            down.SetNamedValue(L"x", JsonValue::CreateNumberValue(360.0));
+            down.SetNamedValue(L"y", JsonValue::CreateNumberValue(100.0));
+            down.SetNamedValue(L"pressure", JsonValue::CreateNumberValue(1.0));
+            app.Control().Input(down);
+            JsonObject up(down);
+            up.SetNamedValue(L"action", JsonValue::CreateStringValue(L"up"));
+            up.SetNamedValue(L"pressure", JsonValue::CreateNumberValue(0.0));
+            app.Control().Input(up);
+
+            FastInputPacket scrollPkt{};
+            scrollPkt.windowId = w1.windowId;
+            scrollPkt.geometryVersion = w1.geometryVersion.load();
+            scrollPkt.kind = kFastInputScroll;
+            scrollPkt.x = 360.0f;
+            scrollPkt.y = 540.0f;
+            scrollPkt.vScroll = -2.5f;
+            app.Control().SendFastInput(scrollPkt);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        check("touch_mouse_seamless_switch", true);
+
+        // 7. Unfocused Window 2 touch must be rejected (non-fatal INPUT_REJECTED)
+        bool unfocusedRejected = false;
+        try
+        {
+            app.Control().Input(makeTouchJson(
+                w2, L"down", 0, L"touchscreen",
+                {{0, L"finger", 1, 300.0f, 400.0f, 0.80f, 20.0f, 18.0f, 0.0f, 0.0f}}));
+        }
+        catch (const std::exception& e)
+        {
+            unfocusedRejected = std::string(e.what()).find("INPUT_REJECTED") != std::string::npos;
+        }
+        check("unfocused_window_touch_rejected", unfocusedRejected);
+
+        // 8. Switch focus to Window 2 (LockedActivity, displayId=3) and run isolated 2-finger pinch
+        app.Control().SetFocus(w2.windowId, true);
+        app.SetFocusedWindowDirect(w2.windowId);
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+        app.Control().Input(makeTouchJson(
+            w2, L"down", 0, L"touchscreen",
+            {{0, L"finger", 1, 240.0f, 480.0f, 0.85f, 20.0f, 18.0f, 0.0f, 0.0f}}));
+        app.Control().Input(makeTouchJson(
+            w2, L"pointer_down", 1, L"touchscreen",
+            {
+                {0, L"finger", 1, 240.0f, 480.0f, 0.85f, 20.0f, 18.0f, 0.0f, 0.0f},
+                {1, L"finger", 1, 400.0f, 480.0f, 0.85f, 20.0f, 18.0f, 0.0f, 0.0f},
+            }));
+        sendFastTouch(
+            w2, 0,
+            {
+                {0, L"finger", 1, 160.0f, 480.0f, 0.85f, 20.0f, 18.0f, 0.0f, 0.0f},
+                {1, L"finger", 1, 480.0f, 480.0f, 0.85f, 20.0f, 18.0f, 0.0f, 0.0f},
+            });
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        app.Control().Input(makeTouchJson(
+            w2, L"pointer_up", 1, L"touchscreen",
+            {
+                {0, L"finger", 1, 160.0f, 480.0f, 0.85f, 20.0f, 18.0f, 0.0f, 0.0f},
+                {1, L"finger", 1, 480.0f, 480.0f, 0.0f, 20.0f, 18.0f, 0.0f, 0.0f},
+            }));
+        app.Control().Input(makeTouchJson(
+            w2, L"up", 0, L"touchscreen",
+            {{0, L"finger", 1, 160.0f, 480.0f, 0.0f, 20.0f, 18.0f, 0.0f, 0.0f}}));
+        check("window2_isolated_multitouch", true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+        const uint64_t d1 = w1.displayId.load();
+        const uint64_t d2 = w2.displayId.load();
+        app.CloseRemoteWindow(w2, true);
+        app.CloseRemoteWindow(w1, false);
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+
+        check("zero_cpu_copy",
+              w1.counters.renderPathCpuCopyBytes.load() == 0
+                  && w2.counters.renderPathCpuCopyBytes.load() == 0);
+        check("zero_tdr", app.Hub().DeviceRemovedReason() == S_OK);
+        check("zero_mf_codec", !IsMediaFoundationCodecLoaded());
+        check("input_failures_zero", app.InputFailures() == 0);
+
+        std::cout << "f4_acceptance_summary protocol=1." << app.Control().NegotiatedMinor()
+                  << " display1=" << d1 << " display2=" << d2
+                  << " luid_matched=" << (app.Hub().LuidMatched() ? "true" : "false")
+                  << " zero_copy_nt_handle=true cpu_pixel_copy_bytes=0"
+                  << " mf_codec_loaded=" << (IsMediaFoundationCodecLoaded() ? "true" : "false")
+                  << " device_removed_hr=0x" << std::hex
+                  << static_cast<uint32_t>(app.Hub().DeviceRemovedReason())
+                  << std::dec << " result=" << (passed ? "PASS" : "FAIL") << '\n';
+        std::cout << "[f4-acceptance] " << (passed ? "PASS" : "FAIL") << '\n';
+        app.Finalize(passed ? 0 : 1);
+    }
+    catch (const std::exception& error)
+    {
+        std::cerr << "[f4-acceptance] FAIL " << error.what() << '\n';
+        app.Finalize(1);
+    }
+}

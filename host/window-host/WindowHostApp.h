@@ -57,6 +57,8 @@ struct WindowHostApp
         const winrt::Windows::Data::Json::JsonObject& payload,
         bool coalescableMove = false);
     void SendFastInput(AndroidWindow& win, const FastInputPacket& packet, bool coalescableMove = false);
+    void SendFastTouchMove(
+        AndroidWindow& win, const FastTouchMovePacket& packet, bool coalescableMove = false);
     void RunOnUi(std::function<void()> action);
     void ReportError(AndroidWindow* win, const std::string& message);
     void Finalize(int exitCode);
@@ -109,7 +111,7 @@ private:
     std::unique_ptr<GeometryTxEngine> m_geometryTx;
     std::unique_ptr<DaemonRpcClient> m_daemonClient;
     std::unique_ptr<DaemonRpcServer> m_uiRpcServer;
-    std::atomic<uint32_t> m_daemonMinor{6};
+    std::atomic<uint32_t> m_daemonMinor{7};
     std::atomic<bool> m_launcherOpen{false};
     winrt::Microsoft::UI::Xaml::Window m_launcherWindow{nullptr};
     mutable std::mutex m_windowsMutex;

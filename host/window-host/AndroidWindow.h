@@ -29,10 +29,25 @@ struct WindowConfig
     std::wstring title;
 };
 
+struct ActiveTouchContact
+{
+    uint32_t pointerId{};
+    uint16_t androidId{};
+    uint8_t toolCode{1};  // 1=finger, 2=stylus, 3=mouse, 4=eraser
+    std::wstring toolType{L"finger"};
+    double x{};
+    double y{};
+    float pressure{1.0f};
+    float touchMajor{};
+    float touchMinor{};
+    float orientation{};
+    float tilt{};
+};
+
 /**
  * Owns ONE native WinUI 3 top-level window presenting one Android hardware display via
  * ZeroCopyWindowSurface, with independent PMv2 DPI, debounced resize, keyboard/pointer/wheel,
- * Back key, and Windows TSF IME handling.
+ * native multi-touch/stylus pen (Protocol v1.7), Back key, and Windows TSF IME handling.
  */
 struct AndroidWindow : std::enable_shared_from_this<AndroidWindow>
 {
@@ -55,6 +70,9 @@ struct AndroidWindow : std::enable_shared_from_this<AndroidWindow>
     bool imeComposing{};
     bool clearingImeBox{};
     bool pointerDown{};
+    std::vector<ActiveTouchContact> touchContacts;
+    std::wstring activeTouchSource{L"touchscreen"};
+    uint16_t nextTouchAndroidId{};
     std::unordered_map<uint32_t, uint32_t> pressedKeyCodes;
 
     PerformanceCounters counters;
@@ -102,6 +120,12 @@ struct AndroidWindow : std::enable_shared_from_this<AndroidWindow>
         winrt::Windows::Foundation::IInspectable const& sender,
         winrt::Microsoft::UI::Xaml::Input::PointerRoutedEventArgs const& args,
         winrt::hstring phase);
+    void HandleTouchPointer(
+        winrt::Windows::Foundation::IInspectable const& sender,
+        winrt::Microsoft::UI::Xaml::Input::PointerRoutedEventArgs const& args,
+        winrt::hstring phase);
+    void CancelActiveTouches();
+    void SendTouchSnapshot(winrt::hstring action, uint32_t actionIndex, bool coalescableMove);
     void SendScroll(
         winrt::Windows::Foundation::IInspectable const& sender,
         winrt::Microsoft::UI::Xaml::Input::PointerRoutedEventArgs const& args);

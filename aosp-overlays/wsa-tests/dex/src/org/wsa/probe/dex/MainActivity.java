@@ -57,6 +57,7 @@ public class MainActivity extends Activity {
     private boolean networkExpected;
     private Boolean networkPassed;
     private boolean keepOpenOnBack;
+    private boolean logTouch;
     private final Runnable animate =
             new Runnable() {
                 @Override
@@ -183,6 +184,8 @@ public class MainActivity extends Activity {
         }
         keepOpenOnBack =
                 "true".equalsIgnoreCase(getIntent().getStringExtra("keep_open_on_back"));
+        logTouch =
+                "true".equalsIgnoreCase(getIntent().getStringExtra("log_touch"));
         if (keepOpenOnBack) {
             getOnBackInvokedDispatcher()
                     .registerOnBackInvokedCallback(
@@ -194,6 +197,49 @@ public class MainActivity extends Activity {
                                                     + getDisplay().getDisplayId()));
         }
         updateReleaseMarker();
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent event) {
+        if (logTouch && event != null) {
+            int count = event.getPointerCount();
+            int actionIdx = event.getActionIndex();
+            int tool0 = count > 0 ? event.getToolType(0) : MotionEvent.TOOL_TYPE_UNKNOWN;
+            float pressure0 = count > 0 ? event.getPressure(0) : 0f;
+            float tilt0 = count > 0 ? event.getAxisValue(MotionEvent.AXIS_TILT, 0) : 0f;
+            float major0 = count > 0 ? event.getTouchMajor(0) : 0f;
+            float span = 0f;
+            if (count >= 2) {
+                float dx = event.getX(1) - event.getX(0);
+                float dy = event.getY(1) - event.getY(0);
+                span = (float) Math.hypot(dx, dy);
+            }
+            Log.i(
+                    TAG,
+                    "F4_TOUCH activity="
+                            + getClass().getSimpleName()
+                            + " displayId="
+                            + getDisplay().getDisplayId()
+                            + " action="
+                            + MotionEvent.actionToString(event.getActionMasked())
+                            + " actionIndex="
+                            + actionIdx
+                            + " count="
+                            + count
+                            + " source=0x"
+                            + Integer.toHexString(event.getSource())
+                            + " tool0="
+                            + tool0
+                            + " pressure0="
+                            + String.format(java.util.Locale.US, "%.2f", pressure0)
+                            + " tilt0="
+                            + String.format(java.util.Locale.US, "%.2f", tilt0)
+                            + " major0="
+                            + String.format(java.util.Locale.US, "%.1f", major0)
+                            + " span="
+                            + String.format(java.util.Locale.US, "%.1f", span));
+        }
+        return super.dispatchTouchEvent(event);
     }
 
     @Override

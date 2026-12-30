@@ -804,7 +804,8 @@ void WindowHostApp::StartSession()
         try
         {
             m_displayCtrl->WaitReady(std::chrono::seconds(m_options.connectWaitSeconds));
-            const uint32_t requiredMinor = m_options.f1Acceptance ? 5u : 4u;
+            const uint32_t requiredMinor =
+                m_options.f4Acceptance ? 7u : (m_options.f1Acceptance ? 5u : 4u);
             auto control = ControlClient::ConnectAndHelloWithRetry(
                 m_options.controlPipePath,
                 std::chrono::seconds(m_options.connectWaitSeconds),
@@ -864,6 +865,10 @@ void WindowHostApp::StartSession()
             else if (m_options.f1Acceptance)
             {
                 RunF1Acceptance(*this);
+            }
+            else if (m_options.f4Acceptance)
+            {
+                RunF4Acceptance(*this);
             }
             else if (m_options.acceptance)
             {
@@ -1339,6 +1344,66 @@ void WindowHostApp::SendFastInput(
         {
             m_inputFailures.fetch_add(1, std::memory_order_relaxed);
             ReportError(&win, std::string("SendFastInput failed: ") + e.what());
+        }
+    }, win.windowId, coalescableMove);
+}
+
+void WindowHostApp::SendFastTouchMove(
+    AndroidWindow& win, const FastTouchMovePacket& packet, bool coalescableMove)
+{
+    QueueControl([this, &win, pkt = packet]() mutable {
+        if (!win.remoteOpen.load(std::memory_order_acquire)
+            || win.geometryTransition.load(std::memory_order_acquire))
+        {
+            return;
+        }
+        const uint32_t currentVer = win.geometryVersion.load(std::memory_order_acquire);
+        if (pkt.header.geometryVersion != currentVer)
+        {
+            return;
+        }
+        try
+        {
+            if (m_options.IsDaemonAttached())
+            {
+                JsonObject req;
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"win_fast_touch_move"));
+                req.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(pkt.header.windowId));
+                req.SetNamedValue(
+                    L"geometryVersion", JsonValue::CreateNumberValue(pkt.header.geometryVersion));
+                req.SetNamedValue(L"source", JsonValue::CreateNumberValue(pkt.header.source));
+                req.SetNamedValue(L"metaState", JsonValue::CreateNumberValue(pkt.header.metaState));
+                Windows::Data::Json::JsonArray arr;
+                for (uint8_t i = 0; i < pkt.header.pointerCount && i < kMaxTouchPointers; ++i)
+                {
+                    JsonObject p;
+                    p.SetNamedValue(L"id", JsonValue::CreateNumberValue(pkt.pointers[i].pointerId));
+                    p.SetNamedValue(
+                        L"toolType", JsonValue::CreateNumberValue(pkt.pointers[i].toolType));
+                    p.SetNamedValue(L"x", JsonValue::CreateNumberValue(pkt.pointers[i].x));
+                    p.SetNamedValue(L"y", JsonValue::CreateNumberValue(pkt.pointers[i].y));
+                    p.SetNamedValue(
+                        L"pressure", JsonValue::CreateNumberValue(pkt.pointers[i].pressure));
+                    p.SetNamedValue(
+                        L"touchMajor", JsonValue::CreateNumberValue(pkt.pointers[i].touchMajor));
+                    p.SetNamedValue(
+                        L"touchMinor", JsonValue::CreateNumberValue(pkt.pointers[i].touchMinor));
+                    p.SetNamedValue(L"tilt", JsonValue::CreateNumberValue(pkt.pointers[i].tilt));
+                    arr.Append(p);
+                }
+                req.SetNamedValue(L"pointers", arr);
+                m_daemonClient->Call(req, std::chrono::seconds(5));
+            }
+            else if (m_control)
+            {
+                m_control->SendFastTouchMove(pkt);
+            }
+            m_fastInputsSent.fetch_add(1, std::memory_order_relaxed);
+        }
+        catch (const std::exception& e)
+        {
+            m_inputFailures.fetch_add(1, std::memory_order_relaxed);
+            ReportError(&win, std::string("SendFastTouchMove failed: ") + e.what());
         }
     }, win.windowId, coalescableMove);
 }

@@ -8,10 +8,11 @@ public static class BridgeProtocol
     public const uint Magic = 0x42415357;
     public const int HeaderSize = 16;
     public const int Major = 1;
-    public const int Minor = 6;
+    public const int Minor = 7;
     public const int MaxJson = 64 * 1024;
     public const int MaxData = 1024 * 1024;
     public const int FastInputSize = 32;
+    public const int FastInputMaxSize = 296;
 
     public const ushort Hello = 0x0001;
     public const ushort Ping = 0x0002;
