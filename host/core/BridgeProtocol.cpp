@@ -66,6 +66,16 @@ uint32_t ReadUInt32(std::span<const uint8_t> source)
     return value;
 }
 
+uint64_t ReadUInt64(std::span<const uint8_t> source)
+{
+    uint64_t value = 0;
+    for (size_t index = 0; index < sizeof(value); ++index)
+    {
+        value |= static_cast<uint64_t>(source[index]) << (index * 8);
+    }
+    return value;
+}
+
 std::vector<uint8_t> DigestFile(const std::filesystem::path& path)
 {
     BCRYPT_ALG_HANDLE algorithm{};
@@ -403,7 +413,7 @@ std::unique_ptr<ControlClient> ControlClient::ConnectAndHelloWithRetry(
 
 std::string ControlClient::Hello(uint32_t requiredMinor, std::string_view clientName)
 {
-    const uint32_t advertisedMinor = std::max(requiredMinor, 8u);
+    const uint32_t advertisedMinor = std::max(requiredMinor, 9u);
     JsonObject payload;
     payload.SetNamedValue(L"major", JsonValue::CreateNumberValue(1));
     payload.SetNamedValue(L"minor", JsonValue::CreateNumberValue(advertisedMinor));
@@ -611,6 +621,283 @@ void ControlClient::SendFastTouchMove(const FastTouchMovePacket& packet)
 JsonObject ControlClient::SetNetworkConfig(const JsonObject& payload)
 {
     return Request(kSetNetworkConfig, payload);
+}
+
+JsonObject ControlClient::GetClipboard(uint64_t knownSeq)
+{
+    JsonObject payload;
+    payload.SetNamedValue(L"knownSeq", JsonValue::CreateNumberValue(static_cast<double>(knownSeq)));
+    return Request(kGetClipboard, payload, std::chrono::seconds(10));
+}
+
+JsonObject ControlClient::SetClipboard(std::wstring_view text)
+{
+    JsonObject payload;
+    payload.SetNamedValue(L"text", JsonValue::CreateStringValue(winrt::hstring(text)));
+    return Request(kSetClipboard, payload, std::chrono::seconds(10));
+}
+
+JsonObject ControlClient::SharedList(std::string_view afterPath)
+{
+    JsonObject payload;
+    if (!afterPath.empty())
+    {
+        payload.SetNamedValue(
+            L"afterPath", JsonValue::CreateStringValue(winrt::to_hstring(afterPath)));
+    }
+    return Request(kSharedList, payload, std::chrono::seconds(30));
+}
+
+JsonObject ControlClient::SharedPutDir(std::string_view relPath, uint64_t mtimeMs)
+{
+    JsonObject payload;
+    payload.SetNamedValue(L"path", JsonValue::CreateStringValue(winrt::to_hstring(relPath)));
+    payload.SetNamedValue(L"isDir", JsonValue::CreateBooleanValue(true));
+    payload.SetNamedValue(L"mtimeMs", JsonValue::CreateNumberValue(static_cast<double>(mtimeMs)));
+    return Request(kSharedPutBegin, payload, std::chrono::seconds(20));
+}
+
+uint32_t ControlClient::SharedPutFileBegin(
+    std::string_view relPath,
+    uint64_t size,
+    uint64_t mtimeMs,
+    std::string_view sha256)
+{
+    if (size > kMaxSharedFileSize)
+    {
+        throw std::runtime_error("shared file exceeds 512 MiB cap");
+    }
+    std::lock_guard lock(m_requestMutex);
+    const uint32_t requestId = m_nextRequestId++;
+    JsonObject begin;
+    begin.SetNamedValue(L"path", JsonValue::CreateStringValue(winrt::to_hstring(relPath)));
+    begin.SetNamedValue(L"isDir", JsonValue::CreateBooleanValue(false));
+    begin.SetNamedValue(L"size", JsonValue::CreateNumberValue(static_cast<double>(size)));
+    begin.SetNamedValue(L"mtimeMs", JsonValue::CreateNumberValue(static_cast<double>(mtimeMs)));
+    begin.SetNamedValue(L"sha256", JsonValue::CreateStringValue(winrt::to_hstring(sha256)));
+
+    m_stream.SendFrame(kSharedPutBegin, requestId, Bytes(begin));
+    auto frame = m_stream.ReceiveFrame(std::chrono::seconds(30), kMaxJson);
+    if (frame.type == kError)
+    {
+        ThrowGuestError(frame);
+    }
+    if (frame.type != (kResponse | kSharedPutBegin) || frame.requestId != requestId)
+    {
+        throw std::runtime_error("SharedPutBegin response did not match request");
+    }
+    return requestId;
+}
+
+void ControlClient::SharedPutFileChunk(uint32_t requestId, std::span<const uint8_t> chunk)
+{
+    if (chunk.empty())
+    {
+        return;
+    }
+    if (chunk.size() > kMaxData)
+    {
+        throw std::runtime_error("SharedPutFileChunk exceeds kMaxData");
+    }
+    std::lock_guard lock(m_requestMutex);
+    m_stream.SendFrame(kSharedPutData, requestId, chunk);
+}
+
+JsonObject ControlClient::SharedPutFileCommit(uint32_t requestId)
+{
+    std::lock_guard lock(m_requestMutex);
+    m_stream.SendFrame(kSharedPutCommit, requestId, Bytes(JsonObject{}));
+    auto frame = m_stream.ReceiveFrame(std::chrono::seconds(120), kMaxJson);
+    if (frame.type == kError)
+    {
+        ThrowGuestError(frame);
+    }
+    if (frame.type != (kResponse | kSharedPutCommit) || frame.requestId != requestId)
+    {
+        throw std::runtime_error("SharedPutCommit response did not match request");
+    }
+    return Parse(frame.payload);
+}
+
+void ControlClient::SharedPutFileAbort(uint32_t requestId) noexcept
+{
+    try
+    {
+        std::lock_guard lock(m_requestMutex);
+        JsonObject abortReq;
+        abortReq.SetNamedValue(L"abort", JsonValue::CreateBooleanValue(true));
+        m_stream.SendFrame(kSharedPutCommit, requestId, Bytes(abortReq));
+        (void)m_stream.ReceiveFrame(std::chrono::seconds(10), kMaxJson);
+    }
+    catch (...)
+    {
+    }
+}
+
+JsonObject ControlClient::SharedPutFile(
+    std::string_view relPath,
+    const std::filesystem::path& hostFilePath,
+    uint64_t mtimeMs)
+{
+    const auto size = std::filesystem::file_size(hostFilePath);
+    if (size > kMaxSharedFileSize)
+    {
+        throw std::runtime_error("shared file exceeds 512 MiB cap");
+    }
+    const std::string sha = Sha256(hostFilePath);
+    const uint32_t requestId = SharedPutFileBegin(relPath, size, mtimeMs, sha);
+    try
+    {
+        if (size > 0)
+        {
+            std::ifstream input(hostFilePath, std::ios::binary);
+            if (!input)
+            {
+                throw std::runtime_error("cannot open host file for SharedPutFile");
+            }
+            constexpr size_t kStreamChunkBytes = 256 * 1024;
+            std::vector<uint8_t> chunk(kStreamChunkBytes);
+            uint64_t sent = 0;
+            while (input)
+            {
+                input.read(
+                    reinterpret_cast<char*>(chunk.data()),
+                    static_cast<std::streamsize>(chunk.size()));
+                const auto count = static_cast<size_t>(input.gcount());
+                if (count)
+                {
+                    SharedPutFileChunk(
+                        requestId, std::span<const uint8_t>(chunk.data(), count));
+                    sent += count;
+                }
+            }
+            if (sent != size)
+            {
+                throw std::runtime_error("host file size changed during SharedPutFile");
+            }
+        }
+        return SharedPutFileCommit(requestId);
+    }
+    catch (...)
+    {
+        SharedPutFileAbort(requestId);
+        throw;
+    }
+}
+
+std::vector<uint8_t> ControlClient::SharedGetChunk(
+    std::string_view relPath, uint64_t offset, uint32_t maxBytes)
+{
+    JsonObject req;
+    req.SetNamedValue(L"path", JsonValue::CreateStringValue(winrt::to_hstring(relPath)));
+    req.SetNamedValue(L"offset", JsonValue::CreateNumberValue(static_cast<double>(offset)));
+    req.SetNamedValue(L"maxBytes", JsonValue::CreateNumberValue(maxBytes));
+    return RequestBinary(kSharedGet, req, std::chrono::seconds(60));
+}
+
+void ControlClient::SharedGetFile(
+    std::string_view relPath,
+    const std::filesystem::path& destTempPath,
+    uint64_t* totalSizeOut,
+    uint64_t* guestMtimeMsOut)
+{
+    std::ofstream out(destTempPath, std::ios::binary | std::ios::trunc);
+    if (!out)
+    {
+        throw std::runtime_error("cannot create temp file for SharedGetFile");
+    }
+
+    uint64_t offset = 0;
+    uint64_t expectedTotal = 0;
+    uint64_t reportedMtime = 0;
+    constexpr uint32_t maxChunk = 256 * 1024;
+
+    for (;;)
+    {
+        const auto bin = SharedGetChunk(relPath, offset, maxChunk);
+        if (bin.size() < kSharedGetHeaderSize)
+        {
+            throw std::runtime_error("SharedGet response smaller than 20-byte header");
+        }
+        const uint32_t flags = ReadUInt32(std::span<const uint8_t>(bin.data(), 4));
+        const uint64_t totalSize = ReadUInt64(std::span<const uint8_t>(bin.data() + 4, 8));
+        const uint64_t mtimeMs = ReadUInt64(std::span<const uint8_t>(bin.data() + 12, 8));
+        if (totalSize > kMaxSharedFileSize)
+        {
+            throw std::runtime_error("guest shared file exceeds 512 MiB cap");
+        }
+        expectedTotal = totalSize;
+        reportedMtime = mtimeMs;
+
+        const size_t dataLen = bin.size() - kSharedGetHeaderSize;
+        if (dataLen > 0)
+        {
+            out.write(
+                reinterpret_cast<const char*>(bin.data() + kSharedGetHeaderSize),
+                static_cast<std::streamsize>(dataLen));
+            if (!out)
+            {
+                throw std::runtime_error("failed writing temp file during SharedGetFile");
+            }
+            offset += dataLen;
+        }
+        const bool eof = (flags & 1u) != 0 || offset >= totalSize || dataLen == 0;
+        if (eof)
+        {
+            break;
+        }
+    }
+    out.flush();
+    out.close();
+
+    if (totalSizeOut)
+    {
+        *totalSizeOut = expectedTotal;
+    }
+    if (guestMtimeMsOut)
+    {
+        *guestMtimeMsOut = reportedMtime;
+    }
+}
+
+JsonObject ControlClient::SharedDelete(std::string_view relPath)
+{
+    JsonObject payload;
+    payload.SetNamedValue(L"path", JsonValue::CreateStringValue(winrt::to_hstring(relPath)));
+    return Request(kSharedDelete, payload, std::chrono::seconds(20));
+}
+
+std::vector<uint8_t> ControlClient::RequestBinary(
+    uint16_t type, const JsonObject& payload, std::chrono::seconds timeout)
+{
+    std::lock_guard lock(m_requestMutex);
+    const auto requestId = m_nextRequestId++;
+    m_stream.SendFrame(type, requestId, Bytes(payload));
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;)
+    {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline)
+        {
+            throw BridgeTimeoutException("binary control request timed out");
+        }
+        auto frame = m_stream.ReceiveFrame(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now),
+            kMaxData);
+        if (frame.type == kError)
+        {
+            ThrowGuestError(frame);
+        }
+        if (frame.requestId != requestId)
+        {
+            continue;
+        }
+        if (frame.type != (kResponse | type))
+        {
+            throw std::runtime_error("binary control response type did not match request");
+        }
+        return frame.payload;
+    }
 }
 
 JsonObject ControlClient::Request(

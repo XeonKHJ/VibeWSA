@@ -1319,7 +1319,7 @@ void ZeroCopyHub::PipeLoop()
             m_pipePath.c_str(),
             PIPE_ACCESS_DUPLEX,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            1,
+            PIPE_UNLIMITED_INSTANCES,
             65536,
             65536,
             0,

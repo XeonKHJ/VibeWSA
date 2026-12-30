@@ -1,6 +1,6 @@
 package org.wsa.bridge;
 
-/** Wire constants of the host bridge protocol, version 1.8 (docs/protocol.md). */
+/** Wire constants of the host bridge protocol, version 1.9 (docs/protocol.md). */
 final class Protocol {
     static final int VSOCK_PORT = 0x5753;
     static final int PROXY_VSOCK_PORT = 0x5755; // 22357: scoped guest->host proxy tunnel
@@ -8,10 +8,11 @@ final class Protocol {
     static final int MAGIC = 0x42415357;
     static final int HEADER_SIZE = 16;
     static final int MAJOR = 1;
-    static final int MINOR = 8;
+    static final int MINOR = 9;
 
     static final int MAX_JSON = 64 * 1024;
     static final int MAX_DATA = 1024 * 1024;
+    static final int SHARED_GET_HEADER_SIZE = 20;
     static final int FAST_INPUT_SIZE = 32;
     static final int MAX_TOUCH_POINTERS = 10;
     static final int FAST_TOUCH_HEADER_SIZE = 16;
@@ -19,6 +20,7 @@ final class Protocol {
     static final int FAST_INPUT_MAX_SIZE =
             FAST_TOUCH_HEADER_SIZE + MAX_TOUCH_POINTERS * FAST_TOUCH_POINTER_SIZE;
     static final long MAX_APK_SIZE = 1L << 30;
+    static final long MAX_SHARED_FILE_SIZE = 512L * 1024L * 1024L;
     static final int MAX_CONNECTIONS = 4;
 
     static final int HELLO_TIMEOUT_MS = 10_000;
@@ -52,6 +54,14 @@ final class Protocol {
     static final int INPUT = 0x0024;
     static final int FAST_INPUT = 0x0025;
     static final int SET_NETWORK_CONFIG = 0x0026;
+    static final int GET_CLIPBOARD = 0x0040;
+    static final int SET_CLIPBOARD = 0x0041;
+    static final int SHARED_LIST = 0x0042;
+    static final int SHARED_PUT_BEGIN = 0x0043;
+    static final int SHARED_PUT_DATA = 0x0044;
+    static final int SHARED_PUT_COMMIT = 0x0045;
+    static final int SHARED_GET = 0x0046;
+    static final int SHARED_DELETE = 0x0047;
     static final int RESPONSE = 0x8000;
     static final int ERROR = 0xFFFF;
 
@@ -60,7 +70,7 @@ final class Protocol {
     static final int FAST_INPUT_TOUCH_MOVE = 3;
 
     static int maxPayload(int type) {
-        if (type == INSTALL_DATA) {
+        if (type == INSTALL_DATA || type == SHARED_PUT_DATA) {
             return MAX_DATA;
         }
         if (type == FAST_INPUT) {

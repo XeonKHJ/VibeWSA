@@ -68,6 +68,8 @@
     <ClCompile Include="VmSupervisor.cpp" />
     <ClCompile Include="MemoryGovernor.cpp" />
     <ClCompile Include="NetworkMonitor.cpp" />
+    <ClCompile Include="ClipboardSync.cpp" />
+    <ClCompile Include="SharedFolderSync.cpp" />
     <ClCompile Include="BridgeGateway.cpp" />
     <ClCompile Include="TrayIcon.cpp" />
     <ClCompile Include="main.cpp" />
@@ -81,6 +83,8 @@
     <ClInclude Include="VmSupervisor.h" />
     <ClInclude Include="MemoryGovernor.h" />
     <ClInclude Include="NetworkMonitor.h" />
+    <ClInclude Include="ClipboardSync.h" />
+    <ClInclude Include="SharedFolderSync.h" />
     <ClInclude Include="BridgeGateway.h" />
     <ClInclude Include="TrayIcon.h" />
     <ClInclude Include="..\core\TextUtil.h" />

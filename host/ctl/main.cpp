@@ -34,6 +34,12 @@ void PrintUsage()
         << "    --extra KEY=VALUE        launch Intent string extra (repeatable)\n"
         << "  launcher                   open native WinUI 3 Android App Launcher window\n"
         << "  close <windowId>           close Android window (VM stays alive)\n"
+        << "  screenshot <winId> <path>  capture live zero-copy GPU texture PNG of window\n"
+        << "  resize <winId> <W> <H> [--density DPI]  dynamically resize window & hardware scanout\n"
+        << "  tap <winId> <x> <y>        inject pointer tap into window (0 ADB)\n"
+        << "  text <winId> <utf8Text>    commit UTF-8 / Chinese IME text into window (0 ADB)\n"
+        << "  key <winId> <keyCode> [--ctrl] [--shift] [--alt]  inject key down+up into window\n"
+        << "  scroll <winId> <x> <y> <vScroll> [hScroll]  inject wheel scroll into window\n"
         << "  mem                        query virtio-balloon + host crosvm Working Set\n"
         << "  reclaim [--target-mb N] [--force]  inflate virtio-balloon + trim host Working Set\n"
         << "  deflate                    deflate virtio-balloon back to 0\n"
@@ -42,6 +48,9 @@ void PrintUsage()
         << "  net pulse [--down-ms N]    pulse VirtIO-Net carrier down->up to refresh guest route\n"
         << "  net set-dns <auto|ip[:port],...>  override or restore active-route DNS servers\n"
         << "  net set-proxy <auto|off|host:port> [--exclusions LIST]  configure scoped VSOCK proxy\n"
+        << "  clipboard status|get|sync         query or synchronize Windows <-> Android clipboard\n"
+        << "  clipboard set <text>              set plain-text clipboard on both Windows and Android\n"
+        << "  shared status|sync                query or synchronize scoped WindowsShared folder\n"
         << "  shutdown                   gracefully shut down Android VM and stop wsa-daemon\n";
 }
 }  // namespace
@@ -202,6 +211,115 @@ int wmain(int argc, wchar_t** argv)
             req.SetNamedValue(
                 L"windowId", JsonValue::CreateNumberValue(std::stoul(Narrow(argv[idx++]))));
         }
+        else if (cmd == "screenshot")
+        {
+            if (idx + 1 >= argc)
+            {
+                std::cerr << "screenshot requires <windowId> <pngPath>\n";
+                return 2;
+            }
+            req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"screenshot_window"));
+            req.SetNamedValue(
+                L"windowId", JsonValue::CreateNumberValue(std::stoul(Narrow(argv[idx++]))));
+            req.SetNamedValue(L"path", JsonValue::CreateStringValue(argv[idx++]));
+        }
+        else if (cmd == "resize")
+        {
+            if (idx + 2 >= argc)
+            {
+                std::cerr << "resize requires <windowId> <width> <height> [--density DPI]\n";
+                return 2;
+            }
+            req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"resize_window"));
+            req.SetNamedValue(
+                L"windowId", JsonValue::CreateNumberValue(std::stoul(Narrow(argv[idx++]))));
+            req.SetNamedValue(
+                L"width", JsonValue::CreateNumberValue(std::stoul(Narrow(argv[idx++]))));
+            req.SetNamedValue(
+                L"height", JsonValue::CreateNumberValue(std::stoul(Narrow(argv[idx++]))));
+            while (idx < argc)
+            {
+                const std::wstring_view opt = argv[idx++];
+                if (opt == L"--density" && idx < argc)
+                {
+                    req.SetNamedValue(
+                        L"densityDpi",
+                        JsonValue::CreateNumberValue(std::stoul(Narrow(argv[idx++]))));
+                }
+            }
+            timeout = std::chrono::seconds(40);
+        }
+        else if (cmd == "tap")
+        {
+            if (idx + 2 >= argc)
+            {
+                std::cerr << "tap requires <windowId> <x> <y>\n";
+                return 2;
+            }
+            req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"ctl_input"));
+            req.SetNamedValue(L"op", JsonValue::CreateStringValue(L"tap"));
+            req.SetNamedValue(
+                L"windowId", JsonValue::CreateNumberValue(std::stoul(Narrow(argv[idx++]))));
+            req.SetNamedValue(L"x", JsonValue::CreateNumberValue(std::stod(Narrow(argv[idx++]))));
+            req.SetNamedValue(L"y", JsonValue::CreateNumberValue(std::stod(Narrow(argv[idx++]))));
+        }
+        else if (cmd == "text")
+        {
+            if (idx + 1 >= argc)
+            {
+                std::cerr << "text requires <windowId> <utf8Text>\n";
+                return 2;
+            }
+            req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"ctl_input"));
+            req.SetNamedValue(L"op", JsonValue::CreateStringValue(L"text"));
+            req.SetNamedValue(
+                L"windowId", JsonValue::CreateNumberValue(std::stoul(Narrow(argv[idx++]))));
+            req.SetNamedValue(L"text", JsonValue::CreateStringValue(argv[idx++]));
+        }
+        else if (cmd == "key")
+        {
+            if (idx + 1 >= argc)
+            {
+                std::cerr << "key requires <windowId> <keyCode> [--ctrl] [--shift] [--alt]\n";
+                return 2;
+            }
+            req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"ctl_input"));
+            req.SetNamedValue(L"op", JsonValue::CreateStringValue(L"key"));
+            req.SetNamedValue(
+                L"windowId", JsonValue::CreateNumberValue(std::stoul(Narrow(argv[idx++]))));
+            req.SetNamedValue(
+                L"keyCode", JsonValue::CreateNumberValue(std::stoul(Narrow(argv[idx++]))));
+            uint32_t meta = 0;
+            while (idx < argc)
+            {
+                const std::wstring_view opt = argv[idx++];
+                if (opt == L"--shift") meta |= 1u;
+                else if (opt == L"--alt") meta |= 2u;
+                else if (opt == L"--ctrl") meta |= 0x1000u;
+            }
+            req.SetNamedValue(L"metaState", JsonValue::CreateNumberValue(meta));
+        }
+        else if (cmd == "scroll")
+        {
+            if (idx + 3 >= argc)
+            {
+                std::cerr << "scroll requires <windowId> <x> <y> <vScroll> [hScroll]\n";
+                return 2;
+            }
+            req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"ctl_input"));
+            req.SetNamedValue(L"op", JsonValue::CreateStringValue(L"scroll"));
+            req.SetNamedValue(
+                L"windowId", JsonValue::CreateNumberValue(std::stoul(Narrow(argv[idx++]))));
+            req.SetNamedValue(L"x", JsonValue::CreateNumberValue(std::stod(Narrow(argv[idx++]))));
+            req.SetNamedValue(L"y", JsonValue::CreateNumberValue(std::stod(Narrow(argv[idx++]))));
+            req.SetNamedValue(
+                L"vScroll", JsonValue::CreateNumberValue(std::stod(Narrow(argv[idx++]))));
+            if (idx < argc)
+            {
+                req.SetNamedValue(
+                    L"hScroll", JsonValue::CreateNumberValue(std::stod(Narrow(argv[idx++]))));
+            }
+        }
         else if (cmd == "mem")
         {
             req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"mem"));
@@ -340,6 +458,65 @@ int wmain(int argc, wchar_t** argv)
         {
             req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"shutdown"));
             timeout = std::chrono::seconds(60);
+        }
+        else if (cmd == "clipboard")
+        {
+            if (idx >= argc)
+            {
+                std::cerr << "clipboard requires subcommand: status | get | set <text> | sync\n";
+                return 2;
+            }
+            const std::string sub = Narrow(argv[idx++]);
+            if (sub == "status")
+            {
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"clipboard_status"));
+            }
+            else if (sub == "get")
+            {
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"clipboard_get"));
+            }
+            else if (sub == "sync")
+            {
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"clipboard_sync"));
+            }
+            else if (sub == "set")
+            {
+                if (idx >= argc)
+                {
+                    std::cerr << "clipboard set requires <text>\n";
+                    return 2;
+                }
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"clipboard_set"));
+                req.SetNamedValue(L"text", JsonValue::CreateStringValue(argv[idx++]));
+            }
+            else
+            {
+                std::cerr << "unknown clipboard subcommand: " << sub << '\n';
+                return 2;
+            }
+        }
+        else if (cmd == "shared")
+        {
+            if (idx >= argc)
+            {
+                std::cerr << "shared requires subcommand: status | sync\n";
+                return 2;
+            }
+            const std::string sub = Narrow(argv[idx++]);
+            if (sub == "status")
+            {
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"shared_status"));
+            }
+            else if (sub == "sync")
+            {
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"shared_sync"));
+                timeout = std::chrono::seconds(120);
+            }
+            else
+            {
+                std::cerr << "unknown shared subcommand: " << sub << '\n';
+                return 2;
+            }
         }
         else
         {

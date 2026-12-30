@@ -1151,3 +1151,95 @@ Remove-VM -Name WsaHyperVB2 -Force
 | D1 替换 system 后 userdata 无法挂载或 DEX marker 仍是 amber | 整盘覆盖替换了 FBE key 所在的 `metadata`，或重建了 data VHDX | D1 runner 只更新 OS 分区 1–9，保留 metadata/misc/FRP 10–12 和同一路径 data VHDX；run 2 的 green marker 是持久化证据 |
 | C2 冷启动超过 420 秒 | 首次 APEX/data/FBE 初始化在当前 Hyper-V/I/O 下可达约 12 分钟 | C2 probe 默认 1800 秒；不能用 Cuttlefish 时长代替 |
 | `package-hyperv-aosp.sh` 已完成 qemu-img，却卡在 WSL `sha256sum -c SHA256SUMS` 的 D+ 状态 | 对 `/mnt/c` 上的多 GiB VHDX 做第二次 drvfs 哈希时可能长期阻塞在 Plan 9 RPC | 保留脚本已生成的 `SHA256SUMS`；在 Windows 管理员 PowerShell 中用 `Get-FileHash` 独立核对所有项。任何一项不符都不得启动验收，也不得标成打包通过 |
+
+## 15. WHP 活跃主线复现（`aosp_whp_x86_64` + `crosvm` / `gfxstream` + `wsa-daemon` + G1+）
+
+活跃主线全程在启用 `HypervisorPlatform`（`WinHvPlatform.dll`）的 Windows 11 x64 **普通用户（Medium Integrity，无需管理员权限、0 ADB）** 下构建与验收：
+
+### 15.1 导出并构建 Windows WHP 运行时（`crosvm.exe` + `gfxstream_backend.dll` + `libslirp-0.dll`）
+
+**[WSL]** 从锁定的 AOSP 17 树导出 `crosvm` 与 `gfxstream` 源码到 `%LOCALAPPDATA%\WsaWhp\src`：
+
+```bash
+export WSA_REPO=/mnt/c/Users/<you>/source/repos/wsa
+AOSP_SOURCE_ROOT=~/aosp/src bash "$WSA_REPO/tools/whp/export-whp-host-sources.sh"
+```
+
+**[Windows 普通用户 PowerShell]** 应用仓库内 `runtime-patches/{crosvm,gfxstream}/*.patch` 并构建运行时到 `%LOCALAPPDATA%\WsaWhp\runtime`：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\whp\build-whp-runtime.ps1
+```
+
+### 15.2 构建并打包 `aosp_whp_x86_64` 来宾镜像（含 `WsaBridge`）
+
+**[WSL]** 暂存 `aosp-overlays/`、校验源码树可复现性，增量或全量构建 `aosp_whp_x86_64` 并打包至 `%LOCALAPPDATA%\WsaWhp\images\c2`：
+
+```bash
+cd "$WSA_REPO"
+AOSP_SOURCE_ROOT=~/aosp/src bash tools/stage-aosp-overlays.sh
+AOSP_SOURCE_ROOT=~/aosp/src bash tools/verify-aosp-tree.sh
+
+cd ~/aosp/src
+source build/envsetup.sh
+lunch aosp_whp_x86_64-cp4a-userdebug
+# 首次全量用 m -j8；仅更新 WsaBridge 时可增量：
+m -j8 WsaBridge systemextimage
+
+cd "$WSA_REPO"
+WSA_PACKAGE_OVERWRITE=1 \
+OUTPUT_DIRECTORY="/mnt/c/Users/<you>/AppData/Local/WsaWhp/images/c2" \
+AOSP_SOURCE_ROOT=~/aosp/src \
+bash tools/package-whp-aosp.sh
+```
+
+### 15.3 构建 Windows 原生宿主组件（`wsa-daemon`、`wsa-ctl`、`wsa-window-host`、`wsa-hostctl`）
+
+**[Windows 普通用户 Developer PowerShell]**
+
+```powershell
+dotnet build host\src\wsa-hostctl\wsa-hostctl.csproj -c Release
+msbuild host\daemon\wsa-daemon.vcxproj /p:Configuration=Release /p:Platform=x64 /m
+msbuild host\ctl\wsa-ctl.vcxproj /p:Configuration=Release /p:Platform=x64 /m
+msbuild host\window-host\wsa-window-host.vcxproj /t:Restore,Build /p:Configuration=Release /p:Platform=x64 /m
+```
+
+### 15.4 运行 WHP Medium Integrity 实机验收与日常交互
+
+启动 WHP 验收前建议先执行 `wsl --shutdown` 释放宿主内存；所有验收脚本若在提升终端启动，会自动通过 `tools\whp\run-as-medium.py` 降权至真实桌面 Medium Integrity（`S-1-16-8192`）执行：
+
+```powershell
+wsl --shutdown
+
+# C1 控制通道协议验收（26/26，0 ADB）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-c1.ps1 `
+  -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" `
+  -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\c1"
+
+# F3 守护进程、热启与 virtio-balloon 空闲内存回收验收
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-f3.ps1 -SkipBuild
+
+# F4 多点触控与触控笔 / F5 动态网络与隔离代理验收
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-f4.ps1 -SkipBuild
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-f5.ps1 -SkipBuild
+
+# G1 双向剪贴板与受控文件共享（%USERPROFILE%\Downloads\WSA <-> /storage/emulated/0/Download/WindowsShared）验收
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-g1.ps1
+```
+
+日常启动常驻守护进程与操作剪贴板/共享目录（0 ADB）：
+
+```powershell
+# 后台启动 wsa-daemon（缺省共享目录为 %USERPROFILE%\Downloads\WSA，可通过 --shared-dir 指定）
+Start-Process host\daemon\bin\Release\x64\wsa-daemon.exe -ArgumentList "--tray"
+
+# 打开原生应用启动器或直接拉起 Android 应用
+host\ctl\bin\Release\x64\wsa-ctl.exe launcher
+host\ctl\bin\Release\x64\wsa-ctl.exe launch com.android.documentsui --width 960 --height 720 --density 200 --wait-frame
+
+# 查看/同步剪贴板与受控共享目录状态、截取当前窗口零拷贝 GPU 画面、平滑关机
+host\ctl\bin\Release\x64\wsa-ctl.exe clipboard status
+host\ctl\bin\Release\x64\wsa-ctl.exe shared sync
+host\ctl\bin\Release\x64\wsa-ctl.exe screenshot 1 "$env:TEMP\wsa-win1.png"
+host\ctl\bin\Release\x64\wsa-ctl.exe shutdown
+```

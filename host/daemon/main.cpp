@@ -1,10 +1,14 @@
 #include "BridgeGateway.h"
+#include "ClipboardSync.h"
 #include "MemoryGovernor.h"
 #include "NetworkMonitor.h"
+#include "SharedFolderSync.h"
 #include "TrayIcon.h"
 #include "VmSupervisor.h"
 #include "../core/DaemonRpc.h"
 #include "../core/TextUtil.h"
+
+#include <shellapi.h>
 
 #include <atomic>
 #include <chrono>
@@ -23,6 +27,7 @@ struct DaemonOptions
     std::filesystem::path imageDir;
     std::filesystem::path diskDir;
     std::filesystem::path logDir;
+    std::filesystem::path sharedDir;
     std::filesystem::path windowHostExe;
     std::wstring daemonPipe = DaemonRpcClient::DefaultPipePath();
     uint32_t cpus = 4;
@@ -95,6 +100,7 @@ DaemonOptions ParseArgs(int argc, wchar_t** argv)
     opt.runtimeDir = DefaultLocalAppDataSubdir(L"runtime");
     opt.imageDir = DefaultLocalAppDataSubdir(L"images\\c2");
     opt.logDir = DefaultLocalAppDataSubdir(L"logs\\daemon");
+    opt.sharedDir = SharedFolderSync::DefaultHostSharedDir();
     opt.windowHostExe = DefaultWindowHostExe();
 
     auto needVal = [&](int& i, std::wstring_view flag) -> std::wstring {
@@ -112,6 +118,7 @@ DaemonOptions ParseArgs(int argc, wchar_t** argv)
         else if (a == L"--image-dir") opt.imageDir = needVal(i, a);
         else if (a == L"--disk-dir") opt.diskDir = needVal(i, a);
         else if (a == L"--log-dir") opt.logDir = needVal(i, a);
+        else if (a == L"--shared-dir") opt.sharedDir = needVal(i, a);
         else if (a == L"--window-host") opt.windowHostExe = needVal(i, a);
         else if (a == L"--daemon-pipe") opt.daemonPipe = needVal(i, a);
         else if (a == L"--cpus") opt.cpus = std::stoul(Narrow(needVal(i, a)));
@@ -132,6 +139,7 @@ DaemonOptions ParseArgs(int argc, wchar_t** argv)
                 << "  --image-dir PATH             packaged aosp_whp_x86_64 image dir\n"
                 << "  --disk-dir PATH              optional writable sparse os.img + userdata.img dir\n"
                 << "  --log-dir PATH               VM & daemon log directory\n"
+                << "  --shared-dir PATH            scoped host shared folder (default %USERPROFILE%\\Downloads\\WSA)\n"
                 << "  --window-host PATH           path to wsa-window-host.exe\n"
                 << "  --daemon-pipe PATH           local RPC pipe (default \\\\.\\pipe\\WsaDaemon)\n"
                 << "  --cpus N --mem MiB           vCPU count (default 4) & guest RAM MiB (default 4096)\n"
@@ -199,6 +207,43 @@ int wmain(int argc, wchar_t** argv)
         });
         gateway.SetNetworkMonitor(&netMon);
 
+        ClipboardSync clipSync(
+            [&gateway](uint64_t knownSeq) { return gateway.GetGuestClipboard(knownSeq); },
+            [&gateway](std::wstring_view text) { return gateway.SetGuestClipboard(text); },
+            [&memGov, &gateway] {
+                return memGov.IsIdleReclaimed() && gateway.ActiveWindowCount() == 0;
+            });
+        gateway.SetClipboardSync(&clipSync);
+
+        SharedFolderSync::Callbacks sharedCbs;
+        sharedCbs.listGuest = [&gateway](std::string_view afterPath) {
+            return gateway.ListGuestShared(afterPath);
+        };
+        sharedCbs.putGuestDir = [&gateway](std::string_view rel, uint64_t mtimeMs) {
+            return gateway.PutGuestSharedDir(rel, mtimeMs);
+        };
+        sharedCbs.putGuestFile = [&gateway](
+                                     std::string_view rel,
+                                     const std::filesystem::path& hostPath,
+                                     uint64_t mtimeMs) {
+            return gateway.PutGuestSharedFile(rel, hostPath, mtimeMs);
+        };
+        sharedCbs.getGuestFile = [&gateway](
+                                     std::string_view rel,
+                                     const std::filesystem::path& destTemp,
+                                     uint64_t* totalOut,
+                                     uint64_t* mtimeOut) {
+            gateway.GetGuestSharedFile(rel, destTemp, totalOut, mtimeOut);
+        };
+        sharedCbs.deleteGuest = [&gateway](std::string_view rel) {
+            return gateway.DeleteGuestShared(rel);
+        };
+        sharedCbs.isIdleReclaimed = [&memGov, &gateway] {
+            return memGov.IsIdleReclaimed() && gateway.ActiveWindowCount() == 0;
+        };
+        SharedFolderSync sharedSync(opt.sharedDir, std::move(sharedCbs));
+        gateway.SetSharedFolderSync(&sharedSync);
+
         // Start RPC server early so `wsa-ctl status` can observe boot progress
         DaemonRpcServer rpc(opt.daemonPipe, [&gateway](const auto& req) {
             return gateway.HandleRpc(req);
@@ -209,6 +254,13 @@ int wmain(int argc, wchar_t** argv)
         vm.Start();
         gateway.Connect(std::chrono::seconds(opt.connectWaitSeconds));
         netMon.Start();
+        if (gateway.NegotiatedMinor() >= 9u)
+        {
+            clipSync.Start();
+            sharedSync.Start();
+            std::cout << "daemon_g1_sync_started shared_dir=" << sharedSync.HostRootDir().string()
+                      << '\n';
+        }
         memGov.Start();
         std::cout << "daemon_ready crosvm_pid=" << vm.CrosvmPid()
                   << " protocol=1." << gateway.NegotiatedMinor()
@@ -228,6 +280,15 @@ int wmain(int argc, wchar_t** argv)
                 {
                     std::cerr << "tray launcher error: " << e.what() << '\n';
                 }
+            };
+            cbs.onOpenSharedFolder = [&sharedSync] {
+                ::ShellExecuteW(
+                    nullptr,
+                    L"open",
+                    sharedSync.HostRootDir().c_str(),
+                    nullptr,
+                    nullptr,
+                    SW_SHOWNORMAL);
             };
             cbs.onReclaimMemory = [&memGov] { memGov.ReclaimIdle(0); };
             cbs.onShutdown = [] { RequestShutdown(); };
@@ -255,6 +316,8 @@ int wmain(int argc, wchar_t** argv)
             tray->Stop();
         }
         memGov.Stop();
+        sharedSync.Stop();
+        clipSync.Stop();
         netMon.Stop();
         rpc.Stop();
         gateway.Disconnect();

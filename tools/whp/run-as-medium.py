@@ -5,6 +5,7 @@ import sys
 
 advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+user32 = ctypes.WinDLL("user32", use_last_error=True)
 
 SAFER_SCOPEID_USER = 2
 SAFER_LEVELID_NORMALUSER = 0x20000
@@ -12,6 +13,15 @@ SAFER_LEVEL_OPEN = 1
 TokenIntegrityLevel = 25
 SE_GROUP_INTEGRITY = 0x00000020
 SECURITY_MANDATORY_MEDIUM_RID = 0x00002000
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+TOKEN_DUPLICATE = 0x0002
+TOKEN_QUERY = 0x0008
+TOKEN_ASSIGN_PRIMARY = 0x0001
+TOKEN_ADJUST_DEFAULT = 0x0080
+TOKEN_ADJUST_SESSIONID = 0x0100
+MAXIMUM_ALLOWED = 0x02000000
+SecurityImpersonation = 2
+TokenPrimary = 1
 HANDLE = wintypes.HANDLE
 
 
@@ -87,6 +97,12 @@ advapi32.CreateProcessAsUserW.argtypes = [
     ctypes.POINTER(STARTUPINFOW), ctypes.POINTER(PROCESS_INFORMATION)
 ]
 advapi32.CreateProcessAsUserW.restype = wintypes.BOOL
+advapi32.CreateProcessWithTokenW.argtypes = [
+    HANDLE, wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPWSTR,
+    wintypes.DWORD, ctypes.c_void_p, wintypes.LPCWSTR,
+    ctypes.POINTER(STARTUPINFOW), ctypes.POINTER(PROCESS_INFORMATION)
+]
+advapi32.CreateProcessWithTokenW.restype = wintypes.BOOL
 kernel32.WaitForSingleObject.argtypes = [HANDLE, wintypes.DWORD]
 kernel32.GetExitCodeProcess.argtypes = [HANDLE, ctypes.POINTER(wintypes.DWORD)]
 kernel32.GetStdHandle.argtypes = [wintypes.DWORD]
@@ -95,37 +111,88 @@ kernel32.CloseHandle.argtypes = [HANDLE]
 
 
 kernel32.GetCurrentProcess.restype = HANDLE
+kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+kernel32.OpenProcess.restype = HANDLE
+user32.GetShellWindow.argtypes = []
+user32.GetShellWindow.restype = wintypes.HWND
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
 advapi32.OpenProcessToken.argtypes = [HANDLE, wintypes.DWORD, ctypes.POINTER(HANDLE)]
 advapi32.OpenProcessToken.restype = wintypes.BOOL
+advapi32.DuplicateTokenEx.argtypes = [
+    HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(HANDLE)
+]
+advapi32.DuplicateTokenEx.restype = wintypes.BOOL
 advapi32.GetTokenInformation.argtypes = [
     HANDLE, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)
 ]
 advapi32.GetTokenInformation.restype = wintypes.BOOL
 
 
+def get_token_integrity_rid(h_tok: HANDLE) -> int:
+    needed = wintypes.DWORD(0)
+    advapi32.GetTokenInformation(h_tok, TokenIntegrityLevel, None, 0, ctypes.byref(needed))
+    buf = ctypes.create_string_buffer(needed.value)
+    if not advapi32.GetTokenInformation(h_tok, TokenIntegrityLevel, buf, needed, ctypes.byref(needed)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    tml = ctypes.cast(buf, ctypes.POINTER(TOKEN_MANDATORY_LABEL)).contents
+    advapi32.GetSidSubAuthorityCount.argtypes = [ctypes.c_void_p]
+    advapi32.GetSidSubAuthorityCount.restype = ctypes.POINTER(ctypes.c_ubyte)
+    advapi32.GetSidSubAuthority.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+    advapi32.GetSidSubAuthority.restype = ctypes.POINTER(wintypes.DWORD)
+    count = advapi32.GetSidSubAuthorityCount(tml.Label.Sid).contents.value
+    return advapi32.GetSidSubAuthority(tml.Label.Sid, count - 1).contents.value
+
+
 def get_current_integrity_rid() -> int:
     h_tok = HANDLE()
-    TOKEN_QUERY = 0x0008
     if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(h_tok)):
         raise ctypes.WinError(ctypes.get_last_error())
     try:
-        needed = wintypes.DWORD(0)
-        advapi32.GetTokenInformation(h_tok, TokenIntegrityLevel, None, 0, ctypes.byref(needed))
-        buf = ctypes.create_string_buffer(needed.value)
-        if not advapi32.GetTokenInformation(h_tok, TokenIntegrityLevel, buf, needed, ctypes.byref(needed)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        tml = ctypes.cast(buf, ctypes.POINTER(TOKEN_MANDATORY_LABEL)).contents
-        advapi32.GetSidSubAuthorityCount.argtypes = [ctypes.c_void_p]
-        advapi32.GetSidSubAuthorityCount.restype = ctypes.POINTER(ctypes.c_ubyte)
-        advapi32.GetSidSubAuthority.argtypes = [ctypes.c_void_p, wintypes.DWORD]
-        advapi32.GetSidSubAuthority.restype = ctypes.POINTER(wintypes.DWORD)
-        count = advapi32.GetSidSubAuthorityCount(tml.Label.Sid).contents.value
-        return advapi32.GetSidSubAuthority(tml.Label.Sid, count - 1).contents.value
+        return get_token_integrity_rid(h_tok)
     finally:
         kernel32.CloseHandle(h_tok)
 
 
-def run_medium(cmdline: str) -> int:
+def try_duplicate_shell_medium_token() -> HANDLE | None:
+    """Duplicates explorer.exe's genuine UAC Medium-Integrity interactive desktop token when available."""
+    hwnd = user32.GetShellWindow()
+    if not hwnd:
+        return None
+    pid = wintypes.DWORD(0)
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if not pid.value:
+        return None
+    h_proc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+    if not h_proc:
+        return None
+    try:
+        h_shell_tok = HANDLE()
+        if not advapi32.OpenProcessToken(
+            h_proc, TOKEN_DUPLICATE | TOKEN_QUERY, ctypes.byref(h_shell_tok)
+        ):
+            return None
+        try:
+            if get_token_integrity_rid(h_shell_tok) != SECURITY_MANDATORY_MEDIUM_RID:
+                return None
+            h_dup = HANDLE()
+            if not advapi32.DuplicateTokenEx(
+                h_shell_tok,
+                MAXIMUM_ALLOWED,
+                None,
+                SecurityImpersonation,
+                TokenPrimary,
+                ctypes.byref(h_dup),
+            ):
+                return None
+            return h_dup
+        finally:
+            kernel32.CloseHandle(h_shell_tok)
+    finally:
+        kernel32.CloseHandle(h_proc)
+
+
+def create_safer_medium_token() -> HANDLE:
     h_level = HANDLE()
     if not advapi32.SaferCreateLevel(
         SAFER_SCOPEID_USER, SAFER_LEVELID_NORMALUSER, SAFER_LEVEL_OPEN, ctypes.byref(h_level), None
@@ -153,6 +220,65 @@ def run_medium(cmdline: str) -> int:
             raise ctypes.WinError(ctypes.get_last_error())
     finally:
         advapi32.FreeSid(p_sid)
+    return h_token
+
+
+def run_medium(cmdline: str) -> int:
+    shell_tok = try_duplicate_shell_medium_token()
+    if shell_tok is not None:
+        # Note: CreateProcessWithTokenW cannot inherit pipe std handles across token boundaries,
+        # so redirect child output via a temporary UTF-8 log file or inherited console when needed.
+        import os
+        import tempfile
+        fd, out_path = tempfile.mkstemp(prefix="wsa_med_", suffix=".log")
+        os.close(fd)
+        fd_bat, bat_path = tempfile.mkstemp(prefix="wsa_med_", suffix=".cmd")
+        os.close(fd_bat)
+        try:
+            cwd = os.getcwd()
+            with open(bat_path, "w", encoding="utf-8") as bf:
+                bf.write(f'@echo off\r\ncd /d "{cwd}"\r\n{cmdline} > "{out_path}" 2>&1\r\nexit /b %ERRORLEVEL%\r\n')
+            wrapped = f'cmd.exe /d /c "{bat_path}"'
+            si = STARTUPINFOW()
+            si.cb = ctypes.sizeof(si)
+            si.dwFlags = 0x00000001  # STARTF_USESHOWWINDOW
+            si.wShowWindow = 0       # SW_HIDE
+            pi = PROCESS_INFORMATION()
+            cmd_buf = ctypes.create_unicode_buffer(wrapped)
+            cwd = os.getcwd()
+            ok = advapi32.CreateProcessWithTokenW(
+                shell_tok, 0, None, cmd_buf, 0x08000000, None, cwd, ctypes.byref(si), ctypes.byref(pi)
+            )
+            kernel32.CloseHandle(shell_tok)
+            if ok:
+                kernel32.CloseHandle(pi.hThread)
+                done = False
+                read_pos = 0
+                while not done:
+                    wait_rc = kernel32.WaitForSingleObject(pi.hProcess, 200)
+                    done = (wait_rc == 0)
+                    try:
+                        with open(out_path, "rb") as f:
+                            f.seek(read_pos)
+                            chunk = f.read()
+                            if chunk:
+                                read_pos += len(chunk)
+                                sys.stdout.write(chunk.decode("utf-8", errors="replace"))
+                                sys.stdout.flush()
+                    except OSError:
+                        pass
+                code = wintypes.DWORD(0)
+                kernel32.GetExitCodeProcess(pi.hProcess, ctypes.byref(code))
+                kernel32.CloseHandle(pi.hProcess)
+                return int(code.value)
+        finally:
+            for p in (out_path, bat_path):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+
+    h_token = create_safer_medium_token()
 
     si = STARTUPINFOW()
     si.cb = ctypes.sizeof(si)

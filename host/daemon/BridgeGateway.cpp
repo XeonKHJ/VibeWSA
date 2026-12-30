@@ -1,10 +1,13 @@
 #include "BridgeGateway.h"
+#include "ClipboardSync.h"
 #include "NetworkMonitor.h"
+#include "SharedFolderSync.h"
 #include "../core/DaemonRpc.h"
 #include "../core/TextUtil.h"
 
 #include <winrt/Windows.Foundation.Collections.h>
 
+#include <fstream>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
@@ -284,6 +287,9 @@ JsonObject BridgeGateway::HandleRpc(const JsonObject& req)
     if (cmd == "launch") return HandleLaunch(req);
     if (cmd == "launcher") return HandleOpenLauncher();
     if (cmd == "close_window") return HandleCloseWindow(req);
+    if (cmd == "screenshot_window") return HandleScreenshotWindow(req);
+    if (cmd == "resize_window") return HandleResizeWindow(req);
+    if (cmd == "ctl_input") return HandleCtlInput(req);
     if (cmd == "win_prepare_scanout") return HandleWinPrepareScanout(req);
     if (cmd == "win_open_app") return HandleWinOpenApp(req);
     if (cmd == "win_resize") return HandleWinResize(req);
@@ -297,6 +303,12 @@ JsonObject BridgeGateway::HandleRpc(const JsonObject& req)
     if (cmd == "net_pulse_link") return HandleNetPulseLink(req);
     if (cmd == "net_set_dns") return HandleNetSetDns(req);
     if (cmd == "net_set_proxy") return HandleNetSetProxy(req);
+    if (cmd == "clipboard_status") return HandleClipboardStatus();
+    if (cmd == "clipboard_get") return HandleClipboardGet();
+    if (cmd == "clipboard_set") return HandleClipboardSet(req);
+    if (cmd == "clipboard_sync") return HandleClipboardSync();
+    if (cmd == "shared_status") return HandleSharedStatus();
+    if (cmd == "shared_sync") return HandleSharedSync();
     if (cmd == "shutdown")
     {
         auto resp = MakeOk();
@@ -328,6 +340,12 @@ JsonObject BridgeGateway::HandleStatus()
         L"idleReclaimed", JsonValue::CreateBooleanValue(m_memGov.IsIdleReclaimed()));
     obj.SetNamedValue(L"zeroCopyPipe", JsonValue::CreateStringValue(m_vm.ZeroCopyPipe()));
     obj.SetNamedValue(L"vmControlPipe", JsonValue::CreateStringValue(m_vm.VmControlPipe()));
+    if (m_sharedSync)
+    {
+        obj.SetNamedValue(
+            L"sharedHostRoot",
+            JsonValue::CreateStringValue(winrt::hstring(m_sharedSync->HostRootDir().wstring())));
+    }
     const auto ram = m_vm.QueryCrosvmRam();
     obj.SetNamedValue(L"crosvmWorkingSetMb", JsonValue::CreateNumberValue(ram.workingSetMb));
     obj.SetNamedValue(L"crosvmPrivateMb", JsonValue::CreateNumberValue(ram.privateCommitMb));
@@ -342,6 +360,9 @@ JsonObject BridgeGateway::HandleStatus()
             w.SetNamedValue(L"scanoutId", JsonValue::CreateNumberValue(rec.scanoutId));
             w.SetNamedValue(
                 L"displayId", JsonValue::CreateNumberValue(static_cast<double>(rec.displayId)));
+            w.SetNamedValue(L"width", JsonValue::CreateNumberValue(rec.width));
+            w.SetNamedValue(L"height", JsonValue::CreateNumberValue(rec.height));
+            w.SetNamedValue(L"geometryVersion", JsonValue::CreateNumberValue(rec.geometryVersion));
             w.SetNamedValue(L"packageName", JsonValue::CreateStringValue(winrt::to_hstring(rec.packageName)));
             wins.Append(w);
         }
@@ -476,6 +497,126 @@ JsonObject BridgeGateway::HandleCloseWindow(const JsonObject& req)
     return HandleWinClose(req);
 }
 
+JsonObject BridgeGateway::HandleScreenshotWindow(const JsonObject& req)
+{
+    bool uiAlive = false;
+    {
+        std::lock_guard lk(m_uiProcMutex);
+        uiAlive = IsWindowHostAliveLocked();
+    }
+    if (!uiAlive)
+    {
+        return MakeErr("wsa-window-host is not running");
+    }
+    DaemonRpcClient uiClient(UiPipePath());
+    JsonObject uiReq = JsonObject::Parse(req.Stringify());
+    uiReq.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"screenshot_window"));
+    return uiClient.Call(uiReq, std::chrono::seconds(20));
+}
+
+JsonObject BridgeGateway::HandleResizeWindow(const JsonObject& req)
+{
+    bool uiAlive = false;
+    {
+        std::lock_guard lk(m_uiProcMutex);
+        uiAlive = IsWindowHostAliveLocked();
+    }
+    if (!uiAlive)
+    {
+        return MakeErr("wsa-window-host is not running");
+    }
+    DaemonRpcClient uiClient(UiPipePath());
+    JsonObject uiReq = JsonObject::Parse(req.Stringify());
+    uiReq.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"resize_window"));
+    return uiClient.Call(uiReq, std::chrono::seconds(35));
+}
+
+JsonObject BridgeGateway::HandleCtlInput(const JsonObject& req)
+{
+    if (!IsReady()) return MakeErr("bridge not ready");
+    const uint32_t winId = static_cast<uint32_t>(req.GetNamedNumber(L"windowId", 0));
+    uint32_t geomVer = 1;
+    {
+        std::lock_guard lk(m_windowsMutex);
+        const auto it = m_windows.find(winId);
+        if (it == m_windows.end())
+        {
+            return MakeErr("windowId not open: " + std::to_string(winId));
+        }
+        geomVer = it->second.geometryVersion;
+    }
+
+    // Ensure target window is focused in WsaBridge (also flushes host->guest clipboard on focus)
+    JsonObject focReq;
+    focReq.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(winId));
+    focReq.SetNamedValue(L"focused", JsonValue::CreateBooleanValue(true));
+    HandleWinFocus(focReq);
+
+    const std::string op = ToUtf8(req.GetNamedString(L"op", L"").c_str());
+    auto sendPayload = [&](JsonObject payload) -> JsonObject {
+        payload.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(winId));
+        payload.SetNamedValue(L"geometryVersion", JsonValue::CreateNumberValue(geomVer));
+        JsonObject wrap;
+        wrap.SetNamedValue(L"payload", payload);
+        return HandleWinInput(wrap);
+    };
+
+    if (op == "tap")
+    {
+        const double x = req.GetNamedNumber(L"x", 0.0);
+        const double y = req.GetNamedNumber(L"y", 0.0);
+        JsonObject down;
+        down.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"pointer"));
+        down.SetNamedValue(L"action", JsonValue::CreateStringValue(L"down"));
+        down.SetNamedValue(L"x", JsonValue::CreateNumberValue(x));
+        down.SetNamedValue(L"y", JsonValue::CreateNumberValue(y));
+        sendPayload(down);
+        std::this_thread::sleep_for(std::chrono::milliseconds(45));
+        JsonObject up;
+        up.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"pointer"));
+        up.SetNamedValue(L"action", JsonValue::CreateStringValue(L"up"));
+        up.SetNamedValue(L"x", JsonValue::CreateNumberValue(x));
+        up.SetNamedValue(L"y", JsonValue::CreateNumberValue(y));
+        return sendPayload(up);
+    }
+    if (op == "text")
+    {
+        JsonObject p;
+        p.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"text"));
+        p.SetNamedValue(L"text", JsonValue::CreateStringValue(req.GetNamedString(L"text", L"")));
+        return sendPayload(p);
+    }
+    if (op == "key")
+    {
+        const uint32_t keyCode = static_cast<uint32_t>(req.GetNamedNumber(L"keyCode", 0));
+        const uint32_t meta = static_cast<uint32_t>(req.GetNamedNumber(L"metaState", 0));
+        JsonObject down;
+        down.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"key"));
+        down.SetNamedValue(L"action", JsonValue::CreateStringValue(L"down"));
+        down.SetNamedValue(L"keyCode", JsonValue::CreateNumberValue(keyCode));
+        down.SetNamedValue(L"metaState", JsonValue::CreateNumberValue(meta));
+        sendPayload(down);
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        JsonObject up;
+        up.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"key"));
+        up.SetNamedValue(L"action", JsonValue::CreateStringValue(L"up"));
+        up.SetNamedValue(L"keyCode", JsonValue::CreateNumberValue(keyCode));
+        up.SetNamedValue(L"metaState", JsonValue::CreateNumberValue(meta));
+        return sendPayload(up);
+    }
+    if (op == "scroll")
+    {
+        JsonObject p;
+        p.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"scroll"));
+        p.SetNamedValue(L"x", JsonValue::CreateNumberValue(req.GetNamedNumber(L"x", 0.0)));
+        p.SetNamedValue(L"y", JsonValue::CreateNumberValue(req.GetNamedNumber(L"y", 0.0)));
+        p.SetNamedValue(L"vScroll", JsonValue::CreateNumberValue(req.GetNamedNumber(L"vScroll", 0.0)));
+        p.SetNamedValue(L"hScroll", JsonValue::CreateNumberValue(req.GetNamedNumber(L"hScroll", 0.0)));
+        return sendPayload(p);
+    }
+    return MakeErr("unknown ctl_input op: " + op);
+}
+
 JsonObject BridgeGateway::HandleWinPrepareScanout(const JsonObject& req)
 {
     if (!IsReady()) return MakeErr("bridge not ready");
@@ -528,9 +669,13 @@ JsonObject BridgeGateway::HandleWinOpenApp(const JsonObject& req)
         opened = m_control->OpenApp(winId, pkg, act, scanoutId, w, h, dpi, fps, extras);
     }
     const uint64_t displayId = static_cast<uint64_t>(opened.GetNamedNumber(L"displayId", 0));
+    const uint32_t actualW = static_cast<uint32_t>(opened.GetNamedNumber(L"width", w));
+    const uint32_t actualH = static_cast<uint32_t>(opened.GetNamedNumber(L"height", h));
+    const uint32_t geomVer = static_cast<uint32_t>(opened.GetNamedNumber(L"geometryVersion", 1));
     {
         std::lock_guard lk(m_windowsMutex);
-        m_windows[winId] = DaemonWindowRecord{winId, scanoutId, displayId, pkg, act};
+        m_windows[winId] = DaemonWindowRecord{
+            winId, scanoutId, displayId, actualW, actualH, geomVer, pkg, act};
     }
     m_memGov.NotifyWindowActivity();
     opened.SetNamedValue(L"ok", JsonValue::CreateBooleanValue(true));
@@ -554,6 +699,16 @@ JsonObject BridgeGateway::HandleWinResize(const JsonObject& req)
         std::lock_guard lk(m_bridgeMutex);
         tx = m_geometryTx->Resize(winId, scanoutId, w, h, dpi, fps, expectedVer);
     }
+    {
+        std::lock_guard lk(m_windowsMutex);
+        const auto it = m_windows.find(winId);
+        if (it != m_windows.end())
+        {
+            it->second.width = tx.width;
+            it->second.height = tx.height;
+            it->second.geometryVersion = tx.geometryVersion;
+        }
+    }
     auto resp = MakeOk();
     resp.SetNamedValue(L"width", JsonValue::CreateNumberValue(tx.width));
     resp.SetNamedValue(L"height", JsonValue::CreateNumberValue(tx.height));
@@ -568,6 +723,16 @@ JsonObject BridgeGateway::HandleWinFocus(const JsonObject& req)
     if (!IsReady()) return MakeErr("bridge not ready");
     const uint32_t winId = static_cast<uint32_t>(req.GetNamedNumber(L"windowId", 0));
     const bool focused = req.GetNamedBoolean(L"focused", false);
+    if (focused && m_clipboardSync && NegotiatedMinor() >= 9u)
+    {
+        try
+        {
+            m_clipboardSync->PushHostToGuestIfChanged(false);
+        }
+        catch (...)
+        {
+        }
+    }
     std::lock_guard lk(m_bridgeMutex);
     auto resp = m_control->SetFocus(winId, focused);
     resp.SetNamedValue(L"ok", JsonValue::CreateBooleanValue(true));
@@ -629,8 +794,44 @@ JsonObject BridgeGateway::HandleWinInput(const JsonObject& req)
     if (!IsReady()) return MakeErr("bridge not ready");
     if (!req.HasKey(L"payload")) return MakeErr("win_input requires payload");
     const auto payload = req.GetNamedObject(L"payload");
-    std::lock_guard lk(m_bridgeMutex);
-    auto resp = m_control->Input(payload);
+
+    bool scheduleClipPull = false;
+    if (m_clipboardSync && NegotiatedMinor() >= 9u
+        && payload.GetNamedString(L"kind", L"") == L"key")
+    {
+        const auto action = payload.GetNamedString(L"action", L"");
+        const uint32_t keyCode = static_cast<uint32_t>(payload.GetNamedNumber(L"keyCode", 0));
+        const uint32_t meta = static_cast<uint32_t>(payload.GetNamedNumber(L"metaState", 0));
+        const bool ctrlHeld = (meta & 0x1000u) != 0u;
+        // Ensure freshest host clipboard before Android processes Ctrl+V (KEYCODE_V=50) or KEYCODE_PASTE=279
+        if (action == L"down" && ((ctrlHeld && keyCode == 50u) || keyCode == 279u))
+        {
+            try
+            {
+                m_clipboardSync->PushHostToGuestIfChanged(false);
+            }
+            catch (...)
+            {
+            }
+        }
+        // Pull guest clipboard promptly after Ctrl+C (31), Ctrl+X (52), KEYCODE_COPY (278), KEYCODE_CUT (277)
+        if (action == L"up"
+            && ((ctrlHeld && (keyCode == 31u || keyCode == 52u))
+                || keyCode == 278u || keyCode == 277u))
+        {
+            scheduleClipPull = true;
+        }
+    }
+
+    JsonObject resp;
+    {
+        std::lock_guard lk(m_bridgeMutex);
+        resp = m_control->Input(payload);
+    }
+    if (scheduleClipPull && m_clipboardSync)
+    {
+        m_clipboardSync->ScheduleFastGuestPull(80);
+    }
     resp.SetNamedValue(L"ok", JsonValue::CreateBooleanValue(true));
     return resp;
 }
@@ -754,4 +955,270 @@ JsonObject BridgeGateway::HandleNetSetProxy(const JsonObject& req)
     const uint16_t port = static_cast<uint16_t>(req.GetNamedNumber(L"port", 0));
     const std::string exclusions = ToUtf8(req.GetNamedString(L"exclusions", L"").c_str());
     return m_netMon->SetProxyMode(mode, host, port, exclusions);
+}
+
+JsonObject BridgeGateway::GetGuestClipboard(uint64_t knownSeq)
+{
+    if (!IsReady()) throw std::runtime_error("bridge not ready");
+    std::lock_guard lk(m_bridgeMutex);
+    if (!m_control || m_control->NegotiatedMinor() < 9u)
+    {
+        throw std::runtime_error("guest protocol < 1.9 does not support GetClipboard");
+    }
+    return m_control->GetClipboard(knownSeq);
+}
+
+JsonObject BridgeGateway::SetGuestClipboard(std::wstring_view text)
+{
+    if (!IsReady()) throw std::runtime_error("bridge not ready");
+    std::lock_guard lk(m_bridgeMutex);
+    if (!m_control || m_control->NegotiatedMinor() < 9u)
+    {
+        throw std::runtime_error("guest protocol < 1.9 does not support SetClipboard");
+    }
+    return m_control->SetClipboard(text);
+}
+
+JsonObject BridgeGateway::ListGuestShared(std::string_view afterPath)
+{
+    if (!IsReady()) throw std::runtime_error("bridge not ready");
+    std::lock_guard lk(m_bridgeMutex);
+    if (!m_control || m_control->NegotiatedMinor() < 9u)
+    {
+        throw std::runtime_error("guest protocol < 1.9 does not support SharedList");
+    }
+    return m_control->SharedList(afterPath);
+}
+
+JsonObject BridgeGateway::PutGuestSharedDir(std::string_view relPath, uint64_t mtimeMs)
+{
+    if (!IsReady()) throw std::runtime_error("bridge not ready");
+    std::lock_guard lk(m_bridgeMutex);
+    if (!m_control || m_control->NegotiatedMinor() < 9u)
+    {
+        throw std::runtime_error("guest protocol < 1.9 does not support SharedPutDir");
+    }
+    return m_control->SharedPutDir(relPath, mtimeMs);
+}
+
+JsonObject BridgeGateway::PutGuestSharedFile(
+    std::string_view relPath,
+    const std::filesystem::path& hostPath,
+    uint64_t mtimeMs)
+{
+    if (!IsReady()) throw std::runtime_error("bridge not ready");
+    const auto size = std::filesystem::file_size(hostPath);
+    if (size > kMaxSharedFileSize)
+    {
+        throw std::runtime_error("shared file exceeds 512 MiB cap");
+    }
+    // Compute SHA-256 and read disk chunks OUTSIDE m_bridgeMutex so interactive window input
+    // (Input / FastInput / UpdateGeometry) never stalls during large file uploads!
+    const std::string sha = Sha256(hostPath);
+    std::ifstream input;
+    if (size > 0)
+    {
+        input.open(hostPath, std::ios::binary);
+        if (!input)
+        {
+            throw std::runtime_error("cannot open host file for PutGuestSharedFile");
+        }
+    }
+
+    uint32_t requestId = 0;
+    {
+        std::lock_guard lk(m_bridgeMutex);
+        if (!m_control || m_control->NegotiatedMinor() < 9u)
+        {
+            throw std::runtime_error("guest protocol < 1.9 does not support SharedPutFile");
+        }
+        requestId = m_control->SharedPutFileBegin(relPath, size, mtimeMs, sha);
+    }
+
+    try
+    {
+        if (size > 0)
+        {
+            constexpr size_t kStreamChunkBytes = 256 * 1024;
+            std::vector<uint8_t> chunk(kStreamChunkBytes);
+            uint64_t sent = 0;
+            while (input)
+            {
+                input.read(
+                    reinterpret_cast<char*>(chunk.data()),
+                    static_cast<std::streamsize>(chunk.size()));
+                const auto count = static_cast<size_t>(input.gcount());
+                if (count > 0)
+                {
+                    std::lock_guard lk(m_bridgeMutex);
+                    if (!m_control)
+                    {
+                        throw std::runtime_error("bridge disconnected during PutGuestSharedFile");
+                    }
+                    m_control->SharedPutFileChunk(
+                        requestId, std::span<const uint8_t>(chunk.data(), count));
+                    sent += count;
+                }
+            }
+            if (sent != size)
+            {
+                throw std::runtime_error("host file size changed during PutGuestSharedFile");
+            }
+        }
+
+        std::lock_guard lk(m_bridgeMutex);
+        if (!m_control)
+        {
+            throw std::runtime_error("bridge disconnected before SharedPutFileCommit");
+        }
+        return m_control->SharedPutFileCommit(requestId);
+    }
+    catch (...)
+    {
+        std::lock_guard lk(m_bridgeMutex);
+        if (m_control)
+        {
+            m_control->SharedPutFileAbort(requestId);
+        }
+        throw;
+    }
+}
+
+void BridgeGateway::GetGuestSharedFile(
+    std::string_view relPath,
+    const std::filesystem::path& destTempPath,
+    uint64_t* totalSizeOut,
+    uint64_t* guestMtimeMsOut)
+{
+    if (!IsReady()) throw std::runtime_error("bridge not ready");
+    std::ofstream out(destTempPath, std::ios::binary | std::ios::trunc);
+    if (!out)
+    {
+        throw std::runtime_error("cannot create temp file for GetGuestSharedFile");
+    }
+
+    uint64_t offset = 0;
+    uint64_t expectedTotal = 0;
+    uint64_t reportedMtime = 0;
+    constexpr uint32_t maxChunk = 256 * 1024;
+
+    auto readU32 = [](const uint8_t* p) -> uint32_t {
+        return static_cast<uint32_t>(p[0])
+            | (static_cast<uint32_t>(p[1]) << 8)
+            | (static_cast<uint32_t>(p[2]) << 16)
+            | (static_cast<uint32_t>(p[3]) << 24);
+    };
+    auto readU64 = [](const uint8_t* p) -> uint64_t {
+        uint64_t v = 0;
+        for (size_t i = 0; i < 8; ++i)
+        {
+            v |= static_cast<uint64_t>(p[i]) << (i * 8);
+        }
+        return v;
+    };
+
+    for (;;)
+    {
+        std::vector<uint8_t> bin;
+        {
+            std::lock_guard lk(m_bridgeMutex);
+            if (!m_control || m_control->NegotiatedMinor() < 9u)
+            {
+                throw std::runtime_error("guest protocol < 1.9 does not support SharedGet");
+            }
+            bin = m_control->SharedGetChunk(relPath, offset, maxChunk);
+        }
+        if (bin.size() < kSharedGetHeaderSize)
+        {
+            throw std::runtime_error("SharedGet response smaller than 20-byte header");
+        }
+        const uint32_t flags = readU32(bin.data());
+        const uint64_t totalSize = readU64(bin.data() + 4);
+        const uint64_t mtimeMs = readU64(bin.data() + 12);
+        if (totalSize > kMaxSharedFileSize)
+        {
+            throw std::runtime_error("guest shared file exceeds 512 MiB cap");
+        }
+        expectedTotal = totalSize;
+        reportedMtime = mtimeMs;
+
+        const size_t dataLen = bin.size() - kSharedGetHeaderSize;
+        if (dataLen > 0)
+        {
+            out.write(
+                reinterpret_cast<const char*>(bin.data() + kSharedGetHeaderSize),
+                static_cast<std::streamsize>(dataLen));
+            if (!out)
+            {
+                throw std::runtime_error("failed writing temp file during GetGuestSharedFile");
+            }
+            offset += dataLen;
+        }
+        const bool eof = (flags & 1u) != 0 || offset >= totalSize || dataLen == 0;
+        if (eof)
+        {
+            break;
+        }
+    }
+    out.flush();
+    out.close();
+
+    if (totalSizeOut) *totalSizeOut = expectedTotal;
+    if (guestMtimeMsOut) *guestMtimeMsOut = reportedMtime;
+}
+
+JsonObject BridgeGateway::DeleteGuestShared(std::string_view relPath)
+{
+    if (!IsReady()) throw std::runtime_error("bridge not ready");
+    std::lock_guard lk(m_bridgeMutex);
+    if (!m_control || m_control->NegotiatedMinor() < 9u)
+    {
+        throw std::runtime_error("guest protocol < 1.9 does not support SharedDelete");
+    }
+    return m_control->SharedDelete(relPath);
+}
+
+JsonObject BridgeGateway::HandleClipboardStatus()
+{
+    if (!m_clipboardSync) return MakeErr("clipboard sync not initialized");
+    auto resp = m_clipboardSync->GetStatusJson();
+    resp.SetNamedValue(L"protocolMinor", JsonValue::CreateNumberValue(NegotiatedMinor()));
+    return resp;
+}
+
+JsonObject BridgeGateway::HandleClipboardGet()
+{
+    if (!m_clipboardSync) return MakeErr("clipboard sync not initialized");
+    return m_clipboardSync->SyncNow();
+}
+
+JsonObject BridgeGateway::HandleClipboardSet(const JsonObject& req)
+{
+    if (!m_clipboardSync) return MakeErr("clipboard sync not initialized");
+    if (!req.HasKey(L"text")) return MakeErr("clipboard_set requires text");
+    m_memGov.DeflateForActivity();
+    const std::wstring text = req.GetNamedString(L"text", L"").c_str();
+    return m_clipboardSync->SetBothSides(text);
+}
+
+JsonObject BridgeGateway::HandleClipboardSync()
+{
+    if (!m_clipboardSync) return MakeErr("clipboard sync not initialized");
+    m_memGov.DeflateForActivity();
+    return m_clipboardSync->SyncNow();
+}
+
+JsonObject BridgeGateway::HandleSharedStatus()
+{
+    if (!m_sharedSync) return MakeErr("shared folder sync not initialized");
+    auto resp = m_sharedSync->GetStatusJson();
+    resp.SetNamedValue(L"protocolMinor", JsonValue::CreateNumberValue(NegotiatedMinor()));
+    return resp;
+}
+
+JsonObject BridgeGateway::HandleSharedSync()
+{
+    if (!m_sharedSync) return MakeErr("shared folder sync not initialized");
+    m_memGov.DeflateForActivity();
+    return m_sharedSync->SyncNow();
 }

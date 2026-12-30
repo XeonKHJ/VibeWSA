@@ -1,6 +1,6 @@
 # WsaBridge（来宾代理）
 
-Android 侧的宿主桥服务，实现 [宿主桥协议](../../docs/protocol.md)（v1.8，服务版本 `0.8.0`），内部按单一职责拆分为 `BridgeSession`、`WindowRegistry`、`DisplayCoordinator`、`TaskController`、`InputRouter`、`AppOperations`（含受控 `ProxyTunnel`）、`InputInjector`、`HardwareDisplayWindow` 与 `WsaImeService`。由 `tools/stage-aosp-overlays.sh` 暂存到 `vendor/wsa/wsa-bridge`，并由 `aosp_whp_x86_64` 产品预装到 `system_ext`。
+Android 侧的宿主桥服务，实现 [宿主桥协议](../../docs/protocol.md)（v1.9，服务版本 `0.9.0`），内部按单一职责拆分为 `BridgeSession`、`WindowRegistry`、`DisplayCoordinator`、`TaskController`、`InputRouter`、`AppOperations`（含受控 `ProxyTunnel`）、`ClipboardController`、`SharedFolderController`、`WsaSharedDocumentsProvider`、`InputInjector`、`HardwareDisplayWindow` 与 `WsaImeService`。由 `tools/stage-aosp-overlays.sh` 暂存到 `vendor/wsa/wsa-bridge`，并由 `aosp_whp_x86_64` 产品预装到 `system_ext`。
 
 | 项目 | 选择 | 原因 |
 |---|---|---|

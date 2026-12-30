@@ -48,7 +48,7 @@ inline std::wstring Widen(std::string_view text)
     return result;
 }
 
-inline std::string ToUtf8(const std::wstring& value)
+inline std::string ToUtf8(std::wstring_view value)
 {
     return Narrow(value);
 }

@@ -8,6 +8,7 @@ constexpr UINT kTrayMsg = WM_APP + 101;
 constexpr UINT kMenuLauncher = 1001;
 constexpr UINT kMenuReclaim = 1002;
 constexpr UINT kMenuShutdown = 1003;
+constexpr UINT kMenuSharedFolder = 1004;
 }  // namespace
 
 TrayIcon::TrayIcon(Callbacks callbacks) : m_callbacks(std::move(callbacks)) {}
@@ -117,6 +118,7 @@ LRESULT CALLBACK TrayIcon::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             if (menu)
             {
                 ::AppendMenuW(menu, MF_STRING, kMenuLauncher, L"Open Android App Launcher...");
+                ::AppendMenuW(menu, MF_STRING, kMenuSharedFolder, L"Open Windows Shared Folder...");
                 ::AppendMenuW(menu, MF_STRING, kMenuReclaim, L"Reclaim Idle Memory Now");
                 ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
                 ::AppendMenuW(menu, MF_STRING, kMenuShutdown, L"Shutdown Android Subsystem");
@@ -129,6 +131,10 @@ LRESULT CALLBACK TrayIcon::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                 if (chosen == kMenuLauncher && self->m_callbacks.onOpenLauncher)
                 {
                     std::thread(self->m_callbacks.onOpenLauncher).detach();
+                }
+                else if (chosen == kMenuSharedFolder && self->m_callbacks.onOpenSharedFolder)
+                {
+                    std::thread(self->m_callbacks.onOpenSharedFolder).detach();
                 }
                 else if (chosen == kMenuReclaim && self->m_callbacks.onReclaimMemory)
                 {

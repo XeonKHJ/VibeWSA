@@ -1,8 +1,8 @@
 # 交接记录
 
-**状态：WHP + `crosvm` + `virtio-gpu / gfxstream` 跨进程零拷贝 WinUI 3 全路线里程碑（A1–A3、PoC 1–4、B1–B2、C1–C3、D1、E1 及 v1.1+ 全部 F1–F5，协议 v1.8 / `WsaBridge 0.8.0`）已全部通过实机验收（2026-12-30）；历史 Hyper-V Gen 2 A1–D1 里程碑归档于 `milestone/hyperv-gen2-d1-pass`。**
+**状态：WHP + `crosvm` + `virtio-gpu / gfxstream` 跨进程零拷贝 WinUI 3 全路线里程碑（A1–A3、PoC 1–4、B1–B2、C1–C3、D1、E1、F1–F5 及 v2 G1，协议 v1.9 / `WsaBridge 0.9.0`）已全部通过实机验收与独立 Review 闭环（2026-12-31）；历史 Hyper-V Gen 2 A1–D1 里程碑归档于 `milestone/hyperv-gen2-d1-pass`。**
 
-**下一项：A1–F5 全部既定阶段已完成并实机验收通过；v2 后续计划（G1 剪贴板/文件共享、G2 `virtio-snd` 音频、G3 桌面快捷方式/通知、G4 ARM64 转译评估、G5 本地 MSIX 打包与只读系统盘分离、G6 物理硬件边界复验）已登记于 [实施计划](implementation.md#g-v2-桌面互通生态扩展与-msix-打包发行规划中)，待按需排期启动。**
+**下一项：G2 — 原生音频输出与输入（`virtio-snd` → Windows WASAPI，见 [实施计划](implementation.md#g-v2-桌面互通生态扩展与-msix-打包发行规划中)）。**
 
 | 项目 | 当前记录 |
 |---|---|
@@ -14,8 +14,22 @@
 | WHP 运行时（F5） | `%LOCALAPPDATA%\WsaWhp\runtime\`：`crosvm.exe`（`9,387,008 B`，SHA-256 `26b9a4c202b32685...`，含 `whp-balloon-perf.patch` 与 `whp-net-dynamic.patch`）、`gfxstream_backend.dll`（`5,815,296 B`，SHA-256 `493530ed1b5c83ba...`，含 `WsaZcAttachReqV2` GPU LUID 握手）、`libslirp-0.dll`（`af8f2ed82fa4d3bd...`） |
 | WHP PoC 1–4 实测 | **全部通过（2026-12-29，普通用户 Medium Integrity）**：冷启动 109.1 s / 暖启动 12.5–16.1 s、SELinux `Enforcing`、真实 Intel Arc 140V Vulkan 1.4 / ANGLE GLES 3.2（零 SwiftShader）、跨进程零拷贝 WinUI 3（60 Hz `60.09 fps / P50 0.36 ms`；120 Hz **`118.51 fps / P50 0.33 ms / P95 0.46 ms`**，零 H.264、零 CPU 拷贝、零 TDR）、`libslirp` HTTP 200/301、非管理员 `AF_VSOCK` / `virtio-console` Named Pipe |
 | 历史 Gen 2 基线 | Git 标签 `milestone/hyperv-gen2-d1-pass`（`a6848e2`）：Gen 2 H.264 C2 `30.9 fps / P95 27.194 ms`，C3 双窗 `29.1–31.0 fps / P95 10.6–45.5 ms`，D1 `user` 无 ADB PASS |
-| 验收进度（WHP 路线） | **A1、A2、WHP PoC 1–4、A3、B1、B2、C1、C2、C3、D1、E1、F1、F2、F3、F4、F5 全部通过** |
+| 验收进度（WHP 路线） | **A1、A2、WHP PoC 1–4、A3、B1、B2、C1、C2、C3、D1、E1、F1、F2、F3、F4、F5、G1 全部通过** |
 | 已知未验证边界 | 1) 活动显示器 `DELL S3225QC`（`3840×2160`、最大 `120 Hz`）开启了 Windows 11 DRR（动态刷新率），空闲测量时 `DwmGetCompositionTimingInfo` 报告 `60.00 Hz`（脚本未调用 `SetDisplayConfig` 强改刷新率），因此 120 Hz 实测仍为来宾 120 Hz VSync 到宿主 Flip-Discard 全速零拷贝吞吐（`119.690–120.004 fps`），固定非 DRR 物理 120 Hz DWM 锁相与真实跨多 DPI 显示器拖动保持“未验证”；2) D1 使用仓库外自有校验密钥生成 `dev-keys` raw 构建，正式对外发布须替换为受保护外部密钥签名产生 `release-keys`；3) F2 已在 Intel Arc 140V 实机验证 `WsaZcAttachReqV2` GPU LUID 握手与对齐（`luid_matched=true`），NVIDIA/AMD 异构双卡机实机换卡热路径待有对应物理设备时复验；4) F4 已在真机 WHP 完成协议 v1.7 多指/触控笔/压感/倾角/橡皮擦与双窗零串触端到端实测，实体多点触控屏/数位笔硬件手势体验待接入物理触控设备时复验。 |
+
+### G1（WHP） — 2026-12-31 — 通过
+
+- **实现与构建：**
+  - **协议 v1.9 与来宾 `WsaBridge 0.9.0`（[WSL]）：** 更新 [docs/protocol.md](protocol.md)（新增 `0x0040 GetClipboard`、`0x0041 SetClipboard`、`0x0042 SharedList` 含 `afterPath`/`nextAfterPath` 分页、`0x0043..0x0045 SharedPut*` 含 `{"abort":true}` 异常清理、`0x0046 SharedGet` 20 字节二进制小端帧、`0x0047 SharedDelete` 与 `STORAGE_UNAVAILABLE` 错误码）；在 `aosp-overlays/wsa-bridge/` 新增 `ClipboardController.java`、`SharedFolderController.java`（严格限定于 `/storage/emulated/0/Download/WindowsShared`，逐级 `Os.lstat` 拒绝符号链接/路径穿越/保留名，基于 `listFiles()` `readdir` 原地更新大小写重命名）、`WsaSharedDocumentsProvider.java`（`org.wsa.bridge.shared`，`ROOT_DOC_ID="shared:"` 接入 Android「文件」侧边栏并支持 `ContentResolver.notifyChange` 自动刷新），并在 `InputInjector.java` 为 `pointerEvent`/`injectFastPointerMove` 补齐 `TOOL_TYPE_FINGER` 与 `KeyEvent.normalizeMetaState`；`stage-aosp-overlays.sh` + `verify-aosp-tree.sh`（7/7 PASS）+ `m -j8 WsaBridge systemextimage` 并打包至 `%LOCALAPPDATA%\WsaWhp\images\c2`（`os_img_sha256=845f6199ebbedfc0...`）；
+  - **Windows 宿主全栈（[Windows 原生]）：** 更新 `host/core/BridgeProtocol.{h,cpp}` 与 `host/src/Wsa.Host.Bridge/BridgeProtocol.cs`（v1.9，含逐块流式 `SharedPutFileBegin/Chunk/Commit/Abort` 与 `SharedGetChunk`），在 `host/daemon/` 新增 `ClipboardSync.{h,cpp}`（`HWND_MESSAGE` + `AddClipboardFormatListener`、先 `OpenClipboard` 防锁屏误判为空、锁屏挂起恢复、防环路序列抑制）和 `SharedFolderSync.{h,cpp}`（缺省 `%USERPROFILE%\Downloads\WSA`、`FindFirstChangeNotificationW` + 周期对账、Unicode `LCMapStringEx(LCMAP_LOWERCASE)` 大小写折叠对账防误删、256 页游标拉齐与 `FILE_ATTRIBUTE_REPARSE_POINT` 拦截），在 `BridgeGateway` 将 256 KiB 文件传输与磁盘 I/O/SHA-256 移出 `m_bridgeMutex` 保证大文件同步期间窗口输入/缩放零卡顿，修复 `ZeroCopyCore.cpp` `PIPE_UNLIMITED_INSTANCES` 消除 UI 进程退出即重拉时的 `ERROR_PIPE_BUSY`，并在 `wsa-ctl` 新增 `clipboard`、`shared`、`screenshot` 及窗内交互子命令。全部 C++ 与 .NET 项目 Release x64 0 警告 0 错误编通。
+- **独立 Review 闭环记录（三轮代码合规 + 模拟真实人类实机操作审查）：**
+  - 提交用户本次指定的独立 Review 模型开展代码审计与独立 WHP 实机交互测试（无 `--console-pipe`、0 ADB、Medium Integrity）：第 1 轮发现 `WsaSharedDocumentsProvider` 空根 ID 导致点击侧边栏报错、`pointerEvent` `TOOL_TYPE_UNKNOWN` 无法单击打开 `DocumentsUI` 目录卡片、仅大小写重命名触发互删、`SharedList` >52 KiB 未分页、上传读盘异常未清理会话及长持锁阻塞窗口输入、锁屏下 `IsClipboardFormatAvailable` 误判空剪贴板共 6 项问题；第 2 轮实机验证前 5 项通过（含 671 文件分页及 16 MiB 上传并发 `0.07 s` 窗口 resize），并捕获 Android FUSE `getCanonicalFile()` 回显输入大小写导致次轮大小写回滚的子问题；改为 `listFiles()` `readdir` 目录项比对后，第 3 轮终审完成代码、安全边界与实机多窗口/文件侧边栏自动刷新/双向大小写重命名/中英文剪贴板+IME 实测，给出明确 **`VERDICT: PASS`**。
+- **实际命令与结果（全部为 Windows 普通用户 Medium Integrity `S-1-16-8192`、0 个 `adb.exe`，结束后 0 残留进程）：**
+  - **G1 专项验收**：`tools\probe-whp-g1.ps1` → **`result=PASS`**（`protocol=1.9`、`files_app_zerocopy=PASS(691200/691200)`、`documents_provider_ui_browse=PASS`、窗内 `Ctrl+V` 粘贴 + 中文 IME + `Ctrl+A`/`Ctrl+C` 回传宿主一致且 2.0 s `clipboard_zero_echo_loop=PASS`、2.5 MiB 宿主→来宾与 1.5 MiB 来宾→宿主自动同步 SHA-256 一致、双向删除与双向大小写重命名 `CaseRenameTest.txt → CASERENAMETEST.txt → caserenametest.TXT` 跨 3 轮对账精确保持大小写与内容、NTFS Junction 与来宾软链严格拒绝、`guest_getenforce=Enforcing`、`wsa_bridge_avc_denials=0`、`daemon_exit_code=0`）；
+  - **C1 协议 v1.9 回归（必跑）**：`tools\probe-whp-c1.ps1 -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\g1-c1-reg"` → **`checks_passed=26/26`、`result=PASS`**（`server=org.wsa.bridge/0.9.0`、`minor=9`、0 AVC）；
+  - **F3 守护进程与内存回收回归**：`tools\probe-whp-f3.ps1 -SkipBuild -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\g1-f3-reg"` → **`PASS`**（`protocol=1.9`、二次热启 **`0.68 s`**、`balloon=1536 MiB`、工作集 **`4750.3 → 53.5 MiB`（净回收 `4696.8 MiB`）**、自动放气 `0 MiB`、`pe_mf_codec_imports=0`、0 残留、0 AVC）。
+- **证据位置（不提交仓库）：** `%LOCALAPPDATA%\WsaWhp\logs\{g1,g1-c1-reg,g1-f3-reg,g1-review-r2,g1-review-r3}\`。
+- **下一步：** G2 — 原生音频输出与输入（`crosvm` Windows `virtio-snd` → WASAPI + 来宾 `virtio_snd.ko` 与 Android Audio HAL 集成验收及独立 Review 闭环）。
 
 ### F5（WHP） — 2026-12-30 — 通过
 

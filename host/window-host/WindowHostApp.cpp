@@ -2,6 +2,8 @@
 #include "WindowHostApp.h"
 #include "../tests/AcceptanceSuite.h"
 
+#include <shellapi.h>
+
 using namespace winrt;
 using namespace Microsoft::UI::Dispatching;
 using namespace Microsoft::UI::Windowing;
@@ -188,6 +190,14 @@ JsonObject WindowHostApp::HandleDaemonUiRpc(const JsonObject& req)
     if (cmd == "close_window")
     {
         return HandleDaemonCloseWindow(req);
+    }
+    if (cmd == "screenshot_window")
+    {
+        return HandleDaemonScreenshotWindow(req);
+    }
+    if (cmd == "resize_window")
+    {
+        return HandleDaemonResizeWindow(req);
     }
     if (cmd == "open_launcher")
     {
@@ -393,6 +403,103 @@ JsonObject WindowHostApp::HandleDaemonCloseWindow(const JsonObject& req)
     return resp;
 }
 
+JsonObject WindowHostApp::HandleDaemonScreenshotWindow(const JsonObject& req)
+{
+    const uint32_t winId = static_cast<uint32_t>(req.GetNamedNumber(L"windowId", 0));
+    const std::wstring path = req.GetNamedString(L"path", L"").c_str();
+    if (winId == 0 || path.empty())
+    {
+        return MakeUiErr("screenshot_window requires windowId and path");
+    }
+    std::shared_ptr<AndroidWindow> target;
+    {
+        std::lock_guard lk(m_windowsMutex);
+        for (const auto& w : m_windows)
+        {
+            if (w->windowId == winId)
+            {
+                target = w;
+                break;
+            }
+        }
+    }
+    if (!target || !target->surface)
+    {
+        return MakeUiErr("windowId surface not found: " + std::to_string(winId));
+    }
+    std::filesystem::path outPath(path);
+    std::error_code ec;
+    if (outPath.has_parent_path())
+    {
+        std::filesystem::create_directories(outPath.parent_path(), ec);
+    }
+    target->surface->RequestScreenshot(outPath);
+    const bool saved = target->surface->WaitForScreenshot(std::chrono::seconds(12));
+    if (!saved)
+    {
+        return MakeUiErr("timed out waiting for non-black zero-copy screenshot");
+    }
+    auto resp = MakeUiOk();
+    resp.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(winId));
+    resp.SetNamedValue(L"path", JsonValue::CreateStringValue(winrt::hstring(outPath.wstring())));
+    resp.SetNamedValue(L"width", JsonValue::CreateNumberValue(target->counters.currentWidth.load()));
+    resp.SetNamedValue(L"height", JsonValue::CreateNumberValue(target->counters.currentHeight.load()));
+    resp.SetNamedValue(
+        L"nonBlack",
+        JsonValue::CreateNumberValue(static_cast<double>(target->counters.screenshotNonBlack.load())));
+    resp.SetNamedValue(
+        L"totalPixels",
+        JsonValue::CreateNumberValue(static_cast<double>(target->counters.screenshotTotalPixels.load())));
+    resp.SetNamedValue(
+        L"framesPresented",
+        JsonValue::CreateNumberValue(static_cast<double>(target->counters.framesPresented.load())));
+    return resp;
+}
+
+JsonObject WindowHostApp::HandleDaemonResizeWindow(const JsonObject& req)
+{
+    const uint32_t winId = static_cast<uint32_t>(req.GetNamedNumber(L"windowId", 0));
+    const uint32_t newW = static_cast<uint32_t>(req.GetNamedNumber(L"width", 0));
+    const uint32_t newH = static_cast<uint32_t>(req.GetNamedNumber(L"height", 0));
+    if (winId == 0 || newW < 64 || newH < 64)
+    {
+        return MakeUiErr("resize_window requires windowId and width/height >= 64");
+    }
+    std::shared_ptr<AndroidWindow> target;
+    {
+        std::lock_guard lk(m_windowsMutex);
+        for (const auto& w : m_windows)
+        {
+            if (w->windowId == winId)
+            {
+                target = w;
+                break;
+            }
+        }
+    }
+    if (!target)
+    {
+        return MakeUiErr("windowId not found: " + std::to_string(winId));
+    }
+    const uint32_t newDpi = static_cast<uint32_t>(
+        req.GetNamedNumber(L"densityDpi", target->densityDpi.load()));
+    const auto fitted = FitDisplaySize(static_cast<int32_t>(newW), static_cast<int32_t>(newH));
+    RunOnUi([&target, fitted] { target->ResizeClient(fitted.width, fitted.height); });
+    const bool ok = ApplyGeometry(*target, fitted.width, fitted.height, newDpi);
+    if (!ok)
+    {
+        return MakeUiErr("ApplyGeometry failed for window " + std::to_string(winId));
+    }
+    auto resp = MakeUiOk();
+    resp.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(winId));
+    resp.SetNamedValue(L"width", JsonValue::CreateNumberValue(target->width.load()));
+    resp.SetNamedValue(L"height", JsonValue::CreateNumberValue(target->height.load()));
+    resp.SetNamedValue(L"densityDpi", JsonValue::CreateNumberValue(target->densityDpi.load()));
+    resp.SetNamedValue(
+        L"geometryVersion", JsonValue::CreateNumberValue(target->geometryVersion.load()));
+    return resp;
+}
+
 void WindowHostApp::OpenLauncherWindow()
 {
     if (m_launcherOpen.load(std::memory_order_acquire) && m_launcherWindow)
@@ -427,8 +534,11 @@ void WindowHostApp::OpenLauncherWindow()
     refreshBtn.Content(box_value(L"Refresh"));
     Button reclaimBtn;
     reclaimBtn.Content(box_value(L"Reclaim RAM"));
+    Button sharedBtn;
+    sharedBtn.Content(box_value(L"Open Shared Folder"));
     toolbar.Children().Append(refreshBtn);
     toolbar.Children().Append(reclaimBtn);
+    toolbar.Children().Append(sharedBtn);
     layout.Children().Append(toolbar);
 
     TextBlock statusText;
@@ -544,6 +654,31 @@ void WindowHostApp::OpenLauncherWindow()
                        + L" MiB")
                     : std::wstring(resp.GetNamedString(L"error", L"reclaim rejected").c_str());
                 m_uiDispatcher.TryEnqueue([statusText, msg] { statusText.Text(msg); });
+            }
+            catch (const std::exception& e)
+            {
+                const auto msg = Widen(e.what());
+                m_uiDispatcher.TryEnqueue([statusText, msg] { statusText.Text(msg); });
+            }
+            winrt::uninit_apartment();
+        }).detach();
+    });
+    sharedBtn.Click([this, statusText](IInspectable const&, RoutedEventArgs const&) {
+        std::thread([this, statusText] {
+            winrt::init_apartment(apartment_type::multi_threaded);
+            try
+            {
+                JsonObject req;
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"shared_status"));
+                const auto resp = m_daemonClient->Call(req, std::chrono::seconds(10));
+                const std::wstring dir = resp.GetNamedString(L"hostRoot", L"").c_str();
+                if (!dir.empty())
+                {
+                    ::ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    m_uiDispatcher.TryEnqueue([statusText, dir] {
+                        statusText.Text(L"Opened shared folder: " + dir);
+                    });
+                }
             }
             catch (const std::exception& e)
             {

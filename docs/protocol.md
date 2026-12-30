@@ -1,4 +1,4 @@
-# 宿主桥协议 v1.8
+# 宿主桥协议 v1.9
 
 Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBridge](../aosp-overlays/wsa-bridge/README.md)，宿主 [Wsa.Host.Bridge](../host/README.md)。本文是两端的共同规范；改协议时两端与本文同一提交更新。
 
@@ -31,7 +31,7 @@ Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBrid
 | 8 | u32 | `requestId` | 宿主为每个请求分配，非 0；响应与错误回填同一值 |
 | 12 | u32 | `length` | 负载字节数 |
 
-- JSON 负载（UTF-8 对象）上限 **64 KiB**；`InstallData` 和 `VideoFrame` 二进制负载上限 **1 MiB**。来宾在读取负载**之前**按类型检查 `length`，超限即回 `MESSAGE_TOO_LARGE` 并断开，不读取或缓存超限数据。
+- JSON 负载（UTF-8 对象）上限 **64 KiB**；`InstallData`、`SharedPutData`、`SharedGet` 响应及历史 `VideoFrame` 二进制负载上限 **1 MiB**。来宾在读取负载**之前**按类型检查 `length`，超限即回 `MESSAGE_TOO_LARGE` 并断开，不读取或缓存超限数据。
 - 来宾收到帧头后，负载必须在 30 秒内收齐，否则断开。连接建立后 10 秒内必须收到 `Hello`。
 - 宿主对每个请求设置超时：一般请求 30 秒，`InstallCommit` 180 秒。来宾单次写超时 30 秒；同时最多保留 4 条连接（含尚未握手的），超出的连接被立即关闭。
 
@@ -39,7 +39,7 @@ Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBrid
 
 | type | 名称 | 方向 | 负载 | 成功响应负载 |
 |---|---|---|---|---|
-| `0x0001` | `Hello` | 宿主→来宾 | `{"major":1,"minor":N,"client":"..."}` | `{"major":1,"minor":min(N,8),"server":"...","sessionId":"<16 hex>","maxJson":65536,"maxData":1048576,"sdk":37,"fingerprint":"...","buildType":"user|userdebug","buildTags":"dev-keys|release-keys|test-keys","secure":true,"debuggable":false,"selinuxEnforced":true,"adbTcpPort":-1}` |
+| `0x0001` | `Hello` | 宿主→来宾 | `{"major":1,"minor":N,"client":"..."}` | `{"major":1,"minor":min(N,9),"server":"...","sessionId":"<16 hex>","maxJson":65536,"maxData":1048576,"sdk":37,"fingerprint":"...","buildType":"user|userdebug","buildTags":"dev-keys|release-keys|test-keys","secure":true,"debuggable":false,"selinuxEnforced":true,"adbTcpPort":-1}` |
 | `0x0002` | `Ping` | 宿主→来宾 | 空 | `{}` |
 | `0x0010` | `InstallBegin` | 宿主→来宾 | `{"packageName":"...","size":N,"sha256":"<64 hex>"}` | `{}` |
 | `0x0011` | `InstallData` | 宿主→来宾 | APK 字节片段 | 无（出错时回 `Error`） |
@@ -51,7 +51,15 @@ Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBrid
 | `0x0023` | `SetFocus` | 宿主→来宾 | `{"windowId":W,"focused":true}` | `{"windowId":W,"focused":true}` |
 | `0x0024` | `Input` | 宿主→来宾 | `{"windowId":W,"geometryVersion":G,"kind":"pointer|scroll|key|text|touch",...}`；v1.5 新增 `scroll` 与 `text`；v1.7 新增多点触控与触控笔 `touch`（`pointers[]`、`actionIndex`、压感/接触尺寸/倾角、`toolType`） | `{"windowId":W,"accepted":true,"kind":"..."}` |
 | `0x0025` | `FastInput` | 宿主→来宾 | v1.6 32 字节单向高频输入（`kind=1` pointer_move / `kind=2` scroll）；v1.7 扩展变长二进制多指移动帧（`kind=3` touch_move，16 + 28×N 字节，上限 296 字节），均不回包 | 无（单向 Fire-and-Forget） |
-| `0x0026` | `SetNetworkConfig` | 宿主→来宾 | v1.8（需 `minor >= 8`）：`{"httpProxy":{"enabled":bool,"host":"...","port":N,"useVsockTunnel":bool,"exclusionList":"..."}}` | `{"httpProxyEnabled":bool,"appliedProxy":"host:port|","tunnelPort":N}` |
+| `0x0026` | `SetNetworkConfig` | 宿主→来宾 | v1.8（需 `minor >= 8`）：`{"httpProxy":{"enabled":bool,"host":"...","port":N,"useVsockTunnel":bool,"exclusionList":"..."}}` | `{"httpProxyEnabled":bool,"appliedProxy":"host:port\|","tunnelPort":N}` |
+| `0x0040` | `GetClipboard` | 宿主→来宾 | v1.9（需 `minor >= 9`）：`{"knownSeq":N}` | `{"changed":bool,"seq":N,"origin":"guest\|host\|none","hasText":bool,"text":"..."}` |
+| `0x0041` | `SetClipboard` | 宿主→来宾 | v1.9（需 `minor >= 9`）：`{"text":"..."}`（空串清空） | `{"seq":N,"length":M,"unchanged":bool}` |
+| `0x0042` | `SharedList` | 宿主→来宾 | v1.9（需 `minor >= 9`）：`{}` 或分页游标 `{"afterPath":"..."}` | `{"storageReady":bool,"guestRoot":"/storage/emulated/0/Download/WindowsShared","truncated":bool,"nextAfterPath":"...","entries":[{"path":"...","isDir":bool,"size":N,"mtimeMs":T},...]}` |
+| `0x0043` | `SharedPutBegin` | 宿主→来宾 | v1.9（需 `minor >= 9`）：目录 `{"path":"...","isDir":true,"mtimeMs":T}`；文件 `{"path":"...","isDir":false,"size":N,"mtimeMs":T,"sha256":"<64 hex>"}` | 目录：`{"path":"...","isDir":true,"size":0,"mtimeMs":T}`；文件：`{}` |
+| `0x0044` | `SharedPutData` | 宿主→来宾 | v1.9：共享文件二进制字节块（≤ 1 MiB，与 `SharedPutBegin` 同 `requestId`） | 无（出错留到 `SharedPutCommit` 返回） |
+| `0x0045` | `SharedPutCommit` | 宿主→来宾 | v1.9：正常提交 `{}`；宿主读盘中止清理 `{"abort":true}`（与 `SharedPutBegin` 同 `requestId`） | 提交：`{"path":"...","isDir":false,"size":N,"mtimeMs":T}`；中止：`{"path":"...","aborted":true}` |
+| `0x0046` | `SharedGet` | 宿主→来宾 | v1.9（需 `minor >= 9`）：`{"path":"...","offset":N,"maxBytes":M}` | 二进制帧 `0x8046`：20 字节小端头 `[u32 flags(bit0=eof), u64 totalSize, u64 mtimeMs]` + 原始文件字节（总长 ≤ 1 MiB） |
+| `0x0047` | `SharedDelete` | 宿主→来宾 | v1.9（需 `minor >= 9`）：`{"path":"..."}` | `{"path":"...","deleted":bool}` |
 | `0x8000 \| type` | 响应 | 来宾→宿主 | 见上 | |
 | `0xFFFF` | `Error` | 来宾→宿主 | `{"code":"...","message":"...","fatal":bool}` | |
 
@@ -148,6 +156,16 @@ WHP 路线彻底移除来宾 `MediaCodec` H.264 编码器、私有 `VirtualDispl
    - 来宾 `WsaBridge` 在本机环回 `127.0.0.1:18080` 启动轻量 `ProxyTunnel`（将接受的环回 TCP 连接桥接至 `AF_VSOCK(CID=2, port=0x5755/22357)`），并通过 `Settings.Global.HTTP_PROXY` 写入 `127.0.0.1:18080`（触发 Android 17 `ConnectivityService` 立即广播 `PROXY_CHANGE_ACTION`）；若为局域网/公网直连代理（`useVsockTunnel=false`）则直接写入 `host:port`；关闭代理时写入 `":0"` 清空全局代理并停止隧道；
    - 会话异常断开时，若本会话曾启用过 `useVsockTunnel` 隧道，`WsaBridge` 自动停用隧道并清空 `":0"`，防止来宾残留失效代理。
 
+### v1.9 双向剪贴板与受控文件共享扩展
+
+1. **双向纯文本剪贴板同步（`0x0040 GetClipboard`、`0x0041 SetClipboard`，需 `minor >= 9`）：**
+   - 来宾 `WsaBridge` 持有平台签名权限 `READ_CLIPBOARD_IN_BACKGROUND` 与 `SUPPRESS_CLIPBOARD_ACCESS_NOTIFICATION`，在主线程监听 `ClipboardManager` 变化并维护单调递增 `seq` 与来源标记 `origin`（`"guest"` / `"host"` / `"none"`）。
+   - 宿主监听 Win32 `AddClipboardFormatListener`（`CF_UNICODETEXT`），变更或窗口激活/`Ctrl+V` 时调用 `SetClipboard` 推送到 Android（上限 16,384 UTF-16 字符且 UTF-8 ≤ 32 KiB，代理对跨编码边界安全截断）；宿主按需或定期以 `knownSeq` 调用 `GetClipboard` 拉取来宾新复制的文本并写回 Windows 剪贴板。两端均对比序号与内容摘要抑制自身回显，杜绝死循环；空闲内存回收（`idleReclaimed=true` 且无活动窗口）期间暂停来宾侧轮询。
+2. **受控隔离目录共享（`0x0042 SharedList`、`0x0043..0x0045 SharedPut*`、`0x0046 SharedGet`、`0x0047 SharedDelete`，需 `minor >= 9`）：**
+   - 严格限定在宿主受控目录（缺省 `%USERPROFILE%\Downloads\WSA`）与来宾独立目录 `/storage/emulated/0/Download/WindowsShared` 之间双向同步，**绝不暴露宿主整个用户盘或任意来宾路径**。
+   - 路径校验：所有 `path` 必须为规范化相对路径（`/` 分隔，深度 ≤ 16，总长 ≤ 512 字节）；两端严格拒绝空段、`.`、`..`、`\`、控制字符、Windows 保留设备名（`CON`/`NUL`/`COM1` 等）、内部暂存前缀 `.wsa_tmp_*` 以及任何符号链接（来宾逐级 `Os.lstat` 检查 `S_ISLNK`，宿主检查 `FILE_ATTRIBUTE_REPARSE_POINT`）与 `canonicalPath` 越界。
+   - 流式传输与原子落盘：`SharedList` 支持可选 `afterPath` 分页游标直至 `truncated=false`；文件上传（`SharedPutBegin` + 零或多帧 `SharedPutData` + `SharedPutCommit`）使用同一 `requestId` 流式分块（宿主逐帧加锁可与窗口输入并发交错）写入最大 512 MiB 文件，若宿主读盘异常可发 `SharedPutCommit({"abort":true})` 立即清理暂存文件；正常提交校验字节数与 SHA-256、`fsync` 后原子重命名至目标路径并触发 `MediaScannerConnection` 与 `WsaSharedDocumentsProvider`（`org.wsa.bridge.shared`，根 `documentId="shared:"`）内容变更通知；文件下载（`SharedGet`）返回带 20 字节二进制小端头（`eof`、`totalSize`、`mtimeMs`）的原始字节块（无 Base64 膨胀）。
+
 ### v1.3 发行观察扩展
 
 `minor >= 3` 的客户端可在 `OpenApp` 发送 `stringExtras`，约束沿用上表；只有目标 Activity 收到这些 Intent 字符串。`Hello` 还返回真实 `buildType`、build tags、`ro.secure`、APK/bridge `debuggable`、SELinux enforcing 状态和有效 ADB TCP 端口。没有配置端口时 `adbTcpPort=-1`。这些只读字段让发行验收不依赖开放 ADB 或 guest shell。
@@ -180,6 +198,7 @@ WHP 路线彻底移除来宾 `MediaCodec` H.264 编码器、私有 `VirtualDispl
 | `INSTALL_FAILED` | 否 | 安装校验或 PackageInstaller 失败 |
 | `LAUNCH_FAILED` | 否 | 包或 Activity 不存在、未导出，或 task 未出现 |
 | `INPUT_REJECTED` | 否 | 窗口未获焦点、geometry version 失配、InputManager 拒绝或目标事件无法注入 |
+| `STORAGE_UNAVAILABLE` | 否 | 来宾共享外部存储（`/storage/emulated/0`）尚未挂载就绪 |
 | `NOT_IMPLEMENTED` | 否 | 已定义但当前版本未实现 |
 | `INTERNAL` | 否 | 来宾内部错误 |
 
@@ -187,4 +206,4 @@ WHP 路线彻底移除来宾 `MediaCodec` H.264 编码器、私有 `VirtualDispl
 
 ## 权限边界
 
-来宾代理只提供上表操作：不执行 shell 命令、不读写宿主指定的来宾路径、不暴露 ADB。安装内容只来自本连接传入的字节；代理拒绝安装或替换自身包。
+来宾代理只提供上表操作：不执行 shell 命令、不读写任意来宾系统路径（文件共享严格沙盒化在 `/storage/emulated/0/Download/WindowsShared` 并拒绝一切符号链接与路径穿越）、不暴露 ADB。安装内容只来自本连接传入的字节；代理拒绝安装或替换自身包。

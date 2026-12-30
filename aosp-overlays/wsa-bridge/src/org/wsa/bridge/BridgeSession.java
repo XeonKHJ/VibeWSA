@@ -33,6 +33,7 @@ final class BridgeSession implements Runnable {
     private String sessionId;
     private int protocolMinor;
     private AppOperations.PendingInstall install;
+    private SharedFolderController.PendingPut sharedPut;
     private boolean sessionConfiguredProxy;
     private volatile boolean replaced;
 
@@ -58,6 +59,10 @@ final class BridgeSession implements Runnable {
             if (install != null) {
                 install.abandon();
                 install = null;
+            }
+            if (sharedPut != null) {
+                sharedPut.abandon();
+                sharedPut = null;
             }
             if (sessionConfiguredProxy) {
                 operations.clearProxyTunnelQuietly();
@@ -169,6 +174,37 @@ final class BridgeSession implements Runnable {
                 JSONObject netResp = operations.setNetworkConfig(json(frame));
                 sessionConfiguredProxy = netResp.optBoolean("httpProxyEnabled", false);
                 respond(frame, netResp);
+                return;
+            case Protocol.GET_CLIPBOARD:
+                requireMinor(9, "GetClipboard");
+                respond(frame, operations.getClipboard(json(frame)));
+                return;
+            case Protocol.SET_CLIPBOARD:
+                requireMinor(9, "SetClipboard");
+                respond(frame, operations.setClipboard(json(frame)));
+                return;
+            case Protocol.SHARED_LIST:
+                requireMinor(9, "SharedList");
+                respond(frame, operations.sharedList(
+                        frame.payload.length == 0 ? new JSONObject() : json(frame)));
+                return;
+            case Protocol.SHARED_PUT_BEGIN:
+                sharedPutBegin(frame);
+                return;
+            case Protocol.SHARED_PUT_DATA:
+                sharedPutData(frame);
+                return;
+            case Protocol.SHARED_PUT_COMMIT:
+                sharedPutCommit(frame);
+                return;
+            case Protocol.SHARED_GET:
+                requireMinor(9, "SharedGet");
+                connection.writeResponse(
+                        frame.type, frame.requestId, operations.sharedGetChunk(json(frame)));
+                return;
+            case Protocol.SHARED_DELETE:
+                requireMinor(9, "SharedDelete");
+                respond(frame, operations.sharedDelete(json(frame)));
                 return;
             default:
                 throw new BridgeError("UNKNOWN_TYPE",
@@ -287,6 +323,68 @@ final class BridgeSession implements Runnable {
         } catch (JSONException e) {
             throw new IllegalStateException(e);
         }
+    }
+
+    private void requireMinor(int minMinor, String opName) throws BridgeError {
+        if (protocolMinor < minMinor) {
+            throw BridgeError.badRequest(
+                    opName + " requires protocol minor " + minMinor);
+        }
+    }
+
+    private void sharedPutBegin(Connection.Frame frame) throws BridgeError, IOException {
+        requireMinor(9, "SharedPutBegin");
+        if (sharedPut != null) {
+            throw BridgeError.badRequest("a SharedPut is already in progress");
+        }
+        JSONObject[] immediateDirOut = new JSONObject[1];
+        SharedFolderController.PendingPut pending =
+                operations.sharedBeginPut(frame.requestId, json(frame), immediateDirOut);
+        if (pending == null) {
+            respond(frame, immediateDirOut[0] != null ? immediateDirOut[0] : new JSONObject());
+            return;
+        }
+        sharedPut = pending;
+        respond(frame, new JSONObject());
+    }
+
+    private void sharedPutData(Connection.Frame frame) throws BridgeError {
+        requireMinor(9, "SharedPutData");
+        if (sharedPut == null || sharedPut.requestId != frame.requestId) {
+            throw BridgeError.badRequest("no SharedPut in progress for this requestId");
+        }
+        sharedPut.write(frame.payload);
+    }
+
+    private void sharedPutCommit(Connection.Frame frame) throws BridgeError, IOException {
+        requireMinor(9, "SharedPutCommit");
+        JSONObject req = frame.payload.length == 0 ? new JSONObject() : json(frame);
+        boolean abort = req.optBoolean("abort", false);
+        if (sharedPut == null || sharedPut.requestId != frame.requestId) {
+            if (abort) {
+                try {
+                    respond(frame, new JSONObject().put("aborted", true));
+                } catch (JSONException e) {
+                    throw new IllegalStateException(e);
+                }
+                return;
+            }
+            throw BridgeError.badRequest("no SharedPut in progress for this requestId");
+        }
+        SharedFolderController.PendingPut pending = sharedPut;
+        sharedPut = null;
+        if (abort) {
+            pending.abandon();
+            try {
+                respond(frame, new JSONObject()
+                        .put("path", pending.relPath)
+                        .put("aborted", true));
+            } catch (JSONException e) {
+                throw new IllegalStateException(e);
+            }
+            return;
+        }
+        respond(frame, pending.commit());
     }
 
     private void setFocus(Connection.Frame frame) throws BridgeError, IOException {

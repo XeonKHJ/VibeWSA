@@ -8,9 +8,10 @@ public static class BridgeProtocol
     public const uint Magic = 0x42415357;
     public const int HeaderSize = 16;
     public const int Major = 1;
-    public const int Minor = 8;
+    public const int Minor = 9;
     public const int MaxJson = 64 * 1024;
     public const int MaxData = 1024 * 1024;
+    public const int SharedGetHeaderSize = 20;
     public const int FastInputSize = 32;
     public const int FastInputMaxSize = 296;
 
@@ -29,6 +30,14 @@ public static class BridgeProtocol
     public const ushort SetNetworkConfig = 0x0026;
     public const ushort StreamHello = 0x0030;
     public const ushort VideoFrame = 0x0031;
+    public const ushort GetClipboard = 0x0040;
+    public const ushort SetClipboard = 0x0041;
+    public const ushort SharedList = 0x0042;
+    public const ushort SharedPutBegin = 0x0043;
+    public const ushort SharedPutData = 0x0044;
+    public const ushort SharedPutCommit = 0x0045;
+    public const ushort SharedGet = 0x0046;
+    public const ushort SharedDelete = 0x0047;
     public const ushort Response = 0x8000;
     public const ushort Error = 0xFFFF;
 

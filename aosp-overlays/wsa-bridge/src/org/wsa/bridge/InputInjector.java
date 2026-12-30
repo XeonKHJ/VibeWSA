@@ -132,21 +132,30 @@ final class InputInjector {
         long now = SystemClock.uptimeMillis();
         float clampedPressure = (Float.isFinite(pressure) && pressure > 0f)
                 ? Math.min(pressure, 1.0f) : 1.0f;
+        MotionEvent.PointerProperties prop = new MotionEvent.PointerProperties();
+        prop.id = 0;
+        prop.toolType = MotionEvent.TOOL_TYPE_FINGER;
+        MotionEvent.PointerCoords coord = new MotionEvent.PointerCoords();
+        coord.x = x;
+        coord.y = y;
+        coord.pressure = clampedPressure;
+        coord.size = 1.0f;
         MotionEvent event = MotionEvent.obtain(
                 state.downTime,
                 now,
                 MotionEvent.ACTION_MOVE,
-                x,
-                y,
-                clampedPressure,
-                1.0f,
-                metaState,
+                1,
+                new MotionEvent.PointerProperties[] {prop},
+                new MotionEvent.PointerCoords[] {coord},
+                KeyEvent.normalizeMetaState(metaState),
+                0,
                 1.0f,
                 1.0f,
                 0,
                 0,
                 InputDevice.SOURCE_TOUCHSCREEN,
-                displayId);
+                displayId,
+                0);
         try {
             if (displayId != Display.DEFAULT_DISPLAY) {
                 inputManager.injectInputEvent(event, InputEventInjectionSync.WAIT_FOR_RESULT);
@@ -189,7 +198,7 @@ final class InputInjector {
                 1,
                 new MotionEvent.PointerProperties[] {prop},
                 new MotionEvent.PointerCoords[] {coord},
-                metaState,
+                KeyEvent.normalizeMetaState(metaState),
                 0,
                 1.0f,
                 1.0f,
@@ -261,7 +270,7 @@ final class InputInjector {
                 pointerCount,
                 props,
                 coords,
-                metaState,
+                KeyEvent.normalizeMetaState(metaState),
                 0,
                 1.0f,
                 1.0f,
@@ -445,7 +454,7 @@ final class InputInjector {
                 count,
                 props,
                 coords,
-                request.optInt("metaState", 0),
+                KeyEvent.normalizeMetaState(request.optInt("metaState", 0)),
                 0,
                 1.0f,
                 1.0f,
@@ -563,7 +572,7 @@ final class InputInjector {
                 1,
                 new MotionEvent.PointerProperties[] {prop},
                 new MotionEvent.PointerCoords[] {coord},
-                request.optInt("metaState", 0),
+                KeyEvent.normalizeMetaState(request.optInt("metaState", 0)),
                 0,
                 1.0f,
                 1.0f,
@@ -628,21 +637,30 @@ final class InputInjector {
             throw BridgeError.badRequest(
                     "pointer coordinate must be within 0..width and 0..height");
         }
+        MotionEvent.PointerProperties prop = new MotionEvent.PointerProperties();
+        prop.id = 0;
+        prop.toolType = MotionEvent.TOOL_TYPE_FINGER;
+        MotionEvent.PointerCoords coord = new MotionEvent.PointerCoords();
+        coord.x = (float) x;
+        coord.y = (float) y;
+        coord.pressure = pressure;
+        coord.size = pressure == 0 ? 0.0f : 1.0f;
         MotionEvent event = MotionEvent.obtain(
                 downTime,
                 now,
                 action,
-                (float) x,
-                (float) y,
-                pressure,
-                pressure == 0 ? 0.0f : 1.0f,
-                request.optInt("metaState", 0),
+                1,
+                new MotionEvent.PointerProperties[] {prop},
+                new MotionEvent.PointerCoords[] {coord},
+                KeyEvent.normalizeMetaState(request.optInt("metaState", 0)),
+                0,
                 1.0f,
                 1.0f,
                 0,
                 0,
                 InputDevice.SOURCE_TOUCHSCREEN,
-                displayId);
+                displayId,
+                0);
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
             state.pointerDown = false;
             state.downTime = 0;
@@ -679,8 +697,8 @@ final class InputInjector {
                 action,
                 keyCode,
                 Math.max(0, request.optInt("repeatCount", 0)),
-                request.optInt("metaState", 0),
-                0,
+                KeyEvent.normalizeMetaState(request.optInt("metaState", 0)),
+                KeyCharacterMap.VIRTUAL_KEYBOARD,
                 request.optInt("scanCode", 0),
                 0,
                 InputDevice.SOURCE_KEYBOARD,

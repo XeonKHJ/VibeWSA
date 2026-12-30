@@ -38,11 +38,21 @@ constexpr uint16_t kSetFocus = 0x0023;
 constexpr uint16_t kInput = 0x0024;
 constexpr uint16_t kFastInput = 0x0025;
 constexpr uint16_t kSetNetworkConfig = 0x0026;
+constexpr uint16_t kGetClipboard = 0x0040;
+constexpr uint16_t kSetClipboard = 0x0041;
+constexpr uint16_t kSharedList = 0x0042;
+constexpr uint16_t kSharedPutBegin = 0x0043;
+constexpr uint16_t kSharedPutData = 0x0044;
+constexpr uint16_t kSharedPutCommit = 0x0045;
+constexpr uint16_t kSharedGet = 0x0046;
+constexpr uint16_t kSharedDelete = 0x0047;
 constexpr uint16_t kResponse = 0x8000;
 constexpr uint16_t kError = 0xffff;
 constexpr uint32_t kProxyVsockPort = 22357;
 constexpr uint32_t kMaxJson = 64 * 1024;
 constexpr uint32_t kMaxData = 1024 * 1024;
+constexpr size_t kSharedGetHeaderSize = 20;
+constexpr uint64_t kMaxSharedFileSize = 512ULL * 1024ULL * 1024ULL;
 
 constexpr uint8_t kFastInputPointerMove = 1;
 constexpr uint8_t kFastInputScroll = 2;
@@ -190,6 +200,35 @@ public:
     winrt::Windows::Data::Json::JsonObject SetNetworkConfig(
         const winrt::Windows::Data::Json::JsonObject& payload);
 
+    /** Protocol v1.9 bidirectional plain-text clipboard sync. */
+    winrt::Windows::Data::Json::JsonObject GetClipboard(uint64_t knownSeq = 0);
+    winrt::Windows::Data::Json::JsonObject SetClipboard(std::wstring_view text);
+
+    /** Protocol v1.9 scoped shared-folder sync (/storage/emulated/0/Download/WindowsShared). */
+    winrt::Windows::Data::Json::JsonObject SharedList(std::string_view afterPath = "");
+    winrt::Windows::Data::Json::JsonObject SharedPutDir(
+        std::string_view relPath, uint64_t mtimeMs);
+    uint32_t SharedPutFileBegin(
+        std::string_view relPath,
+        uint64_t size,
+        uint64_t mtimeMs,
+        std::string_view sha256);
+    void SharedPutFileChunk(uint32_t requestId, std::span<const uint8_t> chunk);
+    winrt::Windows::Data::Json::JsonObject SharedPutFileCommit(uint32_t requestId);
+    void SharedPutFileAbort(uint32_t requestId) noexcept;
+    winrt::Windows::Data::Json::JsonObject SharedPutFile(
+        std::string_view relPath,
+        const std::filesystem::path& hostFilePath,
+        uint64_t mtimeMs);
+    std::vector<uint8_t> SharedGetChunk(
+        std::string_view relPath, uint64_t offset, uint32_t maxBytes);
+    void SharedGetFile(
+        std::string_view relPath,
+        const std::filesystem::path& destTempPath,
+        uint64_t* totalSizeOut = nullptr,
+        uint64_t* guestMtimeMsOut = nullptr);
+    winrt::Windows::Data::Json::JsonObject SharedDelete(std::string_view relPath);
+
     const std::string& SessionId() const noexcept { return m_sessionId; }
     uint32_t NegotiatedMinor() const noexcept { return m_negotiatedMinor; }
 
@@ -204,6 +243,10 @@ private:
         uint16_t type,
         const winrt::Windows::Data::Json::JsonObject& payload,
         std::chrono::seconds timeout = std::chrono::seconds(30));
+    std::vector<uint8_t> RequestBinary(
+        uint16_t type,
+        const winrt::Windows::Data::Json::JsonObject& payload,
+        std::chrono::seconds timeout = std::chrono::seconds(60));
     [[noreturn]] void ThrowGuestError(const WireFrame& frame);
     static std::vector<uint8_t> Bytes(const winrt::Windows::Data::Json::JsonObject& value);
     static winrt::Windows::Data::Json::JsonObject Parse(const std::vector<uint8_t>& payload);

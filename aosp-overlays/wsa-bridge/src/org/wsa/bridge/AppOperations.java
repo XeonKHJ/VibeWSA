@@ -62,6 +62,8 @@ final class AppOperations {
     private final Context context;
     private final Handler handler;
     private final InputInjector inputInjector;
+    private final ClipboardController clipboardController;
+    private final SharedFolderController sharedFolderController;
     private final Object proxyLock = new Object();
     private ProxyTunnel proxyTunnel;
 
@@ -71,6 +73,8 @@ final class AppOperations {
         thread.start();
         handler = new Handler(thread.getLooper());
         inputInjector = new InputInjector(context);
+        clipboardController = new ClipboardController(context);
+        sharedFolderController = new SharedFolderController(context);
     }
 
     /** Result of a successful launch. */
@@ -423,6 +427,31 @@ final class AppOperations {
         } catch (RemoteException | SecurityException e) {
             throw new BridgeError("INTERNAL", "removeTask failed: " + e, false);
         }
+    }
+
+    JSONObject getClipboard(JSONObject request) throws BridgeError {
+        return clipboardController.getClipboard(request);
+    }
+
+    JSONObject setClipboard(JSONObject request) throws BridgeError {
+        return clipboardController.setClipboard(request);
+    }
+
+    JSONObject sharedList(JSONObject request) throws BridgeError {
+        return sharedFolderController.list(request);
+    }
+
+    SharedFolderController.PendingPut sharedBeginPut(
+            int requestId, JSONObject request, JSONObject[] immediateDirOut) throws BridgeError {
+        return sharedFolderController.beginPut(requestId, request, immediateDirOut);
+    }
+
+    byte[] sharedGetChunk(JSONObject request) throws BridgeError {
+        return sharedFolderController.getChunk(request);
+    }
+
+    JSONObject sharedDelete(JSONObject request) throws BridgeError {
+        return sharedFolderController.delete(request);
     }
 
     /**

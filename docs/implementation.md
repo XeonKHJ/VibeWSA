@@ -106,9 +106,10 @@ A2 已提供 [测试夹具](../aosp-overlays/wsa-tests/README.md)。未裁剪的
 
 > 以下阶段为在 A1–F5 已验证基线之上规划的 v2 演进路线；默认延续普通用户 Medium Integrity、0 ADB、SELinux `Enforcing` 与跨进程 GPU 零拷贝原则。当前发行目标优先落地本地/直链分发 MSIX 打包与安装体验，暂不纳入 Microsoft Store 上架审核流程。
 
-- [ ] **G1：双向剪贴板同步与受控文件共享。** 依赖：F5。验收：G1 + C1（协议新版本）回归。
-  - **双向剪贴板（协议 v1.9）**：在 `WsaBridge` 与 `wsa-daemon` / `wsa-window-host` 之间同步 Windows ↔ Android 文本剪贴板（带来源防环路标记与长度上限，后续可扩展位图/图片）；
-  - **受控隔离文件共享**：通过 `virtio-fs` 或受限本地目录桥接仅暴露单个用户目录（如 `%USERPROFILE%\Downloads\WSA` ↔ 来宾 `/sdcard/Download/WindowsShared`），不向来宾暴露宿主全盘。
+- [x] **G1：双向剪贴板同步与受控文件共享（协议 v1.9）。** 依赖：F5。验收：G1 + C1（v1.9）+ F3 回归 + 独立 Review 闭环 PASS。
+  - **双向纯文本剪贴板同步（协议 v1.9 `0x0040 GetClipboard` / `0x0041 SetClipboard`）**：`WsaBridge 0.9.0` 新增主线程 `ClipboardController`（申请平台签名 `READ_CLIPBOARD_IN_BACKGROUND` + `SUPPRESS_CLIPBOARD_ACCESS_NOTIFICATION`，维护单调 `seq`、`origin` 防回显窗口与 UTF-16 代理对安全截断），宿主 `wsa-daemon` 新增 `ClipboardSync`（Win32 `HWND_MESSAGE` + `AddClipboardFormatListener` 实时推送、窗口聚焦/`Ctrl+V` 即时刷入、`Ctrl+C`/`Ctrl+X` 80 ms 快速拉取、锁屏 `LogonUI` 挂起保护与空闲内存回收期轮询暂停），同时在 `InputInjector` 补齐 `KeyEvent.normalizeMetaState` 与 `pointerEvent` `TOOL_TYPE_FINGER`；
+  - **受控隔离目录共享与原生 `DocumentsProvider`（`0x0042..0x0047 Shared*`）**：严格沙盒化在宿主 `%USERPROFILE%\Downloads\WSA`（或 `--shared-dir`）与来宾 `/storage/emulated/0/Download/WindowsShared` 之间双向对账同步（`SharedFolderSync` + `SharedFolderController`），支持 `afterPath`/`nextAfterPath` 多页游标、256 KiB 逐帧加锁非阻塞大文件流式传输、`SharedPutCommit({"abort":true})` 异常清理、Unicode 大小写折叠键 + FUSE `readdir` 真实大小写重命名保数据，以及 `WsaSharedDocumentsProvider`（`org.wsa.bridge.shared`，`ROOT_DOC_ID="shared:"`）在 Android「文件」应用侧边栏自动展示“Windows Shared”并实时刷新；严拒 `..`、符号链接/NTFS 重解析点与保留设备名；顺带修复 `ZeroCopyCore` `PIPE_UNLIMITED_INSTANCES` 守护进程 UI 重拉重连竞态并扩展 `wsa-ctl` 零拷贝截图与人机交互命令；
+  - **实测通过、回归与独立 Review 闭环（2026-12-31，普通用户 Medium Integrity、0 ADB）**：`tools\probe-whp-g1.ps1` 全项 PASS（`protocol=1.9`、中英文 `Ctrl+V` + 中文 IME + `Ctrl+A`/`Ctrl+C` 往返一致且 2.0 s 零回显环路、2.5 MiB/1.5 MiB 双向自动同步 SHA-256 精确一致、双向删除与双向大小写重命名零丢数据、NTFS Junction 与来宾软链严格拦截、`Enforcing`、0 AVC、`daemon_exit_code=0`）；同构建 C1 **26/26 PASS**（`org.wsa.bridge/0.9.0`）、F3 PASS（二次热启 **`0.68 s`**、空闲净回收 **`4696.8 MiB`**）；经用户本次指定的独立 Review 模型完成三轮代码合规与模拟真人实机交互审查闭环并给出明确 **PASS**。证据见 [交接记录](status.md#g1whp--2026-12-31--通过)。
 
 - [ ] **G2：原生音频输出与输入（`virtio-snd` → Windows WASAPI）。** 依赖：F5。验收：G2 音频回放/设备热切换与零爆音测试。
   - 在 `crosvm` Windows 侧启用/补齐 `virtio-snd`（WASAPI 后端，随宿主默认音频设备热切换），来宾侧加载对应 ALSA / Android Audio HAL（支持视频播放、提示音与可选麦克风直通），保持普通用户权限与零阻塞渲染主链路。
@@ -116,6 +117,10 @@ A2 已提供 [测试夹具](../aosp-overlays/wsa-tests/README.md)。未裁剪的
 - [ ] **G3：Windows 桌面深度集成（开始菜单快捷方式、APK 双击安装与通知转发）。** 依赖：F3。验收：G3 安装/快捷方式秒开/卸载清理验证。
   - **开始菜单与图标提取**：扩展 `ListApps` 返回应用图标 PNG；安装或刷新应用时在 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\WSA\` 自动生成 `.lnk` 快捷方式（指向 `wsa-ctl` / MSIX `AppExecutionAlias` 的 `launch <package>`）并附带 `.ico`，卸载时自动清理；
   - **APK 文件关联与通知桥接**：支持 Windows 双击 `.apk` 调用守护进程安装，并将 Android 应用通知转发为 Windows 原生 Toast 通知（点击通知可直达对应 Android 窗口）。
+
+- [ ] **G3b：原生平板大屏模式（`ActivityEmbedding` 平行视界双栏、`tablet` 特征与平板/手机窗口模式切换）。** 依赖：F3。验收：Settings 等大屏双栏实机呈现、动态拉窄折回单栏/拉宽展开双栏及平板/手机预设切换验证。
+  - **AOSP 大屏扩展与平板身份（`androidx.window.extensions` + `tablet`）**：在 `aosp_whp_x86_64` 产品中编入 AOSP `androidx.window.extensions` 与 `androidx.window.sidecar` 系统扩展库及 `<library>` 权限声明，配置 `PRODUCT_CHARACTERISTICS := tablet,nosdcard` 与轻量 RRO Overlay 开启 `Settings` / 系统大屏双栏 `ActivityEmbedding`（确保独立应用窗口所在的非默认硬件屏 `displayId != 0` 同样支持双栏分屏）；
+  - **宿主平板 / 手机窗口模式预设与自由切换**：在 `wsa-daemon`、`wsa-ctl` 与 WinUI 3 启动器中提供 **平板模式（默认横屏大屏几何，满足 `sw >= 600dp`，一打开即为双栏/侧边栏平板布局）** 与 **手机模式（竖屏紧凑几何）** 切换开关，且两种模式下均保持任意拖拽缩放响应式折合/展开能力。
 
 - [ ] **G4：ARM64（`arm64-v8a`）二进制转译集成与三方性能基准（Host / WSA x86_64 / WSA+ARM64）。** 依赖：F5。验收：纯 `arm64-v8a` 探针 APK + 代表性真实 APK 实机验证 + 自动化三方 Benchmark 报告。
   - **已选定技术路线（路线 1）**：采用 Android 原生 **`NativeBridge` + 外部导入 Google `libndk_translation`（Berberis ARM64）**（不采用老版本 `libhoudini` 或自研 ARM64 前端）。Java/Kotlin 继续由原生 x86_64 ART 执行，仅纯 `arm64-v8a` `.so` 走 `libndk_translation` JIT，图形 API 经代理直连 `vulkan.ranchu` → `gfxstream` 硬件零拷贝；
@@ -125,7 +130,7 @@ A2 已提供 [测试夹具](../aosp-overlays/wsa-tests/README.md)。未裁剪的
     2. **图形渲染与零拷贝链路开销**：同场景 Vulkan / GLES 3D 渲染帧率（60/120 Hz）、跨进程 GPU 交接延迟 P50/P95、宿主 CPU 占用与显存占用（验证 ARM64 经代理直通 `gfxstream` 硬件零拷贝不退化）；
     3. **启动与内存开销**：冷/热启动耗时、来宾 RSS 与宿主 `crosvm` Working Set 增量对比。
 
-- [ ] **G5：MSIX 安装包打包与只读系统盘分离（暂不上架 Microsoft Store）。** 依赖：G1–G3（也可先于 G1–G4 独立推进）。验收：基于最新 `user` 发行态的 D1/E1 回归 + MSIX 本地侧载安装/升级保数据/卸载清理实机通过。
+- [ ] **G5：MSIX 安装包打包与只读系统盘分离（暂不上架 Microsoft Store）。** 依赖：G1–G3b（也可先于 G4 独立推进）。验收：基于最新 `user` 发行态的 D1/E1 回归 + MSIX 本地侧载安装/升级保数据/卸载清理实机通过。
   - **100% 只读 `os.img` 架构改造**：将当前位于 `os.img` 尾部的可写 `metadata`/`misc`/`frp` 分区拆迁至独立小盘（或并入 `userdata` 盘），使 ~2.6 GiB 的 `os.img` 与 `kernel`/`initrd.img` 可直接以只读方式留在 `C:\Program Files\WindowsApps\<Package>\` 供 `crosvm` 挂载，避免启动时翻倍复制磁盘并实现 MSIX 版本覆盖升级时无损保留 `%LOCALAPPDATA%\Packages\<PFN>\LocalState\` 内的 `userdata.img`；
   - **MSIX 打包与路径适配**：新增 MSIX 清单与自动化打包脚本（`AppxManifest.xml` 声明 `rescap:runFullTrust`、`AppExecutionAlias`、`.apk` 文件类型关联，打包自包含 WinUI 3 宿主、`wsa-daemon`、`wsa-ctl`、`crosvm.exe`、`gfxstream_backend.dll`、`libslirp-0.dll` 与只读 `os.img`）；运行时路径全面适配 `Package.Current.InstalledLocation`（只读包目录）与 `ApplicationData.Current.LocalFolder`（可写用户数据/日志目录）；
   - **WHP 前置检测与本地侧载脚本**：启动前检测 `WHvGetCapability(HypervisorPresent)`，未开启“Windows 虚拟机监控程序平台（`HypervisorPlatform`）”时给出清晰引导界面（含一键引导开启并重启）；提供可复现的本地代码签名证书生成与 MSIX 侧载安装/升级脚本（签名私钥不入库）。

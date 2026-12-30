@@ -17,12 +17,17 @@
 #include "VmSupervisor.h"
 
 class NetworkMonitor;
+class ClipboardSync;
+class SharedFolderSync;
 
 struct DaemonWindowRecord
 {
     uint32_t windowId{};
     uint32_t scanoutId{};
     uint64_t displayId{};
+    uint32_t width{720};
+    uint32_t height{1080};
+    uint32_t geometryVersion{1};
     std::string packageName;
     std::string activity;
 };
@@ -57,15 +62,36 @@ public:
 
     void SetShutdownCallback(std::function<void()> cb) { m_onShutdown = std::move(cb); }
     void SetNetworkMonitor(NetworkMonitor* netMon) noexcept { m_netMon = netMon; }
+    void SetClipboardSync(ClipboardSync* clipSync) noexcept { m_clipboardSync = clipSync; }
+    void SetSharedFolderSync(SharedFolderSync* sharedSync) noexcept { m_sharedSync = sharedSync; }
 
     /** Sends Protocol v1.8 SetNetworkConfig to WsaBridge under m_bridgeMutex. */
     winrt::Windows::Data::Json::JsonObject SetGuestNetworkConfig(
         const winrt::Windows::Data::Json::JsonObject& payload);
 
+    /** Protocol v1.9 guest clipboard & scoped shared-folder helpers (serialized under m_bridgeMutex). */
+    winrt::Windows::Data::Json::JsonObject GetGuestClipboard(uint64_t knownSeq);
+    winrt::Windows::Data::Json::JsonObject SetGuestClipboard(std::wstring_view text);
+    winrt::Windows::Data::Json::JsonObject ListGuestShared(std::string_view afterPath = "");
+    winrt::Windows::Data::Json::JsonObject PutGuestSharedDir(
+        std::string_view relPath, uint64_t mtimeMs);
+    winrt::Windows::Data::Json::JsonObject PutGuestSharedFile(
+        std::string_view relPath,
+        const std::filesystem::path& hostPath,
+        uint64_t mtimeMs);
+    void GetGuestSharedFile(
+        std::string_view relPath,
+        const std::filesystem::path& destTempPath,
+        uint64_t* totalSizeOut,
+        uint64_t* guestMtimeMsOut);
+    winrt::Windows::Data::Json::JsonObject DeleteGuestShared(std::string_view relPath);
+
 private:
     VmSupervisor& m_vm;
     MemoryGovernor& m_memGov;
     NetworkMonitor* m_netMon = nullptr;
+    ClipboardSync* m_clipboardSync = nullptr;
+    SharedFolderSync* m_sharedSync = nullptr;
     std::wstring m_daemonPipePath;
     std::filesystem::path m_windowHostExe;
     std::function<void()> m_onShutdown;
@@ -101,6 +127,12 @@ private:
     winrt::Windows::Data::Json::JsonObject HandleOpenLauncher();
     winrt::Windows::Data::Json::JsonObject HandleCloseWindow(
         const winrt::Windows::Data::Json::JsonObject& req);
+    winrt::Windows::Data::Json::JsonObject HandleScreenshotWindow(
+        const winrt::Windows::Data::Json::JsonObject& req);
+    winrt::Windows::Data::Json::JsonObject HandleResizeWindow(
+        const winrt::Windows::Data::Json::JsonObject& req);
+    winrt::Windows::Data::Json::JsonObject HandleCtlInput(
+        const winrt::Windows::Data::Json::JsonObject& req);
 
     // Window-host proxy RPCs (so wsa-window-host reuses wsa-daemon's sole WsaBridge connection)
     winrt::Windows::Data::Json::JsonObject HandleWinPrepareScanout(
@@ -130,4 +162,13 @@ private:
         const winrt::Windows::Data::Json::JsonObject& req);
     winrt::Windows::Data::Json::JsonObject HandleNetSetProxy(
         const winrt::Windows::Data::Json::JsonObject& req);
+
+    // Bidirectional clipboard & scoped shared-folder RPCs (G1 / Protocol v1.9)
+    winrt::Windows::Data::Json::JsonObject HandleClipboardStatus();
+    winrt::Windows::Data::Json::JsonObject HandleClipboardGet();
+    winrt::Windows::Data::Json::JsonObject HandleClipboardSet(
+        const winrt::Windows::Data::Json::JsonObject& req);
+    winrt::Windows::Data::Json::JsonObject HandleClipboardSync();
+    winrt::Windows::Data::Json::JsonObject HandleSharedStatus();
+    winrt::Windows::Data::Json::JsonObject HandleSharedSync();
 };
