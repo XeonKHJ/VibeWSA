@@ -117,8 +117,9 @@ A2 已提供 [测试夹具](../aosp-overlays/wsa-tests/README.md)。未裁剪的
   - **开始菜单与图标提取**：扩展 `ListApps` 返回应用图标 PNG；安装或刷新应用时在 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\WSA\` 自动生成 `.lnk` 快捷方式（指向 `wsa-ctl` / MSIX `AppExecutionAlias` 的 `launch <package>`）并附带 `.ico`，卸载时自动清理；
   - **APK 文件关联与通知桥接**：支持 Windows 双击 `.apk` 调用守护进程安装，并将 Android 应用通知转发为 Windows 原生 Toast 通知（点击通知可直达对应 Android 窗口）。
 
-- [ ] **G4：ARM64（`arm64-v8a`）二进制转译评估、集成与三方性能基准（Host / WSA x86_64 / WSA+ARM64）。** 依赖：F5。验收：代表性 `arm64-v8a` JNI/渲染 APK 实机验证 + 自动化三方 Benchmark 报告。
-  - 调研并评估以 Android 原生 `NativeBridge` + 外部导入 **`libndk_translation`**（基于 Berberis，不将闭源二进制提交入库，通过仓库脚本校验导入）为主的技术方案，并同步评估开源 Berberis 扩展路线；
+- [ ] **G4：ARM64（`arm64-v8a`）二进制转译集成与三方性能基准（Host / WSA x86_64 / WSA+ARM64）。** 依赖：F5。验收：纯 `arm64-v8a` 探针 APK + 代表性真实 APK 实机验证 + 自动化三方 Benchmark 报告。
+  - **已选定技术路线（路线 1）**：采用 Android 原生 **`NativeBridge` + 外部导入 Google `libndk_translation`（Berberis ARM64）**（不采用老版本 `libhoudini` 或自研 ARM64 前端）。Java/Kotlin 继续由原生 x86_64 ART 执行，仅纯 `arm64-v8a` `.so` 走 `libndk_translation` JIT，图形 API 经代理直连 `vulkan.ranchu` → `gfxstream` 硬件零拷贝；
+  - **外部导入与构建集成（零闭源入库）**：核查 `android-17.0.0_r2` 的 `NativeBridgeCallbacks` 版本与 GKI 6.18.32 `binfmt_misc` 支持；新增仓库内导入脚本 `tools/import-arm64-translator.sh`（从用户本地提供的匹配版本官方 Android x86_64 系统镜像/压缩包提取 `libndk_translation.so` 及配套 `arm64` 代理库并校验 ELF/ABI/SHA-256，不把闭源二进制提交进 Git）；在 `aosp-overlays/wsa_whp_x86_64/` 增加可选开关（如 `WSA_ENABLE_ARM64_TRANSLATION=1`）、`ro.dalvik.vm.native.bridge=libndk_translation.so`、`ro.enable.native.bridge.exec=1`、`binfmt_misc` 注册与最小权限 SELinux 策略（保持 `Enforcing`、0 AVC）；
   - **三方同源性能 Benchmark（Host 原生 Windows x64 vs WSA 原生 `x86_64` vs WSA + `arm64-v8a` 转译）**：用同一份 C/C++ 基准源码分别编译 Windows x64 原生可执行文件、Android `x86_64` JNI 探针与纯 `arm64-v8a` JNI 探针，在同机同功耗状态下自动化采集并输出量化对比表：
     1. **CPU 计算开销**：标量整型/分支、FP32/FP64 矩阵乘、SIMD（NEON ↔ SSE/AVX2）向量计算、压缩/哈希吞吐（测量转译效率百分比与 JIT 首次预热耗时）；
     2. **图形渲染与零拷贝链路开销**：同场景 Vulkan / GLES 3D 渲染帧率（60/120 Hz）、跨进程 GPU 交接延迟 P50/P95、宿主 CPU 占用与显存占用（验证 ARM64 经代理直通 `gfxstream` 硬件零拷贝不退化）；
