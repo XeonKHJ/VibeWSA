@@ -2,7 +2,7 @@
 
 **状态：WHP + `crosvm` + `virtio-gpu / gfxstream` 跨进程零拷贝 WinUI 3 全路线里程碑（A1–A3、PoC 1–4、B1–B2、C1–C3、D1、E1 及 v1.1+ 全部 F1–F5，协议 v1.8 / `WsaBridge 0.8.0`）已全部通过实机验收（2026-12-30）；历史 Hyper-V Gen 2 A1–D1 里程碑归档于 `milestone/hyperv-gen2-d1-pass`。**
 
-**下一项：全部既定计划（A1–F5）已完成并实机验收通过；可进入人工交互体验验收或按需规划后续扩展。**
+**下一项：A1–F5 全部既定阶段已完成并实机验收通过；v2 后续计划（G1 剪贴板/文件共享、G2 `virtio-snd` 音频、G3 桌面快捷方式/通知、G4 ARM64 转译评估、G5 MSIX 与 Microsoft Store 上架适配、G6 物理硬件边界复验）已登记于 [实施计划](implementation.md#g-v2-桌面互通生态扩展与-msix--microsoft-store-发行规划中)，待按需排期启动。**
 
 | 项目 | 当前记录 |
 |---|---|
