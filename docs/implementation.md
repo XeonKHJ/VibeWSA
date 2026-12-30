@@ -117,8 +117,12 @@ A2 已提供 [测试夹具](../aosp-overlays/wsa-tests/README.md)。未裁剪的
   - **开始菜单与图标提取**：扩展 `ListApps` 返回应用图标 PNG；安装或刷新应用时在 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\WSA\` 自动生成 `.lnk` 快捷方式（指向 `wsa-ctl` / MSIX `AppExecutionAlias` 的 `launch <package>`）并附带 `.ico`，卸载时自动清理；
   - **APK 文件关联与通知桥接**：支持 Windows 双击 `.apk` 调用守护进程安装，并将 Android 应用通知转发为 Windows 原生 Toast 通知（点击通知可直达对应 Android 窗口）。
 
-- [ ] **G4：ARM64（`arm64-v8a`）二进制转译评估与可选扩展。** 依赖：F5。验收：代表性 `arm64-v8a` JNI/渲染 APK 实机验证。
-  - 调研并评估开源 `berberis`（AOSP 开源基线）与可选二进制转译层（如 `libndk_translation` / `libhoudini`）的技术可行性、兼容性与性能；保持仓库本身不提交闭源/受版权约束的第三方二进制。
+- [ ] **G4：ARM64（`arm64-v8a`）二进制转译评估、集成与三方性能基准（Host / WSA x86_64 / WSA+ARM64）。** 依赖：F5。验收：代表性 `arm64-v8a` JNI/渲染 APK 实机验证 + 自动化三方 Benchmark 报告。
+  - 调研并评估以 Android 原生 `NativeBridge` + 外部导入 **`libndk_translation`**（基于 Berberis，不将闭源二进制提交入库，通过仓库脚本校验导入）为主的技术方案，并同步评估开源 Berberis 扩展路线；
+  - **三方同源性能 Benchmark（Host 原生 Windows x64 vs WSA 原生 `x86_64` vs WSA + `arm64-v8a` 转译）**：用同一份 C/C++ 基准源码分别编译 Windows x64 原生可执行文件、Android `x86_64` JNI 探针与纯 `arm64-v8a` JNI 探针，在同机同功耗状态下自动化采集并输出量化对比表：
+    1. **CPU 计算开销**：标量整型/分支、FP32/FP64 矩阵乘、SIMD（NEON ↔ SSE/AVX2）向量计算、压缩/哈希吞吐（测量转译效率百分比与 JIT 首次预热耗时）；
+    2. **图形渲染与零拷贝链路开销**：同场景 Vulkan / GLES 3D 渲染帧率（60/120 Hz）、跨进程 GPU 交接延迟 P50/P95、宿主 CPU 占用与显存占用（验证 ARM64 经代理直通 `gfxstream` 硬件零拷贝不退化）；
+    3. **启动与内存开销**：冷/热启动耗时、来宾 RSS 与宿主 `crosvm` Working Set 增量对比。
 
 - [ ] **G5：MSIX 安装包打包与只读系统盘分离（暂不上架 Microsoft Store）。** 依赖：G1–G3（也可先于 G1–G4 独立推进）。验收：基于最新 `user` 发行态的 D1/E1 回归 + MSIX 本地侧载安装/升级保数据/卸载清理实机通过。
   - **100% 只读 `os.img` 架构改造**：将当前位于 `os.img` 尾部的可写 `metadata`/`misc`/`frp` 分区拆迁至独立小盘（或并入 `userdata` 盘），使 ~2.6 GiB 的 `os.img` 与 `kernel`/`initrd.img` 可直接以只读方式留在 `C:\Program Files\WindowsApps\<Package>\` 供 `crosvm` 挂载，避免启动时翻倍复制磁盘并实现 MSIX 版本覆盖升级时无损保留 `%LOCALAPPDATA%\Packages\<PFN>\LocalState\` 内的 `userdata.img`；
