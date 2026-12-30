@@ -48,8 +48,7 @@ fi
 
 overlay_diff="$(
   {
-    diff -rq --exclude=kernel --exclude=wsa-runtime \
-      --exclude=gpu-driver \
+    diff -rq --exclude=wsa-runtime \
       "$project_root/aosp-overlays" "$aosp_root/vendor/wsa" 2>&1
     diff -rq --exclude=src "$project_root/aosp-overlays/wsa-runtime/microdroid-exit" \
       "$aosp_root/packages/modules/Virtualization/wsa_microdroid_exit" 2>&1
@@ -60,18 +59,6 @@ if [[ -z "$overlay_diff" ]]; then
 else
   fail "staged overlays differ; rerun tools/stage-aosp-overlays.sh"
   printf '%s\n' "$overlay_diff" | head -n 20
-fi
-
-gpu_driver_dir="$aosp_root/vendor/wsa/wsa_hyperv_x86_64/gpu-driver"
-if [[ -d "$gpu_driver_dir" ]]; then
-  if AOSP_SOURCE_ROOT="$aosp_root" \
-      bash "$project_root/tools/stage-hyperv-gpu-driver.sh" --verify \
-      >"$work/gpu-driver.log" 2>&1; then
-    pass "generated GPU-P driver inputs match pinned manifests"
-  else
-    fail "generated GPU-P driver inputs are not reproducible"
-    tail -n 10 "$work/gpu-driver.log"
-  fi
 fi
 
 # Git stores overlays as LF; CR here means a Windows working copy leaked CRLF

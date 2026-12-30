@@ -14,19 +14,28 @@ import android.content.pm.ActivityInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.RemoteException;
 import android.os.SystemClock;
 import android.view.Display;
 
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
 import java.io.IOException;
 import java.io.OutputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -322,6 +331,59 @@ final class AppOperations {
                 height,
                 state,
                 fastPointerMoves);
+    }
+
+    void injectFastPointerMove(int displayId, int targetUid, int width, int height,
+            float x, float y, float pressure, int metaState, InputInjector.State state) {
+        inputInjector.injectFastPointerMove(
+                displayId, targetUid, width, height, x, y, pressure, metaState, state);
+    }
+
+    void injectFastScroll(int displayId, int targetUid, int width, int height,
+            float x, float y, float vScroll, float hScroll, int metaState) {
+        inputInjector.injectFastScroll(
+                displayId, targetUid, width, height, x, y, vScroll, hScroll, metaState);
+    }
+
+    JSONArray listLaunchableApps() {
+        PackageManager pm = context.getPackageManager();
+        Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+        List<ResolveInfo> resolved = pm.queryIntentActivities(launcher, PackageManager.MATCH_ALL);
+        List<JSONObject> entries = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        String selfPkg = context.getPackageName();
+        for (ResolveInfo ri : resolved) {
+            if (ri.activityInfo == null || ri.activityInfo.packageName == null) {
+                continue;
+            }
+            String pkg = ri.activityInfo.packageName;
+            if (pkg.equals(selfPkg)) {
+                continue;
+            }
+            String act = ri.activityInfo.name == null ? "" : ri.activityInfo.name;
+            String key = pkg + "/" + act;
+            if (!seen.add(key)) {
+                continue;
+            }
+            CharSequence rawLabel = ri.loadLabel(pm);
+            String label = rawLabel != null ? rawLabel.toString() : pkg;
+            try {
+                entries.add(new JSONObject()
+                        .put("packageName", pkg)
+                        .put("activity", act)
+                        .put("label", label));
+            } catch (JSONException ignored) {
+                // Skip malformed entry.
+            }
+        }
+        entries.sort(Comparator.comparing(
+                (JSONObject o) -> o.optString("label", ""), String.CASE_INSENSITIVE_ORDER)
+                .thenComparing(o -> o.optString("packageName", "")));
+        JSONArray array = new JSONArray();
+        for (JSONObject entry : entries) {
+            array.put(entry);
+        }
+        return array;
     }
 
     boolean removeTask(int taskId) throws BridgeError {

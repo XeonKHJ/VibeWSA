@@ -22,15 +22,12 @@ mkdir -p "$target_root"
 # staged content, including edits made while another build is still running.
 rsync -a --checksum --no-times --delete \
   --exclude='wsa-runtime/' \
-  --exclude='wsa_hyperv_x86_64/kernel/' \
   "$source_root/" "$target_root/"
 
 # Recover from an in-flight build that produced stale output after the source
 # had been copied with an older preserved timestamp.
 if [[ "${WSA_OVERLAY_FORCE_MTIME:-0}" == "1" ]]; then
-  find "$target_root" -type f \
-    ! -path "$target_root/wsa_hyperv_x86_64/kernel/*" \
-    -exec touch {} +
+  find "$target_root" -type f -exec touch {} +
 fi
 
 microdroid_overlay="$source_root/wsa-runtime/microdroid-exit"
@@ -45,13 +42,5 @@ rsync -a --checksum --no-times --delete \
     "$microdroid_overlay/" "$microdroid_target_root/"
 mkdir -p "$(dirname "$microdroid_target")"
 cp "$microdroid_source" "$microdroid_target"
-
-gpu_driver_target="$target_root/wsa_hyperv_x86_64/gpu-driver"
-if [[ "${WSA_GPU_P:-0}" == 1 || "${WSA_GPU_P:-0}" == true ]]; then
-  AOSP_SOURCE_ROOT="$aosp_root" \
-    bash "$script_dir/stage-hyperv-gpu-driver.sh"
-else
-  rm -rf -- "$gpu_driver_target"
-fi
 
 echo "staged AOSP overlays at $target_root"

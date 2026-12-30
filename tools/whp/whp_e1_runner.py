@@ -127,7 +127,7 @@ def run_3d_bench(
     cpu_samples: list[float] = []
     def sample_cpu_sec() -> float:
         ps = (
-            "$c=(Get-Process -Name crosvm,wsa-c2-window -ErrorAction SilentlyContinue | Measure-Object CPU -Sum).Sum; "
+            "$c=(Get-Process -Name crosvm,wsa-window-host,wsa-c2-window -ErrorAction SilentlyContinue | Measure-Object CPU -Sum).Sum; "
             "if($null -eq $c){0}else{[math]::Round($c,3)}"
         )
         try:

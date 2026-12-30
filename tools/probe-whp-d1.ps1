@@ -21,7 +21,7 @@ $RunAsMedium = Join-Path $PSScriptRoot "whp\run-as-medium.py"
 $Runner = Join-Path $PSScriptRoot "whp\whp_d1_runner.py"
 
 if (-not $WindowExe) {
-    $WindowExe = Join-Path $RepoRoot "host\src\wsa-c2-window\bin\Release\x64\wsa-c2-window.exe"
+    $WindowExe = Join-Path $RepoRoot "host\window-host\bin\Release\x64\wsa-window-host.exe"
 }
 if (-not $HostCtl) {
     $HostCtl = Join-Path $RepoRoot "host\src\wsa-hostctl\bin\Release\net10.0-windows\wsa-hostctl.exe"

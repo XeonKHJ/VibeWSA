@@ -154,7 +154,7 @@ def main() -> int:
     if not apk_path.is_file():
         raise SystemExit(f"Missing probe APK: {apk_path}")
     if not window_exe.is_file():
-        raise SystemExit(f"Missing wsa-c2-window.exe: {window_exe}")
+        raise SystemExit(f"Missing wsa-window-host.exe: {window_exe}")
 
     work_disk_dir = log_dir / "work-disks"
     prepare_sparse_disks(image_dir, work_disk_dir)

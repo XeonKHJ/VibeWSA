@@ -3,7 +3,7 @@ using Wsa.Host.Bridge;
 using Wsa.Host.Control;
 
 const string Usage = """
-    usage: wsa-hostctl <command> (--pipe <path> | --host-guid <guid> | --vm-id <guid>) [options]
+    usage: wsa-hostctl <command> (--pipe <path> | --host-guid <guid>) [options]
 
     commands (each opens its own session; window mappings end with the connection):
       hello                                     handshake and print the session
@@ -16,7 +16,6 @@ const string Usage = """
     transport (pick one):
       --pipe <path>        WHP non-admin named pipe (e.g. \\.\pipe\<guid>\vsock-guest-22355)
       --host-guid <guid>   WHP crosvm --host-guid (maps to \\.\pipe\<guid>\vsock-guest-22355)
-      --vm-id <guid>       legacy Hyper-V VM GUID (AF_HYPERV, requires admin)
 
     options:
       --wait-seconds <n>   keep retrying the connection for n seconds (default 5)
@@ -88,17 +87,13 @@ static BridgeTarget ParseTarget(Dictionary<string, string> options)
 {
     if (options.TryGetValue("pipe", out var pipePath))
     {
-        return new BridgeTarget(null, pipePath);
+        return new BridgeTarget(pipePath);
     }
     if (options.TryGetValue("host-guid", out var hostGuid))
     {
-        return new BridgeTarget(null, BridgeClient.PipePathForHostGuid(Guid.Parse(hostGuid)));
+        return new BridgeTarget(BridgeClient.PipePathForHostGuid(Guid.Parse(hostGuid)));
     }
-    if (options.TryGetValue("vm-id", out var vmId))
-    {
-        return new BridgeTarget(Guid.Parse(vmId), null);
-    }
-    throw new ArgumentException("one of --pipe, --host-guid, or --vm-id is required");
+    throw new ArgumentException("one of --pipe or --host-guid is required");
 }
 
 static void Print(string label, JsonObject value) => Console.WriteLine($"{label} {value.ToJsonString()}");

@@ -1,8 +1,8 @@
 # 交接记录
 
-**状态：WHP + `crosvm` + `virtio-gpu / gfxstream` 跨进程零拷贝 WinUI 3 首版全路线（PoC 1–4、A3、B1、B2、C1、C2、C3、D1、E1）及 v1.1 桌面体验打磨（F1，协议 v1.5）已全部通过实机验收（2026-12-30）；A1、A2 基线沿用；历史 Hyper-V Gen 2 A1–D1 里程碑归档于 `milestone/hyperv-gen2-d1-pass`。**
+**状态：WHP + `crosvm` + `virtio-gpu / gfxstream` 跨进程零拷贝 WinUI 3 首版全路线（PoC 1–4、A3、B1、B2、C1、C2、C3、D1、E1）及 v1.1 桌面体验打磨（F1，协议 v1.5）与体系结构整改（F2，协议 v1.6 + `AdapterLuid` 对齐）已全部通过实机验收（2026-12-30）；A1、A2 基线沿用；历史 Hyper-V Gen 2 A1–D1 里程碑归档于 `milestone/hyperv-gen2-d1-pass`。**
 
-**下一项：F2（软件体系结构整改与多显卡 `AdapterLuid` 对齐）**，随后按 [实施计划](implementation.md#f-体验打磨架构整改与常驻子系统v11) 推进 F3（常驻 `wsa-daemon` + `virtio-balloon` 空闲内存回收）与 F4（原生多点触控与触控笔）。
+**下一项：F3（常驻 `wsa-daemon` 守护进程、应用启动器与 `virtio-balloon` 空闲内存回收）**，随后推进 F4（原生多点触控与触控笔）。
 
 | 项目 | 当前记录 |
 |---|---|
@@ -11,11 +11,27 @@
 | Cuttlefish 对照 | `aosp_cf_x86_64_only_phone-cp4a-userdebug`；平台 17；Build ID `CP4A.261205.010`；安全补丁 `2026-12-05` |
 | WSL 2 构建环境 | Ubuntu 26.04 LTS x86_64；WSL 30 GiB RAM / 20 GiB swap；源码和输出均在 ext4；必需工具检查通过（已清理旧 Gen 2 内核与无用产品输出释放 ~30 GiB） |
 | Windows WHP 宿主 | Windows 11 x64；`HypervisorPlatform=Enabled`（`WHvGetCapability(HypervisorPresent)=1`）；GPU `Intel(R) Arc(TM) 140V GPU (16GB)` 驱动 `32.0.101.8991` / Vulkan `1.4.356`；活动显示器 `DELL S3225QC`（`3840×2160`，支持 `120 Hz` 且启用 Windows 11 DRR 动态刷新率）；Rust `1.88.0`、LLVM `23.1.7`（`clang-cl`）、VS 18 Community（MSVC `14.51.36231`）、Vulkan SDK `1.4.370.0`、Windows SDK `10.0.28000.0`、.NET 10 |
-| WHP 运行时（F1） | `%LOCALAPPDATA%\WsaWhp\runtime\`：`crosvm.exe`（`9,287,168 B`，SHA-256 `55c4519427a2234a6ee048ee40144d664eead1b853ca750a4dde64ff90435709`）、`gfxstream_backend.dll`（`312cdd90c29726d6...`）、`libslirp-0.dll`（`af8f2ed82fa4d3bd...`） |
+| WHP 运行时（F2） | `%LOCALAPPDATA%\WsaWhp\runtime\`：`crosvm.exe`（`9,287,168 B`，SHA-256 `55c4519427a2234a...`）、`gfxstream_backend.dll`（`5,815,296 B`，SHA-256 `493530ed1b5c83ba...`，含 `WsaZcAttachReqV2` GPU LUID 握手）、`libslirp-0.dll`（`af8f2ed82fa4d3bd...`） |
 | WHP PoC 1–4 实测 | **全部通过（2026-12-29，普通用户 Medium Integrity）**：冷启动 109.1 s / 暖启动 12.5–16.1 s、SELinux `Enforcing`、真实 Intel Arc 140V Vulkan 1.4 / ANGLE GLES 3.2（零 SwiftShader）、跨进程零拷贝 WinUI 3（60 Hz `60.09 fps / P50 0.36 ms`；120 Hz **`118.51 fps / P50 0.33 ms / P95 0.46 ms`**，零 H.264、零 CPU 拷贝、零 TDR）、`libslirp` HTTP 200/301、非管理员 `AF_VSOCK` / `virtio-console` Named Pipe |
 | 历史 Gen 2 基线 | Git 标签 `milestone/hyperv-gen2-d1-pass`（`a6848e2`）：Gen 2 H.264 C2 `30.9 fps / P95 27.194 ms`，C3 双窗 `29.1–31.0 fps / P95 10.6–45.5 ms`，D1 `user` 无 ADB PASS |
-| 验收进度（WHP 路线） | **A1、A2、WHP PoC 1–4、A3、B1、B2、C1、C2、C3、D1、E1、F1 全部通过** |
-| 已知未验证边界 | 1) 活动显示器 `DELL S3225QC`（`3840×2160`、最大 `120 Hz`）开启了 Windows 11 DRR（动态刷新率），空闲测量时 `DwmGetCompositionTimingInfo` 报告 `60.00 Hz`（脚本未调用 `SetDisplayConfig` 强改刷新率），因此 120 Hz 实测仍为来宾 120 Hz VSync 到宿主 Flip-Discard 全速零拷贝吞吐（`119.690–120.001 fps`），固定非 DRR 物理 120 Hz DWM 锁相与真实跨多 DPI 显示器拖动保持“未验证”；2) D1 使用仓库外自有校验密钥生成 `dev-keys` raw 构建，正式对外发布须替换为受保护外部密钥签名产生 `release-keys`；3) 当前仅在 Intel Arc 140V 实机验收，NVIDIA/AMD 单双卡兼容性待 F2 补齐 `AdapterLuid` 对齐后实机验证。 |
+| 验收进度（WHP 路线） | **A1、A2、WHP PoC 1–4、A3、B1、B2、C1、C2、C3、D1、E1、F1、F2 全部通过** |
+| 已知未验证边界 | 1) 活动显示器 `DELL S3225QC`（`3840×2160`、最大 `120 Hz`）开启了 Windows 11 DRR（动态刷新率），空闲测量时 `DwmGetCompositionTimingInfo` 报告 `60.00 Hz`（脚本未调用 `SetDisplayConfig` 强改刷新率），因此 120 Hz 实测仍为来宾 120 Hz VSync 到宿主 Flip-Discard 全速零拷贝吞吐（`119.690–120.004 fps`），固定非 DRR 物理 120 Hz DWM 锁相与真实跨多 DPI 显示器拖动保持“未验证”；2) D1 使用仓库外自有校验密钥生成 `dev-keys` raw 构建，正式对外发布须替换为受保护外部密钥签名产生 `release-keys`；3) F2 已在 Intel Arc 140V 实机验证 `WsaZcAttachReqV2` GPU LUID 握手与对齐（`luid_matched=true`），NVIDIA/AMD 异构双卡机实机换卡热路径待有对应物理设备时复验。 |
+
+### F2（WHP） — 2026-12-30 — 通过
+
+- **架构整改与构建：**
+  - **历史遗留清理与标准 `.patch` 化：** `git rm` 移除已归档于 `milestone/hyperv-gen2-d1-pass` 的 23 个旧 Hyper-V Gen 2 文件，剔除 `Wsa.Host.Bridge` / `wsa-hostctl` 中 `AF_HYPERV` 遗留代码；将 `tools/whp/apply-whp-host-patches.py` 1,485 行内联字符串重构为 105 行幂等 `git apply` 驱动，导出标准 unified diff 至 `runtime-patches/crosvm/whp-host.patch`（57 KB）与 `runtime-patches/gfxstream/whp-host.patch`（5.4 KB）并迁入 `runtime-patches/gfxstream/wsa_zerocopy_sink.{h,cpp}`；`package-whp-aosp.sh` / `audit-whp-release.sh` 支持独立 `OUT_DIR`；
+  - **GPU `AdapterLuid` 对齐（[Windows 原生]）：** 升级 `wsa_zerocopy_sink.{h,cpp}` 查询 `VkPhysicalDeviceIDProperties::deviceLUID` 并发送 40 字节 `WsaZcAttachReqV2`（`"WSA4"`），运行 `tools\whp\build-whp-runtime.ps1 -SkipCrosvm` 零错重编 `gfxstream_backend.dll`（`5,815,296 B`，SHA-256 `493530ed1b5c83ba...`）；
+  - **共享底座 `host/core/` + 统一宿主 `wsa-window-host` + 外置 `host/tests/`（[Windows 原生]）：** 抽取 `host/core/{TextUtil.h,BridgeProtocol.{h,cpp},DisplayControl.{h,cpp},GeometryTxEngine.{h,cpp},ZeroCopyCore.{h,cpp}}`（`ZeroCopyHub` 支持 `IDXGIFactory4::EnumAdapterByLuid` 自动重绑与 SwapChain 重建）；合并删除旧 `host/src/wsa-c2-window/`，构建统一多窗宿主 `host/window-host/wsa-window-host.vcxproj`（`AndroidWindow` + `WindowHostApp` + `host/tests/AcceptanceSuite.cpp`，MSBuild Release x64 0 警告 0 错误，PE 审计 11 个系统 DLL / 0 个 MF 编解码 DLL）及 `wsa-hostctl`（.NET 10 Release 0 警告 0 错误）；
+  - **`WsaBridge 0.6.0` 模块拆分与协议 v1.6（[WSL]）：** 将 `BridgeSession.java` 拆分为 `WindowRegistry`、`DisplayCoordinator`、`TaskController`、`InputRouter` 并新增 `0x0013 ListApps` 与 32 字节零 JSON 单向 `0x0025 FastInput`；通过 `stage-aosp-overlays.sh`、`verify-aosp-tree.sh`（7/7 PASS）、`m -j8 WsaBridge systemextimage` 并打包至 `%LOCALAPPDATA%\WsaWhp\images\c2`（`os_img_sha256=6675275c55a9d5a4...`）。
+- **实际命令与结果（全部为 Windows 普通用户 Medium Integrity `S-1-16-8192`、0 个 `adb.exe`，关闭 WSL 后串行复测 5m38s 全部一次通过）：**
+  - **F1/F2 专项验收**：`tools\probe-whp-f1.ps1 -SkipBuild -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f2-f1-reg"` → **`result=PASS`**（`protocol=1.6`、`zerocopy_luid_matched=true` `vulkan_luid=0:13255 == d3d11_luid=0:13255`、`listed_apps=10`、`v1_6_fast_input=PASS`、`guest_scroll_ok=PASS`、`guest_back_ok=PASS`、`guest_chinese_ime_text_ok=PASS`、`guest_2k_geometry_ok=PASS`、`guest_4k_geometry_ok=PASS`、`screenshot_pixels=8294400/8294400`、`vram_start_mb=10.8 -> vram_4k_peak_mb=206.9 -> vram_end_mb=17.8`、`pe_mf_codec_imports=0`、`cpu_pixel_copy_bytes=0`、`device_removed_hr=0x0`、`guest_getenforce=Enforcing`、`wsa_bridge_avc_denials=0`、`shutdown_rc=0`）；
+  - **C1 协议 v1.6 回归（必跑）**：`tools\probe-whp-c1.ps1 -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f2-c1-reg"` → **`checks_passed=26/26`、`result=PASS`**，`server=org.wsa.bridge/0.6.0`、`unsupported_version_reply` 报告 `{"major":1,"minor":6}`、`guest_getenforce=Enforcing`、`wsa_bridge_avc_denials=0`；
+  - **C2 单窗回归（统一 `wsa-window-host.exe` `N=1`）**：`tools\probe-whp-c2.ps1 -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f2-c2-reg"` → **`result=PASS`**（`presented_fps=32.108`、`drop_rate=0.000`、**P50 `0.28 ms` / P95 `0.39 ms`**、`luid_matched=true`、`non_black=777600/777600`、`cpu_pixel_copy_bytes=0`、0 AVC）；
+  - **C3 双窗回归（统一 `wsa-window-host.exe` `N=2`）**：`tools\probe-whp-c3.ps1 -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f2-c3-reg"` → **`result=PASS`**（`w1_fps=52.10` / `w2_fps=52.10`、**P95 `0.40 / 0.36 ms`**、0 丢帧、`luid_matched=true`、9 项来宾隔离/旋转/最大化全屏检查全 PASS、`vram_end_mb=13.9`、0 AVC）；
+  - **E1 60/120 Hz 3D 与多窗压测回归**：`tools\probe-whp-e1.ps1 -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f2-e1-reg"` → **`result=PASS`**（60 Hz **`60.000 fps`** / P50 `0.27 ms` / P95 `0.38 ms` / 宿主 CPU `5.6%` / 0 丢帧；120 Hz **`120.004 fps`** / P50 `0.30 ms` / P95 `0.44 ms` / 0 丢帧；6 轮双窗 3D 显存 `39.0 -> 43.5 -> 13.8 MB` 无泄漏、`device_removed_hr=0x0`、`pe_mf_codec_imports=0`、0 AVC）。
+- **证据位置（不提交仓库）：** `%LOCALAPPDATA%\WsaWhp\logs\{f2-f1-reg,f2-c1-reg,f2-c2-reg,f2-c3-reg,f2-e1-reg}\`。
+- **下一步：** F3 — 验证 WHPX `virtio-balloon` 空闲内存回收，构建基于 `host/core/` 的常驻守护进程 `wsa-daemon.exe`、`wsa-ctl.exe` 与桌面应用启动器并完成 F3 验收。
 
 ### F1（WHP） — 2026-12-30 — 通过
 

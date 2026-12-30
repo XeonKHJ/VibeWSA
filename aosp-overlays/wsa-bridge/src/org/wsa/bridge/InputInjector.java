@@ -96,6 +96,94 @@ final class InputInjector {
         }
     }
 
+    /** Protocol v1.6 zero-JSON fast pointer move (silent drop if pointer is not down or out of bounds). */
+    void injectFastPointerMove(int displayId, int targetUid, int width, int height,
+            float x, float y, float pressure, int metaState, State state) {
+        if (!state.pointerDown || !Float.isFinite(x) || !Float.isFinite(y)
+                || x < 0f || y < 0f || x > width || y > height) {
+            return;
+        }
+        long now = SystemClock.uptimeMillis();
+        float clampedPressure = (Float.isFinite(pressure) && pressure > 0f)
+                ? Math.min(pressure, 1.0f) : 1.0f;
+        MotionEvent event = MotionEvent.obtain(
+                state.downTime,
+                now,
+                MotionEvent.ACTION_MOVE,
+                x,
+                y,
+                clampedPressure,
+                1.0f,
+                metaState,
+                1.0f,
+                1.0f,
+                0,
+                0,
+                InputDevice.SOURCE_TOUCHSCREEN,
+                displayId);
+        try {
+            if (displayId != Display.DEFAULT_DISPLAY) {
+                inputManager.injectInputEvent(event, InputEventInjectionSync.WAIT_FOR_RESULT);
+            } else {
+                inputManager.injectInputEvent(
+                        event, InputEventInjectionSync.WAIT_FOR_RESULT, targetUid);
+            }
+        } finally {
+            event.recycle();
+        }
+    }
+
+    /** Protocol v1.6 zero-JSON fast scroll wheel event. */
+    void injectFastScroll(int displayId, int targetUid, int width, int height,
+            float x, float y, float vScroll, float hScroll, int metaState) {
+        if (!Float.isFinite(x) || !Float.isFinite(y) || x < 0f || y < 0f
+                || x > width || y > height) {
+            return;
+        }
+        if (!Float.isFinite(vScroll) || !Float.isFinite(hScroll)
+                || Math.abs(vScroll) > 100f || Math.abs(hScroll) > 100f
+                || (vScroll == 0f && hScroll == 0f)) {
+            return;
+        }
+        MotionEvent.PointerProperties prop = new MotionEvent.PointerProperties();
+        prop.id = 0;
+        prop.toolType = MotionEvent.TOOL_TYPE_MOUSE;
+        MotionEvent.PointerCoords coord = new MotionEvent.PointerCoords();
+        coord.x = x;
+        coord.y = y;
+        coord.pressure = 0.0f;
+        coord.size = 0.0f;
+        coord.setAxisValue(MotionEvent.AXIS_VSCROLL, vScroll);
+        coord.setAxisValue(MotionEvent.AXIS_HSCROLL, hScroll);
+        long now = SystemClock.uptimeMillis();
+        MotionEvent event = MotionEvent.obtain(
+                now,
+                now,
+                MotionEvent.ACTION_SCROLL,
+                1,
+                new MotionEvent.PointerProperties[] {prop},
+                new MotionEvent.PointerCoords[] {coord},
+                metaState,
+                0,
+                1.0f,
+                1.0f,
+                0,
+                0,
+                InputDevice.SOURCE_MOUSE,
+                displayId,
+                0);
+        try {
+            if (displayId != Display.DEFAULT_DISPLAY) {
+                inputManager.injectInputEvent(event, InputEventInjectionSync.WAIT_FOR_RESULT);
+            } else {
+                inputManager.injectInputEvent(
+                        event, InputEventInjectionSync.WAIT_FOR_RESULT, targetUid);
+            }
+        } finally {
+            event.recycle();
+        }
+    }
+
     private void injectText(JSONObject request, int displayId, int targetUid, String targetPackage)
             throws BridgeError {
         String text = request.optString("text", "");

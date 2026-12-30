@@ -401,6 +401,44 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-e1.ps1 `
 
 预期 `%LOCALAPPDATA%\WsaWhp\logs\f1\f1-summary.txt` 输出 `result=PASS`、`protocol=1.5`、`guest_default_ime=org.wsa.bridge/.WsaImeService`、`guest_scroll_ok=PASS`、`guest_back_ok=PASS`、`guest_chinese_ime_text_ok=PASS`、`guest_4k_geometry_ok=PASS`、`screenshot_pixels=8294400/8294400`、`wsa_bridge_avc_denials=0`；且 C1（`26/26`）、C2、C3（含 4K 最大化/全屏）与 E1 回归全部 `result=PASS`。
 
+## 4.13 F2（WHP）：架构模块化重构、GPU `AdapterLuid` 对齐与协议 v1.6
+
+自 F2 起，主分支移除旧 Hyper-V Gen 2 源码与脚本（保留于只读标签 `milestone/hyperv-gen2-d1-pass`），WHP 补丁统一收口为标准 `.patch` 文件位于 `runtime-patches/{crosvm,gfxstream}/`，WinUI 3 宿主合并为统一单/多窗项目 `host/window-host/wsa-window-host.vcxproj`（共享核心 `host/core/` + 外置测试 `host/tests/AcceptanceSuite.cpp`），`WsaBridge` 升级为 `0.6.0`（协议 v1.6：`ListApps` 与 32 字节单向 `FastInput`）。同时 `package-whp-aosp.sh` 与 `audit-whp-release.sh` 支持通过 `OUT_DIR` 分离 `userdebug` / `user` 构建目录。
+
+1. **[Windows 原生]** 通过标准补丁集增量重建 `gfxstream_backend.dll`（含 `WsaZcAttachReqV2` GPU LUID 握手），构建 `wsa-hostctl` 与统一宿主 `wsa-window-host.exe`：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\whp\build-whp-runtime.ps1 -SkipCrosvm
+dotnet build host\src\wsa-hostctl\wsa-hostctl.csproj -c Release
+$msbuild = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -requires Microsoft.Component.MSBuild -find "MSBuild\**\Bin\MSBuild.exe" | Select-Object -First 1
+& $msbuild host\window-host\wsa-window-host.vcxproj /t:Restore,Build /p:Configuration=Release /p:Platform=x64 /m /v:minimal
+```
+
+2. **[WSL]** 暂存包含模块化 `WsaBridge 0.6.0` 的 overlay、校树并增量编译打包至 `images/c2`：
+
+```bash
+export AOSP_SOURCE_ROOT=~/aosp/src
+bash "$WSA_REPO/tools/stage-aosp-overlays.sh"
+bash "$WSA_REPO/tools/verify-aosp-tree.sh"
+cd ~/aosp/src && source build/envsetup.sh && lunch aosp_whp_x86_64-cp4a-userdebug
+GOMEMLIMIT=10GiB GOGC=50 m -j8 WsaBridge systemextimage
+OUTPUT_DIRECTORY=/mnt/c/Users/<you>/AppData/Local/WsaWhp/images/c2 \
+  WSA_PACKAGE_OVERWRITE=1 WSA_PACKAGE_INCLUDE_TEST_APKS=1 bash "$WSA_REPO/tools/package-whp-aosp.sh"
+```
+
+3. **[Windows 普通用户 Medium Integrity，0 ADB]** 关闭 WSL 后重跑全套回归（所有 `probe-whp-*.ps1` 默认指向 `host\window-host\bin\Release\x64\wsa-window-host.exe`）：
+
+```powershell
+wsl --shutdown
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-f1.ps1 -SkipBuild -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f2-f1-reg"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-c1.ps1 -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f2-c1-reg"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-c2.ps1 -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f2-c2-reg"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-c3.ps1 -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f2-c3-reg"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-e1.ps1 -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\c2" -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\f2-e1-reg"
+```
+
+预期 5 套回归全部 `result=PASS`，`f1-summary.txt` 输出 `protocol=1.6`、`luid_matched=true`、`listed_apps>=1`、`pe_mf_codec_imports=0`、`wsa_bridge_avc_denials=0`，`c1-summary.txt` 输出 `server=org.wsa.bridge/0.6.0` 与 `checks_passed=26/26`。
+
 ## 5. B1：Hyper-V UEFI 到早期用户空间
 
 需要 A2 生成的 `out/host/linux-x86/bin/extract-ikconfig`，以及 Windows 自带的 `C:\Program Files\WSL\tools\kernel`。

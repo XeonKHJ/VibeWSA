@@ -1,63 +1,19 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.IO.Pipes;
-using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
 
 namespace Wsa.Host.Bridge;
 
-/// <summary>Host side of one bridge control connection (docs/protocol.md).</summary>
+/// <summary>Host side of one WHP non-admin bridge control connection (docs/protocol.md).</summary>
 public sealed class BridgeClient : IDisposable
 {
     private interface IBridgeTransport : IDisposable
     {
         void Send(ReadOnlySpan<byte> data);
         int Receive(byte[] buffer, int offset, int count, TimeSpan timeout);
-    }
-
-    private sealed class HyperVSocketTransport(Socket socket) : IBridgeTransport
-    {
-        public void Send(ReadOnlySpan<byte> data)
-        {
-            try
-            {
-                var offset = 0;
-                while (offset < data.Length)
-                {
-                    var sent = socket.Send(data[offset..]);
-                    if (sent == 0)
-                    {
-                        throw new BridgeClosedException("guest closed the connection while sending");
-                    }
-                    offset += sent;
-                }
-            }
-            catch (SocketException e) when (e.SocketErrorCode is SocketError.ConnectionReset or SocketError.ConnectionAborted or SocketError.Shutdown)
-            {
-                throw new BridgeClosedException($"connection reset while sending: {e.SocketErrorCode}");
-            }
-        }
-
-        public int Receive(byte[] buffer, int offset, int count, TimeSpan timeout)
-        {
-            socket.ReceiveTimeout = (int)Math.Clamp(timeout.TotalMilliseconds, 1, int.MaxValue);
-            try
-            {
-                return socket.Receive(buffer, offset, count, SocketFlags.None);
-            }
-            catch (SocketException e) when (e.SocketErrorCode == SocketError.TimedOut)
-            {
-                throw new TimeoutException("timed out waiting for the guest", e);
-            }
-            catch (SocketException e) when (e.SocketErrorCode is SocketError.ConnectionReset or SocketError.ConnectionAborted)
-            {
-                throw new BridgeClosedException($"connection reset: {e.SocketErrorCode}");
-            }
-        }
-
-        public void Dispose() => socket.Dispose();
     }
 
     private sealed class NamedPipeTransport(NamedPipeClientStream pipe) : IBridgeTransport
@@ -110,29 +66,6 @@ public sealed class BridgeClient : IDisposable
     public static string PipePathForHostGuid(Guid hostGuid, uint port = BridgeProtocol.VsockPort) =>
         $@"\\.\pipe\{hostGuid:D}\vsock-guest-{port}";
 
-    /// <summary>Connects once over Hyper-V socket; fails after <paramref name="connectTimeout"/> if nothing listens.</summary>
-    public static BridgeClient Connect(Guid vmId, TimeSpan connectTimeout, uint port = BridgeProtocol.VsockPort)
-    {
-        var socket = new Socket(
-            HyperVSocketEndPoint.HyperVAddressFamily,
-            SocketType.Stream,
-            HyperVSocketEndPoint.HyperVRawProtocol);
-        try
-        {
-            socket.SetSocketOption(
-                HyperVSocketEndPoint.HyperVRawOptionLevel,
-                HyperVSocketEndPoint.ConnectTimeoutOption,
-                (int)connectTimeout.TotalMilliseconds);
-            socket.Connect(new HyperVSocketEndPoint(vmId, HyperVSocketEndPoint.ServiceIdForVsockPort(port)));
-            return new BridgeClient(new HyperVSocketTransport(socket));
-        }
-        catch
-        {
-            socket.Dispose();
-            throw;
-        }
-    }
-
     /// <summary>Connects once over a WHP non-admin named pipe bridged by crosvm to guest AF_VSOCK.</summary>
     public static BridgeClient ConnectPipe(string pipePath, TimeSpan connectTimeout)
     {
@@ -160,29 +93,6 @@ public sealed class BridgeClient : IDisposable
             {
                 pipe.Dispose();
                 throw;
-            }
-        }
-    }
-
-    /// <summary>Retries <see cref="Connect"/> until the guest listens or <paramref name="total"/> elapses.</summary>
-    public static BridgeClient ConnectWithRetry(Guid vmId, TimeSpan total, Action<string>? log = null)
-    {
-        var watch = Stopwatch.StartNew();
-        var attempts = 0;
-        while (true)
-        {
-            attempts++;
-            try
-            {
-                var client = Connect(vmId, TimeSpan.FromSeconds(3));
-                log?.Invoke($"connected after {attempts} attempt(s), {watch.Elapsed.TotalSeconds:F1}s");
-                return client;
-            }
-            catch (SocketException e) when (watch.Elapsed < total &&
-                e.SocketErrorCode is SocketError.TimedOut or SocketError.ConnectionRefused
-                    or SocketError.ConnectionReset or SocketError.HostUnreachable or SocketError.NetworkUnreachable)
-            {
-                Thread.Sleep(1000);
             }
         }
     }
@@ -244,6 +154,8 @@ public sealed class BridgeClient : IDisposable
     }
 
     public void Ping() => Request(BridgeProtocol.Ping, null, BridgeProtocol.RequestTimeout);
+
+    public JsonObject ListApps() => Request(BridgeProtocol.ListApps, new JsonObject(), BridgeProtocol.RequestTimeout);
 
     /// <summary>Streams an APK and waits for PackageInstaller's result.</summary>
     public JsonObject Install(string apkPath, string packageName, string? sha256Override = null)

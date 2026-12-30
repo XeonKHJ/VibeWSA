@@ -1,4 +1,4 @@
-# 宿主桥协议 v1.5
+# 宿主桥协议 v1.6
 
 Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBridge](../aosp-overlays/wsa-bridge/README.md)，宿主 [Wsa.Host.Bridge](../host/README.md)。本文是两端的共同规范；改协议时两端与本文同一提交更新。
 
@@ -39,16 +39,18 @@ Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBrid
 
 | type | 名称 | 方向 | 负载 | 成功响应负载 |
 |---|---|---|---|---|
-| `0x0001` | `Hello` | 宿主→来宾 | `{"major":1,"minor":N,"client":"..."}` | `{"major":1,"minor":min(N,5),"server":"...","sessionId":"<16 hex>","maxJson":65536,"maxData":1048576,"sdk":37,"fingerprint":"...","buildType":"user|userdebug","buildTags":"dev-keys|release-keys|test-keys","secure":true,"debuggable":false,"selinuxEnforced":true,"adbTcpPort":-1}` |
+| `0x0001` | `Hello` | 宿主→来宾 | `{"major":1,"minor":N,"client":"..."}` | `{"major":1,"minor":min(N,6),"server":"...","sessionId":"<16 hex>","maxJson":65536,"maxData":1048576,"sdk":37,"fingerprint":"...","buildType":"user|userdebug","buildTags":"dev-keys|release-keys|test-keys","secure":true,"debuggable":false,"selinuxEnforced":true,"adbTcpPort":-1}` |
 | `0x0002` | `Ping` | 宿主→来宾 | 空 | `{}` |
 | `0x0010` | `InstallBegin` | 宿主→来宾 | `{"packageName":"...","size":N,"sha256":"<64 hex>"}` | `{}` |
 | `0x0011` | `InstallData` | 宿主→来宾 | APK 字节片段 | 无（出错时回 `Error`） |
 | `0x0012` | `InstallCommit` | 宿主→来宾 | `{}` | `{"packageName":"...","versionCode":N}` |
-| `0x0020` | `OpenApp` | 宿主→来宾 | C1：`{"windowId":W,"packageName":"...","activity":"可选"}`；可选 `stringExtras` 最多 8 项；v1.4/v1.5 WHP 零拷贝窗口：再加 `scanoutId`（1..15）、`width`、`height`（最高 4K `3840×2160`，总像素 ≤ 8,847,360）、`densityDpi` 与可选 `fps`（1..240） | C1：原响应（`displayId=0`）；v1.4/v1.5 零拷贝窗口：再含 `scanoutId`、`width`、`height`、`densityDpi`、`fps`、`geometryVersion`、`zeroCopy:true`（`displayId!=0`） |
+| `0x0013` | `ListApps` | 宿主→来宾 | `{}`（需 `minor >= 6`） | `{"apps":[{"packageName":"...","activity":"...","label":"..."},...]}` |
+| `0x0020` | `OpenApp` | 宿主→来宾 | C1：`{"windowId":W,"packageName":"...","activity":"可选"}`；可选 `stringExtras` 最多 8 项；v1.4+ WHP 零拷贝窗口：再加 `scanoutId`（1..15）、`width`、`height`（最高 4K `3840×2160`，总像素 ≤ 8,847,360）、`densityDpi` 与可选 `fps`（1..240） | C1：原响应（`displayId=0`）；v1.4+ 零拷贝窗口：再含 `scanoutId`、`width`、`height`、`densityDpi`、`fps`、`geometryVersion`、`zeroCopy:true`（`displayId!=0`） |
 | `0x0021` | `CloseWindow` | 宿主→来宾 | `{"windowId":W}` | `{"windowId":W,"taskRemoved":true,"streamClosed":false,"displayReleased":bool}` |
-| `0x0022` | `UpdateGeometry` | 宿主→来宾 | v1.4/v1.5：`{"windowId":W,"width":X,"height":Y,"densityDpi":D,"expectedGeometryVersion":G}` | `{"windowId":W,"width":X,"height":Y,"densityDpi":D,"displayId":N,"geometryVersion":G2,"streamReset":false}` |
+| `0x0022` | `UpdateGeometry` | 宿主→来宾 | v1.4+：`{"windowId":W,"width":X,"height":Y,"densityDpi":D,"expectedGeometryVersion":G}` | `{"windowId":W,"width":X,"height":Y,"densityDpi":D,"displayId":N,"geometryVersion":G2,"streamReset":false}` |
 | `0x0023` | `SetFocus` | 宿主→来宾 | `{"windowId":W,"focused":true}` | `{"windowId":W,"focused":true}` |
 | `0x0024` | `Input` | 宿主→来宾 | `{"windowId":W,"geometryVersion":G,"kind":"pointer|scroll|key|text",...}`；合并后的 pointer `move` 可加 `coalesced:true`；v1.5 新增 `scroll`（`x`,`y`,`vScroll`,`hScroll`）与 `text`（UTF-8 `text` 1..4096 字符） | `{"windowId":W,"accepted":true,"kind":"..."}` |
+| `0x0025` | `FastInput` | 宿主→来宾 | v1.6 固定 32 字节小端二进制结构（零 JSON 分配，单向不回包，见下节） | 无（单向 Fire-and-Forget） |
 | `0x8000 \| type` | 响应 | 来宾→宿主 | 见上 | |
 | `0xFFFF` | `Error` | 来宾→宿主 | `{"code":"...","message":"...","fatal":bool}` | |
 
@@ -108,6 +110,23 @@ WHP 路线彻底移除来宾 `MediaCodec` H.264 编码器、私有 `VirtualDispl
 2. **鼠标滚轮输入（`kind: "scroll"`）：** `{"windowId":W,"geometryVersion":G,"kind":"scroll","x":X,"y":Y,"vScroll":V,"hScroll":H,"metaState":M}`，其中 `x/y` 在 `0..width`/`0..height` 内，`vScroll`/`hScroll` 为有限浮点数（`-100..100`，至少一项非 0，正值向上/右，与 Android `MotionEvent.AXIS_VSCROLL`/`AXIS_HSCROLL` 同号）。来宾以 `InputDevice.SOURCE_MOUSE`、`MotionEvent.ACTION_SCROLL` 精准路由至该窗口的 `displayId` 与目标应用 UID。
 3. **UTF-8 / 中文 IME 文本直传（`kind: "text"`）：** `{"windowId":W,"geometryVersion":G,"kind":"text","text":"..."}`（UTF-8 字符串，长度 `1..4096`）。来宾内置无弹窗输入法服务 `org.wsa.bridge/.WsaImeService`（`onEvaluateInputViewShown() == false`），核验当前活动 `EditorInfo.packageName` 属于目标窗口包名后调用 `InputConnection.commitText(text, 1)`，支持中文、日韩文、符号与 Emoji 直传到 `EditText` / `WebView` / Jetpack Compose；无活动文本输入框时，ASCII 文本自动回退到 `KeyCharacterMap.VIRTUAL_KEYBOARD` 按键注入，非 ASCII 返回非致命 `INPUT_REJECTED`。
 4. **返回键与侧键：** 宿主可将鼠标右键、鼠标侧键 `XButton1`、`Alt+Left` 或 `BrowserBack` 映射为标准 `kind: "key"` 的 `KEYCODE_BACK`（`keyCode=4`）注入当前聚焦窗口。
+
+### v1.6 已安装应用查询与单向二进制高频输入扩展
+
+1. **已安装应用列表（`0x0013 ListApps`）：** 需协商 `minor >= 6`。来宾通过 `PackageManager.queryIntentActivities(ACTION_MAIN + CATEGORY_LAUNCHER)` 枚举所有可启动应用（排除 `org.wsa.bridge` 自身），按应用显示名排序返回 `{"apps":[{"packageName":"...","activity":"...","label":"..."},...]}`，供 F3 守护进程 `wsa-ctl list-apps` 与桌面启动器使用，零 ADB。
+2. **高频输入单向二进制帧（`0x0025 FastInput`）：** 需协商 `minor >= 6`，固定 32 字节小端负载（单帧上限强制 32 字节），**不回响应帧**，用于高频拖动 `pointer move` 与滚轮 `scroll`，彻底消除每帧 JSON 编解码与同步 RTT 阻塞（离散 `down`/`up`/`cancel`/`key`/`text` 仍走 `0x0024 Input` 强同步 RPC）：
+
+| 偏移 | 类型 | 字段 | 说明 |
+|---|---|---|---|
+| 0 | u32 | `windowId` | 目标窗口 ID |
+| 4 | u32 | `geometryVersion` | 窗口当前几何版本；与来宾不符或窗口未聚焦时静默丢弃 |
+| 8 | u8 | `kind` | `1 = pointer_move`、`2 = scroll` |
+| 9 | u8[3] | `reserved` | 填 0 |
+| 12 | f32 | `x` | 来宾像素 X（`0..width`） |
+| 16 | f32 | `y` | 来宾像素 Y（`0..height`） |
+| 20 | f32 | `vScroll` | `kind=2` 时为垂直滚轮增量；`kind=1` 时为压力 `pressure` |
+| 24 | f32 | `hScroll` | `kind=2` 时为水平滚轮增量；`kind=1` 时填 0 |
+| 28 | u32 | `metaState` | Android 修饰键位掩码 |
 
 ### v1.3 发行观察扩展
 

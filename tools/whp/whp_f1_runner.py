@@ -142,6 +142,8 @@ def main() -> int:
             raise RuntimeError(f"F1 zero-copy/zero-codec audit failed: {summary_kv}")
         if summary_kv.get("device_removed_hr") != "0x0":
             raise RuntimeError(f"F1 TDR detected: {summary_kv.get('device_removed_hr')}")
+        if summary_kv.get("luid_matched") != "true":
+            raise RuntimeError(f"GPU AdapterLuid handshake did not match: {summary_kv}")
 
         checks = {
             "guest_scroll_ok": bool(re.search(r"F1_SCROLL_OK displayId=[1-9]\d* vScroll=-3\.0", logs)),

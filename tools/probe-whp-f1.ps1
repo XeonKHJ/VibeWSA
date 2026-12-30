@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Builds wsa-c2-window (Release x64) and runs WHP F1 acceptance (native 4K UHD, auto-DPI/FPS,
+Builds wsa-window-host (Release x64) and runs WHP F1/F2 acceptance (native 4K UHD, auto-DPI/FPS,
 mouse wheel scroll, Back navigation, and Chinese UTF-8 IME text commit) under Medium Integrity.
 #>
 [CmdletBinding()]
@@ -22,7 +22,7 @@ $RunAsMedium = Join-Path $PSScriptRoot "whp\run-as-medium.py"
 $Runner = Join-Path $PSScriptRoot "whp\whp_f1_runner.py"
 
 if (-not $WindowExe) {
-    $WindowExe = Join-Path $RepoRoot "host\src\wsa-c2-window\bin\Release\x64\wsa-c2-window.exe"
+    $WindowExe = Join-Path $RepoRoot "host\window-host\bin\Release\x64\wsa-window-host.exe"
 }
 
 if (-not $AlreadyMedium) {
@@ -30,7 +30,7 @@ if (-not $AlreadyMedium) {
         $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
         $msbuild = & $vswhere -latest -requires Microsoft.Component.MSBuild -find "MSBuild\**\Bin\MSBuild.exe" | Select-Object -First 1
         if (-not $msbuild) { throw "MSBuild.exe not found via vswhere" }
-        & $msbuild (Join-Path $RepoRoot "host\src\wsa-c2-window\wsa-c2-window.vcxproj") /p:Configuration=Release /p:Platform=x64 /m /nologo /v:minimal
+        & $msbuild (Join-Path $RepoRoot "host\window-host\wsa-window-host.vcxproj") /p:Configuration=Release /p:Platform=x64 /m /nologo /v:minimal
         if ($LASTEXITCODE -ne 0) { throw "MSBuild failed with exit code $LASTEXITCODE" }
     }
     $checkOut = & python $RunAsMedium --check 2>&1

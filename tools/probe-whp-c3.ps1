@@ -23,7 +23,7 @@ $RunAsMedium = Join-Path $PSScriptRoot "whp\run-as-medium.py"
 $Runner = Join-Path $PSScriptRoot "whp\whp_c2_runner.py"
 
 if (-not $WindowExe) {
-    $WindowExe = Join-Path $RepoRoot "host\src\wsa-c2-window\bin\Release\x64\wsa-c2-window.exe"
+    $WindowExe = Join-Path $RepoRoot "host\window-host\bin\Release\x64\wsa-window-host.exe"
 }
 
 if (-not $AlreadyMedium) {

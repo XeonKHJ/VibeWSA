@@ -4,26 +4,14 @@ using Wsa.Host.Bridge;
 
 namespace Wsa.Host.Control;
 
-/// <summary>Target endpoint for host bridge connections: WHP named pipe (non-admin) or legacy Hyper-V socket.</summary>
-internal readonly record struct BridgeTarget(Guid? VmId, string? PipePath)
+/// <summary>Target endpoint for WHP non-admin host bridge connections (crosvm named pipe).</summary>
+internal readonly record struct BridgeTarget(string PipePath)
 {
-    public bool IsPipe => !string.IsNullOrEmpty(PipePath);
-
     public BridgeClient ConnectOnce(TimeSpan timeout) =>
-        IsPipe
-            ? BridgeClient.ConnectPipe(PipePath!, timeout)
-            : BridgeClient.Connect(VmId!.Value, timeout);
+        BridgeClient.ConnectPipe(PipePath, timeout);
 
-    public BridgeClient ConnectAndHelloWithRetry(TimeSpan total, out JsonObject hello, Action<string>? log = null)
-    {
-        if (IsPipe)
-        {
-            return BridgeClient.ConnectPipeAndHelloWithRetry(PipePath!, total, out hello, log: log);
-        }
-        var client = BridgeClient.ConnectWithRetry(VmId!.Value, total, log);
-        hello = client.Hello();
-        return client;
-    }
+    public BridgeClient ConnectAndHelloWithRetry(TimeSpan total, out JsonObject hello, Action<string>? log = null) =>
+        BridgeClient.ConnectPipeAndHelloWithRetry(PipePath, total, out hello, log: log);
 }
 
 /// <summary>
@@ -52,17 +40,8 @@ internal sealed class C1Acceptance
 
     public int Run()
     {
-        if (target.IsPipe)
-        {
-            summary["transport"] = "whp-named-pipe";
-            summary["pipe_path"] = target.PipePath!;
-        }
-        else
-        {
-            summary["transport"] = "hyperv-hvsock";
-            summary["vm_id"] = target.VmId!.Value.ToString();
-            summary["service_id"] = HyperVSocketEndPoint.ServiceIdForVsockPort(BridgeProtocol.VsockPort).ToString();
-        }
+        summary["transport"] = "whp-named-pipe";
+        summary["pipe_path"] = target.PipePath;
         try
         {
             RunSequence();
@@ -87,7 +66,7 @@ internal sealed class C1Acceptance
     {
         var watch = Stopwatch.StartNew();
         var first = target.ConnectAndHelloWithRetry(initialWait, out var hello, m => Console.WriteLine($"note {m}"));
-        Record("connect", true, $"{(target.IsPipe ? "whp-pipe" : "hvsock")} connected after {watch.Elapsed.TotalSeconds:F1}s");
+        Record("connect", true, $"whp-pipe connected after {watch.Elapsed.TotalSeconds:F1}s");
         string sessionA;
         long taskId;
         using (first)

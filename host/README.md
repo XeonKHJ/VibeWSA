@@ -1,27 +1,23 @@
 # Windows 宿主组件
 
-需要 .NET SDK 10（已验证 `10.0.401`）。构建：
+所有宿主组件均在 **Windows 11 x64 普通用户权限（Medium Integrity，`S-1-16-8192`）** 下运行，通过 `crosvm` 非管理员本地命名管道与来宾 `WsaBridge`、`virtio-gpu / gfxstream` 零拷贝渲染通道通信，不依赖管理员权限或 ADB。
 
-```powershell
-dotnet build host\src\wsa-hostctl\wsa-hostctl.csproj -c Release
-```
+## 模块划分
 
-| 项目 | 内容 |
+| 目录 / 项目 | 说明 |
 |---|---|
-| `src/Wsa.Host.Bridge` | [宿主桥协议](../docs/protocol.md) 的宿主端：`AF_HYPERV` 端点（`HyperVSocketEndPoint`）、帧编解码、请求超时、安装与窗口请求 |
-| `src/wsa-hostctl` | 命令行工具；`c1-acceptance` 执行 C1 验收序列 |
-| `src/wsa-c2-window` | WinUI 3/C++/WinRT 窗口；C2 单窗与 C3 双窗共用 `SwapChainPanel` + D3D11/DXGI + Media Foundation 硬件 H.264 解码，控制/画面走独立 Hyper-V Socket。构建、CLI 与验收见 [README](src/wsa-c2-window/README.md) |
+| `host/core/` | 无 UI 耦合的核心运行时库：`TextUtil`、`BridgeProtocol`（WSAB v1.6 帧与 32 字节单向 `FastInput`）、`DisplayControl`（`WSA_DISPLAY_CTRL_PIPE`）、`GeometryTxEngine`（原子跨通道几何事务）、`ZeroCopyCore`（D3D11.4 共享 NT Handle + 双时间线 Fence + 多卡 `AdapterLuid` 对齐） |
+| `host/window-host/` | 统一单/多窗 WinUI 3 宿主（`wsa-window-host.exe`），由 `AndroidWindow` + `WindowHostApp` 驱动任意数量独立原生窗口 |
+| `host/tests/` | 独立自动化验收与压测套件（`AcceptanceSuite.{h,cpp}`），通过公开 API 驱动 `WindowHostApp` 执行 C2 / C3 / E1 / F1 / F2 验收 |
+| `host/src/Wsa.Host.Bridge/` | C# 宿主桥协议库（v1.6，供 `wsa-hostctl` 与 C1 验收使用） |
+| `host/src/wsa-hostctl/` | C# 命令行控制与 C1 协议验收工具（`wsa-hostctl.exe`） |
 
-`wsa-hostctl` 必须在**管理员**权限下运行：Windows 拒绝非管理员令牌连接 VM 的 Hyper-V Socket（`WSAEACCES`）。VM GUID 用 `(Get-VM <名称>).Id` 获取：
+## 构建
 
 ```powershell
-$vmId = (Get-VM WsaHyperVB2).Id
-$hostctl = 'host\src\wsa-hostctl\bin\Release\net10.0-windows\wsa-hostctl.exe'
-& $hostctl hello --vm-id $vmId --wait-seconds 120
-& $hostctl install --vm-id $vmId --apk C:\ProgramData\WsaHyperV\B2\apks\WsaDexProbe.apk --package org.wsa.probe.dex
-& $hostctl open --vm-id $vmId --window 1 --package org.wsa.probe.dex
+# C# 宿主桥与 C1 验收工具（需 .NET SDK 10）
+dotnet build host\src\wsa-hostctl\wsa-hostctl.csproj -c Release
+
+# WinUI 3 零拷贝窗口宿主（需 Visual Studio 2022/18 C++ & Windows App SDK）
+msbuild host\window-host\wsa-window-host.vcxproj /t:Restore,Build /p:Configuration=Release /p:Platform=x64 /m
 ```
-
-每次调用都是一个独立会话；连接关闭后，来宾丢弃该会话的窗口映射（应用 task 保留）。完整验收用 [probe-hyperv-c1.ps1](../tools/probe-hyperv-c1.ps1)，见 [复现手册](../docs/reproduce.md)。
-
-C2 窗口必须在管理员 PowerShell 中运行，直到后续宿主特权代理（D 阶段）完成。其 Hyper-V Socket 控制流复用 `org.wsa.bridge`：固定单窗可要求 v1.1，当前可 resize 单窗与双窗口要求 v1.3；v1.2 仍是动态几何语义，v1.3 增加发行观察与受限 launch extra。每个窗口的画面端口均为 `0x5754`。

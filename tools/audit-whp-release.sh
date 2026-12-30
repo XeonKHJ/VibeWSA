@@ -15,7 +15,13 @@ if [[ $# -ne 0 ]]; then
 fi
 
 aosp_root="${AOSP_SOURCE_ROOT:-$HOME/aosp/src}"
-product_out="$aosp_root/out/target/product/wsa_whp_x86_64"
+out_dir_rel="${OUT_DIR:-out}"
+if [[ "$out_dir_rel" == /* ]]; then
+  out_root="$out_dir_rel"
+else
+  out_root="$aosp_root/$out_dir_rel"
+fi
+product_out="$out_root/target/product/wsa_whp_x86_64"
 installed="$product_out/installed-files.txt"
 feature_xml="$product_out/vendor/etc/permissions/wsa_excluded_hardware.xml"
 system_prop="$product_out/system/build.prop"

@@ -29,7 +29,13 @@ if [[ $# -ne 0 ]]; then
 fi
 
 aosp_root="${AOSP_SOURCE_ROOT:-$HOME/aosp/src}"
-product_out="$aosp_root/out/target/product/wsa_whp_x86_64"
+out_dir_rel="${OUT_DIR:-out}"
+if [[ "$out_dir_rel" == /* ]]; then
+  out_root="$out_dir_rel"
+else
+  out_root="$aosp_root/$out_dir_rel"
+fi
+product_out="$out_root/target/product/wsa_whp_x86_64"
 output_dir="${OUTPUT_DIRECTORY:-}"
 if [[ -z "$output_dir" ]]; then
   win_local="$(cmd.exe /c echo %LOCALAPPDATA% 2>/dev/null | tr -d '\r')"
@@ -42,10 +48,10 @@ if [[ -z "$output_dir" ]]; then
 fi
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-unpack_bootimg="$aosp_root/out/host/linux-x86/bin/unpack_bootimg"
-simg2img="$aosp_root/out/host/linux-x86/bin/simg2img"
-adb_exe="$aosp_root/out/host/windows-x86/bin/adb.exe"
-adb_win_api="$aosp_root/out/host/windows-x86/lib/AdbWinApi.dll"
+unpack_bootimg="$out_root/host/linux-x86/bin/unpack_bootimg"
+simg2img="$out_root/host/linux-x86/bin/simg2img"
+adb_exe="$out_root/host/windows-x86/bin/adb.exe"
+adb_win_api="$out_root/host/windows-x86/lib/AdbWinApi.dll"
 
 build_type="$(sed -n 's/^ro.build.type=//p' "$product_out/system/build.prop")"
 [[ -n "$build_type" ]] || {
