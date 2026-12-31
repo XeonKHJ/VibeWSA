@@ -51,6 +51,8 @@ void PrintUsage()
         << "  clipboard status|get|sync         query or synchronize Windows <-> Android clipboard\n"
         << "  clipboard set <text>              set plain-text clipboard on both Windows and Android\n"
         << "  shared status|sync                query or synchronize scoped WindowsShared folder\n"
+        << "  audio status|rebind               query WASAPI virtio-snd status or hot-rebind endpoints\n"
+        << "  audio set-mode [--render auto|noop] [--capture auto|noop]  switch WASAPI/noop mode live\n"
         << "  shutdown                   gracefully shut down Android VM and stop wsa-daemon\n";
 }
 }  // namespace
@@ -515,6 +517,49 @@ int wmain(int argc, wchar_t** argv)
             else
             {
                 std::cerr << "unknown shared subcommand: " << sub << '\n';
+                return 2;
+            }
+        }
+        else if (cmd == "audio")
+        {
+            if (idx >= argc)
+            {
+                std::cerr << "audio requires subcommand: status | rebind | set-mode\n";
+                return 2;
+            }
+            const std::string sub = Narrow(argv[idx++]);
+            if (sub == "status")
+            {
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"audio_status"));
+            }
+            else if (sub == "rebind")
+            {
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"audio_rebind"));
+            }
+            else if (sub == "set-mode")
+            {
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"audio_set_mode"));
+                while (idx < argc)
+                {
+                    const std::wstring_view opt = argv[idx++];
+                    if (opt == L"--render" && idx < argc)
+                    {
+                        req.SetNamedValue(L"render", JsonValue::CreateStringValue(argv[idx++]));
+                    }
+                    else if (opt == L"--capture" && idx < argc)
+                    {
+                        req.SetNamedValue(L"capture", JsonValue::CreateStringValue(argv[idx++]));
+                    }
+                    else
+                    {
+                        std::cerr << "unknown audio set-mode option: " << Narrow(opt) << '\n';
+                        return 2;
+                    }
+                }
+            }
+            else
+            {
+                std::cerr << "unknown audio subcommand: " << sub << '\n';
                 return 2;
             }
         }

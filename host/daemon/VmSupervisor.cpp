@@ -150,6 +150,11 @@ std::wstring VmSupervisor::SlirpCtrlPipe() const
     return L"\\\\.\\pipe\\" + Widen(m_hostGuid) + L"\\wsa-slirp-ctrl";
 }
 
+std::wstring VmSupervisor::SndCtrlPipe() const
+{
+    return L"\\\\.\\pipe\\" + Widen(m_hostGuid) + L"\\wsa-snd-ctrl";
+}
+
 std::wstring VmSupervisor::ProxyVsockPipe() const
 {
     return L"\\\\.\\pipe\\" + Widen(m_hostGuid) + L"\\vsock-22357";
@@ -222,8 +227,32 @@ void VmSupervisor::Start()
     cmd << L" --block " << QuoteArg(L"path=" + osImg.wstring() + L",pci-address=00:01.0")
         << L" --block " << QuoteArg(L"path=" + dataImg.wstring() + L",pci-address=00:02.0")
         << L" --host-guid " << Widen(m_hostGuid)
-        << L" --vsock cid=3"
-        << L" --gpu "
+        << L" --vsock cid=3";
+    if (m_config.enableAudio)
+    {
+        if (m_config.enableAudioCapture)
+        {
+            cmd << L" --virtio-snd "
+                << QuoteArg(
+                       L"backend=winaudio,capture=true,num_output_devices=1,num_input_devices=1,"
+                       L"num_output_streams=2,num_input_streams=1");
+        }
+        else
+        {
+            cmd << L" --virtio-snd "
+                << QuoteArg(
+                       L"backend=winaudio,capture=false,num_output_devices=1,num_input_devices=0,"
+                       L"num_output_streams=2,num_input_streams=0");
+        }
+    }
+    else
+    {
+        cmd << L" --virtio-snd "
+            << QuoteArg(
+                   L"backend=null,capture=false,num_output_devices=1,num_input_devices=0,"
+                   L"num_output_streams=1,num_input_streams=0");
+    }
+    cmd << L" --gpu "
         << QuoteArg(
                L"backend=gfxstream,context-types=gfxstream-vulkan:gfxstream-composer,"
                L"egl=false,gles=false,glx=false,surfaceless=false,vulkan=true,wsi=vk,"
@@ -250,6 +279,7 @@ void VmSupervisor::Start()
     ::SetEnvironmentVariableW(L"WSA_ZEROCOPY_PIPE", ZeroCopyPipe().c_str());
     ::SetEnvironmentVariableW(L"WSA_NET_CTRL_PIPE", NetCtrlPipe().c_str());
     ::SetEnvironmentVariableW(L"WSA_SLIRP_CTRL_PIPE", SlirpCtrlPipe().c_str());
+    ::SetEnvironmentVariableW(L"WSA_SND_CTRL_PIPE", SndCtrlPipe().c_str());
 
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);

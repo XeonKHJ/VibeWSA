@@ -1,7 +1,11 @@
 import ctypes
 from ctypes import wintypes
+import json
+import os
 import subprocess
 import sys
+import tempfile
+import time
 
 advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -22,6 +26,9 @@ TOKEN_ADJUST_SESSIONID = 0x0100
 MAXIMUM_ALLOWED = 0x02000000
 SecurityImpersonation = 2
 TokenPrimary = 1
+WAIT_OBJECT_0 = 0x00000000
+WAIT_TIMEOUT = 0x00000102
+CREATE_NO_WINDOW = 0x08000000
 HANDLE = wintypes.HANDLE
 
 
@@ -104,12 +111,13 @@ advapi32.CreateProcessWithTokenW.argtypes = [
 ]
 advapi32.CreateProcessWithTokenW.restype = wintypes.BOOL
 kernel32.WaitForSingleObject.argtypes = [HANDLE, wintypes.DWORD]
+kernel32.WaitForSingleObject.restype = wintypes.DWORD
 kernel32.GetExitCodeProcess.argtypes = [HANDLE, ctypes.POINTER(wintypes.DWORD)]
+kernel32.TerminateProcess.argtypes = [HANDLE, wintypes.UINT]
+kernel32.TerminateProcess.restype = wintypes.BOOL
 kernel32.GetStdHandle.argtypes = [wintypes.DWORD]
 kernel32.GetStdHandle.restype = HANDLE
 kernel32.CloseHandle.argtypes = [HANDLE]
-
-
 kernel32.GetCurrentProcess.restype = HANDLE
 kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
 kernel32.OpenProcess.restype = HANDLE
@@ -223,97 +231,207 @@ def create_safer_medium_token() -> HANDLE:
     return h_token
 
 
-def run_medium(cmdline: str) -> int:
+def kill_process_tree(pid: int, h_process: HANDLE | None = None) -> None:
+    if pid > 0:
+        subprocess.run(
+            ["taskkill.exe", "/F", "/T", "/PID", str(pid)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    if h_process:
+        kernel32.TerminateProcess(h_process, 124)
+
+
+def exec_json_payload(json_path: str) -> int:
+    """Runs inside the Medium Integrity token without cmd.exe batch parsing or interactive stdin."""
+    with open(json_path, "r", encoding="utf-8") as jf:
+        spec = json.load(jf)
+    argv = list(spec["argv"])
+    cwd = spec["cwd"]
+    out_path = spec["out_path"]
+    env = dict(os.environ)
+    env.setdefault("PYTHONUTF8", "1")
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+
+    with open(out_path, "wb") as log_f:
+        try:
+            proc = subprocess.Popen(
+                argv,
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=log_f,
+                stderr=subprocess.STDOUT,
+            )
+            return int(proc.wait())
+        except FileNotFoundError:
+            # Support Windows shell builtins / PATH extensions (e.g. .cmd/.bat/.ps1) safely via list args
+            proc = subprocess.Popen(
+                ["cmd.exe", "/d", "/s", "/c", subprocess.list2cmdline(argv)],
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=log_f,
+                stderr=subprocess.STDOUT,
+            )
+            return int(proc.wait())
+
+
+def flush_log_tail(out_path: str, read_pos: int) -> int:
+    try:
+        with open(out_path, "rb") as f:
+            f.seek(read_pos)
+            chunk = f.read()
+            if chunk:
+                read_pos += len(chunk)
+                sys.stdout.write(chunk.decode("utf-8", errors="replace"))
+                sys.stdout.flush()
+    except OSError:
+        pass
+    return read_pos
+
+
+def run_medium(argv: list[str], timeout_sec: float | None = None) -> int:
+    cwd = os.getcwd()
     shell_tok = try_duplicate_shell_medium_token()
     if shell_tok is not None:
-        # Note: CreateProcessWithTokenW cannot inherit pipe std handles across token boundaries,
-        # so redirect child output via a temporary UTF-8 log file or inherited console when needed.
-        import os
-        import tempfile
-        fd, out_path = tempfile.mkstemp(prefix="wsa_med_", suffix=".log")
-        os.close(fd)
-        fd_bat, bat_path = tempfile.mkstemp(prefix="wsa_med_", suffix=".cmd")
-        os.close(fd_bat)
+        # Note: CreateProcessWithTokenW cannot inherit pipe std handles across token boundaries.
+        # Pass exact argv via UTF-8 JSON to a direct Python child (0 cmd.exe batch newline/quoting hangs,
+        # stdin=DEVNULL) and stream output live with optional process-tree timeout enforcement.
+        fd_out, out_path = tempfile.mkstemp(prefix="wsa_med_", suffix=".log")
+        os.close(fd_out)
+        fd_json, json_path = tempfile.mkstemp(prefix="wsa_med_", suffix=".json")
+        os.close(fd_json)
         try:
-            cwd = os.getcwd()
-            with open(bat_path, "w", encoding="utf-8") as bf:
-                bf.write(f'@echo off\r\ncd /d "{cwd}"\r\n{cmdline} > "{out_path}" 2>&1\r\nexit /b %ERRORLEVEL%\r\n')
-            wrapped = f'cmd.exe /d /c "{bat_path}"'
+            with open(json_path, "w", encoding="utf-8") as jf:
+                json.dump({"argv": argv, "cwd": cwd, "out_path": out_path}, jf, ensure_ascii=False)
+            wrapped = subprocess.list2cmdline(
+                [sys.executable, os.path.abspath(__file__), "--_exec-json", json_path]
+            )
             si = STARTUPINFOW()
             si.cb = ctypes.sizeof(si)
             si.dwFlags = 0x00000001  # STARTF_USESHOWWINDOW
             si.wShowWindow = 0       # SW_HIDE
             pi = PROCESS_INFORMATION()
             cmd_buf = ctypes.create_unicode_buffer(wrapped)
-            cwd = os.getcwd()
             ok = advapi32.CreateProcessWithTokenW(
-                shell_tok, 0, None, cmd_buf, 0x08000000, None, cwd, ctypes.byref(si), ctypes.byref(pi)
+                shell_tok, 0, None, cmd_buf, CREATE_NO_WINDOW, None, cwd, ctypes.byref(si), ctypes.byref(pi)
             )
             kernel32.CloseHandle(shell_tok)
             if ok:
                 kernel32.CloseHandle(pi.hThread)
-                done = False
                 read_pos = 0
-                while not done:
+                start_t = time.monotonic()
+                timed_out = False
+                while True:
                     wait_rc = kernel32.WaitForSingleObject(pi.hProcess, 200)
-                    done = (wait_rc == 0)
-                    try:
-                        with open(out_path, "rb") as f:
-                            f.seek(read_pos)
-                            chunk = f.read()
-                            if chunk:
-                                read_pos += len(chunk)
-                                sys.stdout.write(chunk.decode("utf-8", errors="replace"))
-                                sys.stdout.flush()
-                    except OSError:
-                        pass
+                    read_pos = flush_log_tail(out_path, read_pos)
+                    if wait_rc == WAIT_OBJECT_0:
+                        break
+                    if timeout_sec is not None and timeout_sec > 0 and (time.monotonic() - start_t) >= timeout_sec:
+                        timed_out = True
+                        kill_process_tree(int(pi.dwProcessId), pi.hProcess)
+                        kernel32.WaitForSingleObject(pi.hProcess, 2000)
+                        read_pos = flush_log_tail(out_path, read_pos)
+                        break
                 code = wintypes.DWORD(0)
                 kernel32.GetExitCodeProcess(pi.hProcess, ctypes.byref(code))
                 kernel32.CloseHandle(pi.hProcess)
+                if timed_out:
+                    print(
+                        f"\n[run-as-medium] ERROR: command timed out after {timeout_sec:.1f}s and process tree (PID {pi.dwProcessId}) was terminated.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    return 124
                 return int(code.value)
         finally:
-            for p in (out_path, bat_path):
+            for p in (out_path, json_path):
                 try:
                     os.remove(p)
                 except OSError:
                     pass
 
     h_token = create_safer_medium_token()
+    cmdline = subprocess.list2cmdline(argv)
+    devnull_f = open(os.devnull, "rb")
+    try:
+        import msvcrt
+        si = STARTUPINFOW()
+        si.cb = ctypes.sizeof(si)
+        si.dwFlags = 0x00000100  # STARTF_USESTDHANDLES
+        si.hStdInput = HANDLE(msvcrt.get_osfhandle(devnull_f.fileno()))
+        si.hStdOutput = kernel32.GetStdHandle(wintypes.DWORD(-11))
+        si.hStdError = kernel32.GetStdHandle(wintypes.DWORD(-12))
+        pi = PROCESS_INFORMATION()
 
-    si = STARTUPINFOW()
-    si.cb = ctypes.sizeof(si)
-    si.dwFlags = 0x00000100  # STARTF_USESTDHANDLES
-    si.hStdInput = kernel32.GetStdHandle(wintypes.DWORD(-10))
-    si.hStdOutput = kernel32.GetStdHandle(wintypes.DWORD(-11))
-    si.hStdError = kernel32.GetStdHandle(wintypes.DWORD(-12))
-    pi = PROCESS_INFORMATION()
-
-    cmd_buf = ctypes.create_unicode_buffer(cmdline)
-    ok = advapi32.CreateProcessAsUserW(
-        h_token, None, cmd_buf, None, None, True, 0, None, None, ctypes.byref(si), ctypes.byref(pi)
-    )
-    if not ok:
-        raise ctypes.WinError(ctypes.get_last_error())
-    kernel32.CloseHandle(h_token)
-    kernel32.CloseHandle(pi.hThread)
-    kernel32.WaitForSingleObject(pi.hProcess, 0xFFFFFFFF)
-    code = wintypes.DWORD(0)
-    kernel32.GetExitCodeProcess(pi.hProcess, ctypes.byref(code))
-    kernel32.CloseHandle(pi.hProcess)
-    return int(code.value)
+        cmd_buf = ctypes.create_unicode_buffer(cmdline)
+        ok = advapi32.CreateProcessAsUserW(
+            h_token, None, cmd_buf, None, None, True, 0, None, cwd, ctypes.byref(si), ctypes.byref(pi)
+        )
+        if not ok:
+            raise ctypes.WinError(ctypes.get_last_error())
+        kernel32.CloseHandle(h_token)
+        kernel32.CloseHandle(pi.hThread)
+        wait_ms = int(timeout_sec * 1000) if (timeout_sec is not None and timeout_sec > 0) else 0xFFFFFFFF
+        wait_rc = kernel32.WaitForSingleObject(pi.hProcess, wait_ms)
+        if wait_rc == WAIT_TIMEOUT:
+            kill_process_tree(int(pi.dwProcessId), pi.hProcess)
+            kernel32.CloseHandle(pi.hProcess)
+            print(
+                f"\n[run-as-medium] ERROR: command timed out after {timeout_sec:.1f}s and process tree (PID {pi.dwProcessId}) was terminated.",
+                file=sys.stderr,
+                flush=True,
+            )
+            return 124
+        code = wintypes.DWORD(0)
+        kernel32.GetExitCodeProcess(pi.hProcess, ctypes.byref(code))
+        kernel32.CloseHandle(pi.hProcess)
+        return int(code.value)
+    finally:
+        devnull_f.close()
 
 
 def main() -> int:
-    if len(sys.argv) < 2:
-        print("usage: run-as-medium.py [--check | <cmd> [args...]]", file=sys.stderr)
+    args = sys.argv[1:]
+    if not args:
+        print("usage: run-as-medium.py [--check | [--timeout <sec>] <cmd> [args...]]", file=sys.stderr)
         return 2
-    if sys.argv[1] == "--check":
+    if args[0] == "--_exec-json" and len(args) == 2:
+        return exec_json_payload(args[1])
+    if args[0] == "--check":
         rid = get_current_integrity_rid()
         label = {0x1000: "Low", 0x2000: "Medium", 0x3000: "High", 0x4000: "System"}.get(rid, f"0x{rid:x}")
         print(f"integrity_rid=0x{rid:x} ({label})")
         return 0 if rid == SECURITY_MANDATORY_MEDIUM_RID else 1
-    cmdline = subprocess.list2cmdline(sys.argv[1:])
-    return run_medium(cmdline)
+
+    timeout_sec: float | None = None
+    env_timeout = os.environ.get("WSA_RUN_MEDIUM_TIMEOUT_SEC", "").strip()
+    if env_timeout:
+        timeout_sec = float(env_timeout)
+
+    while args and args[0].startswith("--"):
+        if args[0] == "--timeout":
+            if len(args) < 3:
+                print("usage: run-as-medium.py --timeout <seconds> <cmd> [args...]", file=sys.stderr)
+                return 2
+            timeout_sec = float(args[1])
+            args = args[2:]
+        elif args[0].startswith("--timeout="):
+            timeout_sec = float(args[0].split("=", 1)[1])
+            args = args[1:]
+        elif args[0] == "--":
+            args = args[1:]
+            break
+        else:
+            break
+
+    if not args:
+        print("usage: run-as-medium.py [--timeout <sec>] <cmd> [args...]", file=sys.stderr)
+        return 2
+    return run_medium(args, timeout_sec=timeout_sec)
 
 
 if __name__ == "__main__":

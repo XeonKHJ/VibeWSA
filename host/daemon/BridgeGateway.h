@@ -171,4 +171,10 @@ private:
     winrt::Windows::Data::Json::JsonObject HandleClipboardSync();
     winrt::Windows::Data::Json::JsonObject HandleSharedStatus();
     winrt::Windows::Data::Json::JsonObject HandleSharedSync();
+
+    // Native WASAPI virtio-snd telemetry & hot-switch RPCs (G2)
+    winrt::Windows::Data::Json::JsonObject HandleAudioStatus();
+    winrt::Windows::Data::Json::JsonObject HandleAudioRebind();
+    winrt::Windows::Data::Json::JsonObject HandleAudioSetMode(
+        const winrt::Windows::Data::Json::JsonObject& req);
 };

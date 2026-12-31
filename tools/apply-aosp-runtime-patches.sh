@@ -2126,3 +2126,276 @@ else:
     raise SystemExit("could not uniquely locate createDisplayLocked in ComposerClient.cpp")
 PY
 fi
+
+local_media_mgr="$aosp_root/frameworks/base/packages/SettingsLib/src/com/android/settingslib/media/LocalMediaManager.java"
+if [[ -f "$local_media_mgr" ]]; then
+python3 - "$local_media_mgr" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+orig_ctor = """        if (mLocalBluetoothManager == null) {
+            Log.e(TAG, "Bluetooth is not supported on this device");
+            return;
+        }"""
+patched_ctor = """        if (mLocalBluetoothManager == null) {
+            Log.i(TAG, "Bluetooth is not supported on this device; initializing InfoMediaManager without Bluetooth");
+        }"""
+
+orig_reg = """            if (wasEmpty) {
+                mInfoMediaManager.registerCallback(mMediaDeviceCallback);
+            }"""
+patched_reg = """            if (wasEmpty && mInfoMediaManager != null) {
+                mInfoMediaManager.registerCallback(mMediaDeviceCallback);
+            }"""
+
+orig_unreg = """        if (mCallbacks.remove(callback) && mCallbacks.isEmpty()) {
+            mInfoMediaManager.unregisterCallback(mMediaDeviceCallback);"""
+patched_unreg = """        if (mCallbacks.remove(callback) && mCallbacks.isEmpty() && mInfoMediaManager != null) {
+            mInfoMediaManager.unregisterCallback(mMediaDeviceCallback);"""
+
+orig_start = """    public void startScan() {
+        mInfoMediaManager.startScan();
+    }"""
+patched_start = """    public void startScan() {
+        if (mInfoMediaManager != null) {
+            mInfoMediaManager.startScan();
+        }
+    }"""
+
+orig_stop = """    public void stopScan() {
+        mInfoMediaManager.stopScan();
+    }"""
+patched_stop = """    public void stopScan() {
+        if (mInfoMediaManager != null) {
+            mInfoMediaManager.stopScan();
+        }
+    }"""
+
+updated = text
+for label, orig, patched in (
+    ("ctor", orig_ctor, patched_ctor),
+    ("registerCallback", orig_reg, patched_reg),
+    ("unregisterCallback", orig_unreg, patched_unreg),
+    ("startScan", orig_start, patched_start),
+    ("stopScan", orig_stop, patched_stop),
+):
+    if patched not in updated:
+        if updated.count(orig) != 1:
+            raise SystemExit(f"could not uniquely locate {label} in LocalMediaManager.java")
+        updated = updated.replace(orig, patched, 1)
+
+if updated != text:
+    path.write_text(updated)
+    print("applied SettingsLib LocalMediaManager Bluetooth-less InfoMediaManager patch")
+else:
+    print("SettingsLib LocalMediaManager Bluetooth-less InfoMediaManager patch is already applied")
+PY
+fi
+
+audio_switch_ctrl="$aosp_root/packages/apps/Settings/src/com/android/settings/sound/AudioSwitchPreferenceController.java"
+if [[ -f "$audio_switch_ctrl" ]]; then
+python3 - "$audio_switch_ctrl" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+
+replacements = [
+    (
+        "getConnectedHfpDevices",
+        """    protected List<BluetoothDevice> getConnectedHfpDevices() {
+        final List<BluetoothDevice> connectedDevices = new ArrayList<>();
+        final HeadsetProfile hfpProfile = mProfileManager.getHeadsetProfile();""",
+        """    protected List<BluetoothDevice> getConnectedHfpDevices() {
+        final List<BluetoothDevice> connectedDevices = new ArrayList<>();
+        if (mProfileManager == null) {
+            return connectedDevices;
+        }
+        final HeadsetProfile hfpProfile = mProfileManager.getHeadsetProfile();""",
+    ),
+    (
+        "getConnectedA2dpDevices",
+        """    protected List<BluetoothDevice> getConnectedA2dpDevices() {
+        final A2dpProfile a2dpProfile = mProfileManager.getA2dpProfile();""",
+        """    protected List<BluetoothDevice> getConnectedA2dpDevices() {
+        if (mProfileManager == null) {
+            return new ArrayList<>();
+        }
+        final A2dpProfile a2dpProfile = mProfileManager.getA2dpProfile();""",
+    ),
+    (
+        "getConnectedLeAudioDevices",
+        """    protected List<BluetoothDevice> getConnectedLeAudioDevices() {
+        final List<BluetoothDevice> connectedDevices = new ArrayList<>();
+        final LeAudioProfile leAudioProfile = mProfileManager.getLeAudioProfile();""",
+        """    protected List<BluetoothDevice> getConnectedLeAudioDevices() {
+        final List<BluetoothDevice> connectedDevices = new ArrayList<>();
+        if (mProfileManager == null) {
+            return connectedDevices;
+        }
+        final LeAudioProfile leAudioProfile = mProfileManager.getLeAudioProfile();""",
+    ),
+    (
+        "isDeviceInCachedList",
+        """    protected boolean isDeviceInCachedList(BluetoothDevice device) {
+        Collection<CachedBluetoothDevice> cachedDevices =
+                mLocalBluetoothManager.getCachedDeviceManager().getCachedDevicesCopy();""",
+        """    protected boolean isDeviceInCachedList(BluetoothDevice device) {
+        if (mLocalBluetoothManager == null) {
+            return false;
+        }
+        Collection<CachedBluetoothDevice> cachedDevices =
+                mLocalBluetoothManager.getCachedDeviceManager().getCachedDevicesCopy();""",
+    ),
+    (
+        "getConnectedHearingAidDevices",
+        """    protected List<BluetoothDevice> getConnectedHearingAidDevices() {
+        final List<BluetoothDevice> connectedDevices = new ArrayList<>();
+        final HearingAidProfile hapProfile = mProfileManager.getHearingAidProfile();""",
+        """    protected List<BluetoothDevice> getConnectedHearingAidDevices() {
+        final List<BluetoothDevice> connectedDevices = new ArrayList<>();
+        if (mProfileManager == null) {
+            return connectedDevices;
+        }
+        final HearingAidProfile hapProfile = mProfileManager.getHearingAidProfile();""",
+    ),
+    (
+        "findActiveHearingAidDevice",
+        """    protected BluetoothDevice findActiveHearingAidDevice() {
+        final HearingAidProfile hearingAidProfile = mProfileManager.getHearingAidProfile();""",
+        """    protected BluetoothDevice findActiveHearingAidDevice() {
+        if (mProfileManager == null) {
+            return null;
+        }
+        final HearingAidProfile hearingAidProfile = mProfileManager.getHearingAidProfile();""",
+    ),
+    (
+        "findActiveLeAudioDevice",
+        """    protected BluetoothDevice findActiveLeAudioDevice() {
+        final LeAudioProfile leAudioProfile = mProfileManager.getLeAudioProfile();""",
+        """    protected BluetoothDevice findActiveLeAudioDevice() {
+        if (mProfileManager == null) {
+            return null;
+        }
+        final LeAudioProfile leAudioProfile = mProfileManager.getLeAudioProfile();""",
+    ),
+]
+
+updated = text
+for label, orig, patched in replacements:
+    if patched not in updated:
+        if updated.count(orig) != 1:
+            raise SystemExit(f"could not uniquely locate {label} in AudioSwitchPreferenceController.java")
+        updated = updated.replace(orig, patched, 1)
+
+if updated != text:
+    path.write_text(updated)
+    print("applied Settings AudioSwitchPreferenceController null-Bluetooth guard patch")
+else:
+    print("Settings AudioSwitchPreferenceController null-Bluetooth guard patch is already applied")
+PY
+fi
+
+media_out_ctrl="$aosp_root/packages/apps/Settings/src/com/android/settings/sound/MediaOutputPreferenceController.java"
+if [[ -f "$media_out_ctrl" ]]; then
+python3 - "$media_out_ctrl" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+
+replacements = [
+    (
+        "findActiveDevice",
+        """    @Override
+    public BluetoothDevice findActiveDevice() {
+        BluetoothDevice haActiveDevice = findActiveHearingAidDevice();""",
+        """    @Override
+    public BluetoothDevice findActiveDevice() {
+        if (mProfileManager == null) {
+            return null;
+        }
+        BluetoothDevice haActiveDevice = findActiveHearingAidDevice();""",
+    ),
+    (
+        "findActiveHearingAidDevice",
+        """    @Override
+    protected BluetoothDevice findActiveHearingAidDevice() {
+        final HearingAidProfile hearingAidProfile = mProfileManager.getHearingAidProfile();""",
+        """    @Override
+    protected BluetoothDevice findActiveHearingAidDevice() {
+        if (mProfileManager == null) {
+            return null;
+        }
+        final HearingAidProfile hearingAidProfile = mProfileManager.getHearingAidProfile();""",
+    ),
+]
+
+updated = text
+for label, orig, patched in replacements:
+    if patched not in updated:
+        if updated.count(orig) != 1:
+            raise SystemExit(f"could not uniquely locate {label} in MediaOutputPreferenceController.java")
+        updated = updated.replace(orig, patched, 1)
+
+if updated != text:
+    path.write_text(updated)
+    print("applied Settings MediaOutputPreferenceController null-Bluetooth guard patch")
+else:
+    print("Settings MediaOutputPreferenceController null-Bluetooth guard patch is already applied")
+PY
+fi
+
+hfp_out_ctrl="$aosp_root/packages/apps/Settings/src/com/android/settings/sound/HandsFreeProfileOutputPreferenceController.java"
+if [[ -f "$hfp_out_ctrl" ]]; then
+python3 - "$hfp_out_ctrl" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+
+replacements = [
+    (
+        "setActiveBluetoothDevice",
+        """    public void setActiveBluetoothDevice(BluetoothDevice device) {
+        if (!Utils.isAudioModeOngoingCall(mContext)) {
+            return;
+        }""",
+        """    public void setActiveBluetoothDevice(BluetoothDevice device) {
+        if (!Utils.isAudioModeOngoingCall(mContext) || mProfileManager == null) {
+            return;
+        }""",
+    ),
+    (
+        "findActiveDevice",
+        """    @Override
+    public BluetoothDevice findActiveDevice() {
+        BluetoothDevice haActiveDevice = findActiveHearingAidDevice();""",
+        """    @Override
+    public BluetoothDevice findActiveDevice() {
+        if (mProfileManager == null) {
+            return null;
+        }
+        BluetoothDevice haActiveDevice = findActiveHearingAidDevice();""",
+    ),
+]
+
+updated = text
+for label, orig, patched in replacements:
+    if patched not in updated:
+        if updated.count(orig) != 1:
+            raise SystemExit(f"could not uniquely locate {label} in HandsFreeProfileOutputPreferenceController.java")
+        updated = updated.replace(orig, patched, 1)
+
+if updated != text:
+    path.write_text(updated)
+    print("applied Settings HandsFreeProfileOutputPreferenceController null-Bluetooth guard patch")
+else:
+    print("Settings HandsFreeProfileOutputPreferenceController null-Bluetooth guard patch is already applied")
+PY
+fi

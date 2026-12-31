@@ -309,6 +309,9 @@ JsonObject BridgeGateway::HandleRpc(const JsonObject& req)
     if (cmd == "clipboard_sync") return HandleClipboardSync();
     if (cmd == "shared_status") return HandleSharedStatus();
     if (cmd == "shared_sync") return HandleSharedSync();
+    if (cmd == "audio_status") return HandleAudioStatus();
+    if (cmd == "audio_rebind") return HandleAudioRebind();
+    if (cmd == "audio_set_mode") return HandleAudioSetMode(req);
     if (cmd == "shutdown")
     {
         auto resp = MakeOk();
@@ -340,6 +343,12 @@ JsonObject BridgeGateway::HandleStatus()
         L"idleReclaimed", JsonValue::CreateBooleanValue(m_memGov.IsIdleReclaimed()));
     obj.SetNamedValue(L"zeroCopyPipe", JsonValue::CreateStringValue(m_vm.ZeroCopyPipe()));
     obj.SetNamedValue(L"vmControlPipe", JsonValue::CreateStringValue(m_vm.VmControlPipe()));
+    obj.SetNamedValue(
+        L"audioEnabled", JsonValue::CreateBooleanValue(m_vm.Config().enableAudio));
+    obj.SetNamedValue(
+        L"audioCaptureEnabled",
+        JsonValue::CreateBooleanValue(
+            m_vm.Config().enableAudio && m_vm.Config().enableAudioCapture));
     if (m_sharedSync)
     {
         obj.SetNamedValue(
@@ -1221,4 +1230,75 @@ JsonObject BridgeGateway::HandleSharedSync()
     if (!m_sharedSync) return MakeErr("shared folder sync not initialized");
     m_memGov.DeflateForActivity();
     return m_sharedSync->SyncNow();
+}
+
+JsonObject BridgeGateway::HandleAudioStatus()
+{
+    if (!m_vm.IsRunning()) return MakeErr("vm not running");
+    if (!m_vm.Config().enableAudio)
+    {
+        auto obj = MakeOk();
+        obj.SetNamedValue(L"backend", JsonValue::CreateStringValue(L"null"));
+        obj.SetNamedValue(L"audioEnabled", JsonValue::CreateBooleanValue(false));
+        obj.SetNamedValue(L"audioCaptureEnabled", JsonValue::CreateBooleanValue(false));
+        return obj;
+    }
+    try
+    {
+        DaemonRpcClient sndClient(m_vm.SndCtrlPipe());
+        JsonObject req;
+        req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"status"));
+        auto resp = sndClient.Call(req, std::chrono::seconds(5));
+        resp.SetNamedValue(L"audioEnabled", JsonValue::CreateBooleanValue(true));
+        resp.SetNamedValue(
+            L"audioCaptureEnabled",
+            JsonValue::CreateBooleanValue(m_vm.Config().enableAudioCapture));
+        return resp;
+    }
+    catch (const std::exception& e)
+    {
+        return MakeErr(std::string("wsa-snd-ctrl error: ") + e.what());
+    }
+}
+
+JsonObject BridgeGateway::HandleAudioRebind()
+{
+    if (!m_vm.IsRunning()) return MakeErr("vm not running");
+    if (!m_vm.Config().enableAudio) return MakeErr("audio backend is disabled (--no-audio)");
+    try
+    {
+        DaemonRpcClient sndClient(m_vm.SndCtrlPipe());
+        JsonObject req;
+        req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"rebind"));
+        return sndClient.Call(req, std::chrono::seconds(5));
+    }
+    catch (const std::exception& e)
+    {
+        return MakeErr(std::string("wsa-snd-ctrl rebind error: ") + e.what());
+    }
+}
+
+JsonObject BridgeGateway::HandleAudioSetMode(const JsonObject& req)
+{
+    if (!m_vm.IsRunning()) return MakeErr("vm not running");
+    if (!m_vm.Config().enableAudio) return MakeErr("audio backend is disabled (--no-audio)");
+    try
+    {
+        DaemonRpcClient sndClient(m_vm.SndCtrlPipe());
+        JsonObject out;
+        out.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"set_mode"));
+        if (req.HasKey(L"render"))
+        {
+            out.SetNamedValue(L"render", req.GetNamedValue(L"render"));
+        }
+        if (req.HasKey(L"capture"))
+        {
+            out.SetNamedValue(L"capture", req.GetNamedValue(L"capture"));
+        }
+        return sndClient.Call(out, std::chrono::seconds(5));
+    }
+    catch (const std::exception& e)
+    {
+        return MakeErr(std::string("wsa-snd-ctrl set_mode error: ") + e.what());
+    }
 }

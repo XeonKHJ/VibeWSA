@@ -42,6 +42,7 @@ on fs
 
 on late-fs
     mount_all --late
+    wait_for_prop vendor.dlkm.modules.ready "true"
     write /dev/kmsg "WSA_WHP_GUEST_BUILD_FINGERPRINT: ${ro.build.fingerprint}"
     write /dev/kmsg "WSA_WHP_BUILD_TYPE=${ro.build.type}"
 
@@ -51,7 +52,6 @@ on post-fs-data
 
 on boot
     chmod 0770 /dev/cpuctl
-    setprop ro.hardware.audio.primary goldfish
 
 on property:sys.boot_completed=1
     trigger sys-boot-completed-set

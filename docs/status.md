@@ -1,8 +1,8 @@
 # 交接记录
 
-**状态：WHP + `crosvm` + `virtio-gpu / gfxstream` 跨进程零拷贝 WinUI 3 全路线里程碑（A1–A3、PoC 1–4、B1–B2、C1–C3、D1、E1、F1–F5 及 v2 G1，协议 v1.9 / `WsaBridge 0.9.0`）已全部通过实机验收与独立 Review 闭环（2026-12-31）；历史 Hyper-V Gen 2 A1–D1 里程碑归档于 `milestone/hyperv-gen2-d1-pass`。**
+**状态：WHP + `crosvm` + `virtio-gpu / gfxstream` 跨进程零拷贝 WinUI 3 全路线里程碑（A1–A3、PoC 1–4、B1–B2、C1–C3、D1、E1、F1–F5 及 v2 G1–G2，协议 v1.9 / `WsaBridge 0.9.0` + `virtio-snd` 原生 WASAPI 音频）已全部通过实机验收与独立 Review 闭环（2026-12-31）；历史 Hyper-V Gen 2 A1–D1 里程碑归档于 `milestone/hyperv-gen2-d1-pass`。**
 
-**下一项：G2 — 原生音频输出与输入（`virtio-snd` → Windows WASAPI，见 [实施计划](implementation.md#g-v2-桌面互通生态扩展与-msix-打包发行规划中)）。**
+**下一项：G3 — Windows 桌面深度集成（开始菜单快捷方式、APK 双击安装与通知转发，见 [实施计划](implementation.md#g-v2-桌面互通生态扩展与-msix-打包发行规划中)）。**
 
 | 项目 | 当前记录 |
 |---|---|
@@ -11,11 +11,29 @@
 | Cuttlefish 对照 | `aosp_cf_x86_64_only_phone-cp4a-userdebug`；平台 17；Build ID `CP4A.261205.010`；安全补丁 `2026-12-05` |
 | WSL 2 构建环境 | Ubuntu 26.04 LTS x86_64；WSL 30 GiB RAM / 20 GiB swap；源码和输出均在 ext4；必需工具检查通过（已清理旧 Gen 2 内核与无用产品输出释放 ~30 GiB） |
 | Windows WHP 宿主 | Windows 11 x64；`HypervisorPlatform=Enabled`（`WHvGetCapability(HypervisorPresent)=1`）；GPU `Intel(R) Arc(TM) 140V GPU (16GB)` 驱动 `32.0.101.8991` / Vulkan `1.4.356`；活动显示器 `DELL S3225QC`（`3840×2160`，支持 `120 Hz` 且启用 Windows 11 DRR 动态刷新率）；Rust `1.88.0`、LLVM `23.1.7`（`clang-cl`）、VS 18 Community（MSVC `14.51.36231`）、Vulkan SDK `1.4.370.0`、Windows SDK `10.0.28000.0`、.NET 10 |
-| WHP 运行时（F5） | `%LOCALAPPDATA%\WsaWhp\runtime\`：`crosvm.exe`（`9,387,008 B`，SHA-256 `26b9a4c202b32685...`，含 `whp-balloon-perf.patch` 与 `whp-net-dynamic.patch`）、`gfxstream_backend.dll`（`5,815,296 B`，SHA-256 `493530ed1b5c83ba...`，含 `WsaZcAttachReqV2` GPU LUID 握手）、`libslirp-0.dll`（`af8f2ed82fa4d3bd...`） |
+| WHP 运行时（G2） | `%LOCALAPPDATA%\WsaWhp\runtime\`：`crosvm.exe`（`9,470,464 B`，SHA-256 `e3fa5de8e07f75b0d3301406c6a4d14ff71f7ad74df2b08ca06aa1cd44513e83`，含 `whp-audio-wasapi.patch`、`whp-balloon-perf.patch` 与 `whp-net-dynamic.patch`）、`gfxstream_backend.dll`（`5,815,296 B`，SHA-256 `493530ed1b5c83ba...`，含 `WsaZcAttachReqV2` GPU LUID 握手）、`libslirp-0.dll`（`af8f2ed82fa4d3bd...`）、`r8Brain.dll`（`8b9ed42350d36cba...`） |
 | WHP PoC 1–4 实测 | **全部通过（2026-12-29，普通用户 Medium Integrity）**：冷启动 109.1 s / 暖启动 12.5–16.1 s、SELinux `Enforcing`、真实 Intel Arc 140V Vulkan 1.4 / ANGLE GLES 3.2（零 SwiftShader）、跨进程零拷贝 WinUI 3（60 Hz `60.09 fps / P50 0.36 ms`；120 Hz **`118.51 fps / P50 0.33 ms / P95 0.46 ms`**，零 H.264、零 CPU 拷贝、零 TDR）、`libslirp` HTTP 200/301、非管理员 `AF_VSOCK` / `virtio-console` Named Pipe |
 | 历史 Gen 2 基线 | Git 标签 `milestone/hyperv-gen2-d1-pass`（`a6848e2`）：Gen 2 H.264 C2 `30.9 fps / P95 27.194 ms`，C3 双窗 `29.1–31.0 fps / P95 10.6–45.5 ms`，D1 `user` 无 ADB PASS |
-| 验收进度（WHP 路线） | **A1、A2、WHP PoC 1–4、A3、B1、B2、C1、C2、C3、D1、E1、F1、F2、F3、F4、F5、G1 全部通过** |
+| 验收进度（WHP 路线） | **A1、A2、WHP PoC 1–4、A3、B1、B2、C1、C2、C3、D1、E1、F1、F2、F3、F4、F5、G1、G2 全部通过** |
 | 已知未验证边界 | 1) 活动显示器 `DELL S3225QC`（`3840×2160`、最大 `120 Hz`）开启了 Windows 11 DRR（动态刷新率），空闲测量时 `DwmGetCompositionTimingInfo` 报告 `60.00 Hz`（脚本未调用 `SetDisplayConfig` 强改刷新率），因此 120 Hz 实测仍为来宾 120 Hz VSync 到宿主 Flip-Discard 全速零拷贝吞吐（`119.690–120.004 fps`），固定非 DRR 物理 120 Hz DWM 锁相与真实跨多 DPI 显示器拖动保持“未验证”；2) D1 使用仓库外自有校验密钥生成 `dev-keys` raw 构建，正式对外发布须替换为受保护外部密钥签名产生 `release-keys`；3) F2 已在 Intel Arc 140V 实机验证 `WsaZcAttachReqV2` GPU LUID 握手与对齐（`luid_matched=true`），NVIDIA/AMD 异构双卡机实机换卡热路径待有对应物理设备时复验；4) F4 已在真机 WHP 完成协议 v1.7 多指/触控笔/压感/倾角/橡皮擦与双窗零串触端到端实测，实体多点触控屏/数位笔硬件手势体验待接入物理触控设备时复验。 |
+
+### G2（WHP） — 2026-12-31 — 通过
+
+- **实现与构建：**
+  - **来宾 AOSP `virtio-snd` ALSA + AIDL Audio HAL 与蓝牙裁切空指针修复（[WSL]）：** 在 `aosp-overlays/wsa_whp_x86_64/` 启用真实音频输出与麦克风输入（`BoardConfig.mk` `androidboot.audio.tinyalsa.ignore_output=false`、`simulate_input=false`；`init.wsa_whp.rc` `wait_for_prop vendor.dlkm.modules.ready "true"` 确保 GKI `virtio_snd.ko` 在 `vendor.audio-hal-aidl` 启动前注册为 ALSA Card 0 `pcmC0D0p`/`pcmC0D0c` 并屏蔽 `snd_aloop`；新增经 XSD 校验的 `audio/{audio_policy_configuration.xml,primary_audio_policy_configuration.xml}` 与 `LOCAL_USE_VENDOR_AUDIO_CONFIGURATION := true`；`wsa_excluded_hardware.xml`、`audit-whp-release.sh` 与 `WsaDexProbe` 放开并校验 `android.hardware.audio.output` 及 `android.hardware.microphone`），新增交互式探针 `aosp-overlays/wsa-tests/audio/`（`WsaAudioProbe`，带 `ScrollView` 自适应滚动布局、实时示波/电平条、440 Hz/立体声 440+880 Hz/系统提示音、`RECORD_AUDIO` 运行时权限弹窗及 48 kHz 双声道 + 16 kHz 单声道 `AudioRecord`），并在 `tools/apply-aosp-runtime-patches.sh` 为无蓝牙产品补齐 `SettingsLib/LocalMediaManager.java` 与 `Settings/sound/{AudioSwitchPreferenceController,MediaOutputPreferenceController,HandsFreeProfileOutputPreferenceController}.java` 空蓝牙守护；`verify-aosp-tree.sh` **7/7 PASS**（170 个修改文件字节级可复现），构建并打包至 `%LOCALAPPDATA%\WsaWhp\images\c2`（`os_img_sha256=1e6e3a5819423544fa4a7c440f4de052765fb022540b34ce9b834505d44b32a4`）；
+  - **Windows `crosvm` WASAPI 后端、热切换与控制管道（[Windows 原生]）：** 新增标准补丁 `runtime-patches/crosvm/whp-audio-wasapi.patch`（11 文件，89,870 B，幂等通过 `apply-whp-host-patches.py`）：1）修复来宾 1024 帧周期对宿主 WASAPI 480 帧周期的 `while playback_resampler_buffer.is_next_period_available()` 多周期排空以锁定 `1.0x` 实时消费；2）配置 100 ms 共享 WASAPI 缓冲与 `50..60 ms` 有界前导缓冲 + 12 ms 定时兜底 + 2 周期 TX 宽限等待，吸收零拷贝窗口 resize 期间 40–80 ms 表面重建而零断音；3）建立常驻 `COINIT_MULTITHREADED` FIFO 工作线程 `wsa_wasapi_init` + `IMMDevice::Activate(IID_IAudioClient)`，将阻塞达 250–285 ms 的 `IAudioClient::Stop()/Release()` 与重开卸载出 `virtio-snd` 执行线程；4）修复 `DeviceCapturer::get_buffer` 空指针切片 UB、增加 20 ms `select2` 超时与 200 ms 拔麦停滞回退、`impl Drop for DeviceCapturer` 调用 `Stop()`、非 `Device` 早退守卫及 `CaptureResamplerBuffer` `i16` 饱和截断；5）暴露同用户私有控制管道 `WSA_SND_CTRL_PIPE=\\.\pipe\<host-guid>\wsa-snd-ctrl`，并在 `wsa-daemon`（默认启用 `--virtio-snd backend=winaudio,capture=true,...`，支持 `--no-audio` / `--no-audio-capture`）与 `wsa-ctl audio {status,rebind,set-mode}` 接入控制与遥测；同时重构 `tools/whp/run-as-medium.py`（JSON `argv` 直传 + `stdin=DEVNULL` + `--timeout` 进程树超时强杀）根治验证命令挂起；重编并部署 `crosvm.exe`（`9,470,464 B`，SHA-256 `e3fa5de8e07f75b0d3301406c6a4d14ff71f7ad74df2b08ca06aa1cd44513e83`）。
+- **独立 Review 闭环记录（三轮代码合规 + 模拟真实人类实机操作审查）：**
+  - 提交用户本次指定的独立 Review 模型开展代码/安全审计与独立 WHP 实机交互测试（Medium Integrity `0x2000`、0 ADB）：第 1 轮在实机导航测试中捕获无蓝牙配置下点击 Android `Settings -> Sound & vibration` 触发 `LocalMediaManager` 空指针崩溃、`win_audio` `DeviceCapturer` 空切片 UB / 拔麦事件无超时 / 退出 `Stop()` 与空闲 `noop` 状态同步，以及 `WsaAudioProbe` 横屏短窗口无 `ScrollView` 裁切共 3 项问题；第 2 轮实机验证 `Settings -> Sound & vibration` 打开/滚动/返回/点击音量滑块实时调控 WASAPI 环回振幅（`rms 0.00215 → 0.32624`）零崩溃及 `WsaAudioProbe` `1280×900` / `1280×620` 滚动布局全部通过，并捕获 `switch_capture_to_noop_with_async_drop` 漏掉非 `Device` 状态早退判断导致 `--capture noop` 录音每周期重复注册 COM 通知；补齐该守卫并重编验证后，第 3 轮终审完成静态审计与实机全套播放/快速多轮 resize/音量滑块/设备热切/待机唤醒/4 声道硬件麦克风采集/`--capture noop` 满帧静默回退/录中热切/热重开与零残留退出实测，给出明确 **`VERDICT: PASS`**（本项无因锁屏/灭屏跳过的 Review 子项）。
+- **实际命令与结果（全部为 Windows 普通用户 Medium Integrity `S-1-16-8192`、0 个 `adb.exe`，结束后 0 残留进程）：**
+  - **G2 专项验收**：`powershell -ExecutionPolicy Bypass -File tools\probe-whp-g2.ps1` → **`WHP G2 ACCEPTANCE PASSED`（`result=PASS`）**：
+    - `boot_seconds=21.81`、`protocol=1.9`、`pe_mf_codec_imports=0`、来宾 ALSA Card 0 `virtio-snd (pcmC0D0p + pcmC0D0c)`、空闲 WASAPI Loopback `idle_loopback_rms=0.0`；
+    - **440 Hz 立体声回放与连续零拷贝 resize 并发**：宿主默认端点 `扬声器 (4- Sound Blaster X4)`（`48000 Hz` 2ch），左右声道均为 `440.0 Hz`、**`snr_db=64.49 dB`**、`zero_dropouts=0`、`crackle_spikes=0`；并发窗口 resize（`74.5 ms`，独立复审 4 次快速连续 resize `69.7–76.9 ms`）期间音频 **`snr_db=61.76–78.44 dB`、`zero_dropouts=0`、`crackle_spikes=0`**；
+    - **立体声分离与实时热切换**：`L=440Hz / R=880Hz` 声道分离度 **`104.7–110.27 dB`**；播放中 `device → noop → auto → rebind`（`render_hot_switches=4`）切换期间 `noop` `rms=0.0`，重绑后立即恢复 `L=440.0 Hz (63.97–64.95 dB SNR)` / `R=880.0 Hz (64.42–67.93 dB SNR)`、`zero_dropouts=0`、来宾 `AudioTrack` `underruns=0`；
+    - **麦克风运行时权限、4ch→2ch/1ch 采集与无麦 `noop` 回退**：点击运行时 `RECORD_AUDIO` 权限弹窗授权后，宿主默认端点 `麦克风阵列 (适用于数字麦克风的英特尔® 智音技术)`（`48000 Hz` 4ch）成功采集 `48k=36480f (peak=1301, nonZero=63593)` + `16k=12160f (peak=958, nonZero=10615)`，`--capture noop` 满帧回退 `48k=36480f / 16k=12160f (ok=true)`，录中 `auto → noop → auto` 热切 `ok=true`；
+    - **Android `Settings -> Sound & vibration` 实机交互与安全审计**：`settings_sound_vibration=PASS`（零崩溃，媒体音量滑块实时调控宿主 WASAPI 音量）、`selinux=Enforcing`、`avc_denials=0`、`daemon_exit_code=0`、0 残留进程；
+  - **C1 / F3 / G1 同构建回归**：`tools\probe-whp-c1.ps1` **26/26 PASS**、`tools\probe-whp-f3.ps1` **PASS**、`tools\probe-whp-g1.ps1` **PASS**。
+- **证据位置（不提交仓库）：** `%LOCALAPPDATA%\WsaWhp\logs\{g2,g2-human-review,g2-human-review-r2,g2-human-review-r3}\`。
+- **下一步：** G3 — Windows 桌面深度集成（开始菜单快捷方式与图标同步、APK 一键/双击安装、Android 通知转发至 Windows 原生 Toast 及独立 Review 闭环）。
 
 ### G1（WHP） — 2026-12-31 — 通过
 

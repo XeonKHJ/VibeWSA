@@ -1225,21 +1225,26 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-f5.ps1 -
 
 # G1 双向剪贴板与受控文件共享（%USERPROFILE%\Downloads\WSA <-> /storage/emulated/0/Download/WindowsShared）验收
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-g1.ps1
+
+# G2 原生音频输出与输入（virtio-snd <-> Windows WASAPI 回放、并发 resize、设备热切、麦克风采集与 Settings 声音页）验收
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-g2.ps1
 ```
 
-日常启动常驻守护进程与操作剪贴板/共享目录（0 ADB）：
+日常启动常驻守护进程与操作剪贴板/共享目录/原生音频（0 ADB）：
 
 ```powershell
-# 后台启动 wsa-daemon（缺省共享目录为 %USERPROFILE%\Downloads\WSA，可通过 --shared-dir 指定）
+# 后台启动 wsa-daemon（默认开启 virtio-snd WASAPI 音频回放与麦克风直通；可用 --no-audio 或 --no-audio-capture 关闭）
 Start-Process host\daemon\bin\Release\x64\wsa-daemon.exe -ArgumentList "--tray"
 
 # 打开原生应用启动器或直接拉起 Android 应用
 host\ctl\bin\Release\x64\wsa-ctl.exe launcher
 host\ctl\bin\Release\x64\wsa-ctl.exe launch com.android.documentsui --width 960 --height 720 --density 200 --wait-frame
 
-# 查看/同步剪贴板与受控共享目录状态、截取当前窗口零拷贝 GPU 画面、平滑关机
+# 查看/同步剪贴板与受控共享目录状态、查询或热重绑 WASAPI 音频端点、截取当前窗口零拷贝 GPU 画面、平滑关机
 host\ctl\bin\Release\x64\wsa-ctl.exe clipboard status
 host\ctl\bin\Release\x64\wsa-ctl.exe shared sync
+host\ctl\bin\Release\x64\wsa-ctl.exe audio status
+host\ctl\bin\Release\x64\wsa-ctl.exe audio rebind
 host\ctl\bin\Release\x64\wsa-ctl.exe screenshot 1 "$env:TEMP\wsa-win1.png"
 host\ctl\bin\Release\x64\wsa-ctl.exe shutdown
 ```

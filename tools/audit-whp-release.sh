@@ -82,14 +82,22 @@ forbidden_files="$(
   fail "unsupported/debug components remain in the user image: $forbidden_files"
 pass "forbidden ADB, Cuttlefish HAL and telephony/camera packages are absent"
 
-forbidden_features=(
+required_features=(
   android.hardware.audio.output
+  android.hardware.microphone
+)
+for feature in "${required_features[@]}"; do
+  grep -Fq "<feature name=\"$feature\" />" "$feature_xml" ||
+    fail "missing required audio feature: $feature"
+done
+pass "${#required_features[@]} native virtio-snd audio features are explicitly declared"
+
+forbidden_features=(
   android.hardware.bluetooth
   android.hardware.camera
   android.hardware.fingerprint
   android.hardware.keystore.app_attest_key
   android.hardware.location
-  android.hardware.microphone
   android.hardware.npu
   android.hardware.sensor.accelerometer
   android.hardware.sensor.compass

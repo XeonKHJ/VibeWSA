@@ -24,6 +24,8 @@ struct VmConfig
     std::filesystem::path logDir;
     uint32_t cpus = 4;
     uint32_t memMb = 4096;
+    bool enableAudio = true;
+    bool enableAudioCapture = true;
     bool enableConsolePipe = false;
 };
 
@@ -57,6 +59,7 @@ public:
     std::wstring ZeroCopyPipe() const;
     std::wstring NetCtrlPipe() const;
     std::wstring SlirpCtrlPipe() const;
+    std::wstring SndCtrlPipe() const;
     std::wstring ProxyVsockPipe() const;
     std::wstring ConsolePipe() const { return m_consolePipe; }
     const VmConfig& Config() const noexcept { return m_config; }

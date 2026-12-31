@@ -33,3 +33,17 @@ prebuilt_etc {
     filename: "fstab.wsa_whp",
     vendor_ramdisk: true,
 }
+
+prebuilt_etc {
+    name: "wsa_whp_audio_policy_cfg",
+    src: "audio/audio_policy_configuration.xml",
+    filename: "audio_policy_configuration.xml",
+    vendor: true,
+}
+
+prebuilt_etc {
+    name: "wsa_whp_primary_audio_policy_cfg",
+    src: "audio/primary_audio_policy_configuration.xml",
+    filename: "primary_audio_policy_configuration.xml",
+    vendor: true,
+}

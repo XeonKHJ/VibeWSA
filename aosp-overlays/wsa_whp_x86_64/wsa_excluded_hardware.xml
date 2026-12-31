@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <permissions>
+    <feature name="android.hardware.audio.output" />
+    <feature name="android.hardware.microphone" />
     <unavailable-feature name="android.hardware.audio.low_latency" />
-    <unavailable-feature name="android.hardware.audio.output" />
     <unavailable-feature name="android.hardware.biometrics.face" />
     <unavailable-feature name="android.hardware.bluetooth" />
     <unavailable-feature name="android.hardware.bluetooth_le" />
@@ -21,7 +22,6 @@
     <unavailable-feature name="android.hardware.location" />
     <unavailable-feature name="android.hardware.location.gps" />
     <unavailable-feature name="android.hardware.location.network" />
-    <unavailable-feature name="android.hardware.microphone" />
     <unavailable-feature name="android.hardware.nfc" />
     <unavailable-feature name="android.hardware.nfc.ese" />
     <unavailable-feature name="android.hardware.nfc.hce" />

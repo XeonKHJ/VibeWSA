@@ -32,13 +32,15 @@ import java.nio.charset.StandardCharsets;
 
 public class MainActivity extends Activity {
     private static final String TAG = "WsaDexProbe";
-    private static final String[] UNSUPPORTED_FEATURES = {
+    private static final String[] REQUIRED_FEATURES = {
         "android.hardware.audio.output",
+        "android.hardware.microphone"
+    };
+    private static final String[] UNSUPPORTED_FEATURES = {
         "android.hardware.bluetooth",
         "android.hardware.camera",
         "android.hardware.fingerprint",
         "android.hardware.location",
-        "android.hardware.microphone",
         "android.hardware.npu",
         "android.hardware.telephony",
         "android.hardware.usb.host",
@@ -395,6 +397,14 @@ public class MainActivity extends Activity {
     private String featureAudit() {
         PackageManager packageManager = getPackageManager();
         StringBuilder unexpected = new StringBuilder();
+        for (String required : REQUIRED_FEATURES) {
+            if (!packageManager.hasSystemFeature(required)) {
+                if (unexpected.length() > 0) {
+                    unexpected.append(',');
+                }
+                unexpected.append("missing:").append(required);
+            }
+        }
         for (String feature : UNSUPPORTED_FEATURES) {
             if (packageManager.hasSystemFeature(feature)) {
                 if (unexpected.length() > 0) {

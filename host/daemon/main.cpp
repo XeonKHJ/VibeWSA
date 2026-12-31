@@ -35,6 +35,8 @@ struct DaemonOptions
     uint32_t idleReclaimSeconds = 60;
     uint32_t minGuestHeadroomMb = 1280;
     uint32_t connectWaitSeconds = 180;
+    bool enableAudio = true;
+    bool enableAudioCapture = true;
     bool enableTray = false;
     bool enableConsolePipe = false;
 };
@@ -129,6 +131,8 @@ DaemonOptions ParseArgs(int argc, wchar_t** argv)
             opt.minGuestHeadroomMb = std::stoul(Narrow(needVal(i, a)));
         else if (a == L"--connect-wait-seconds")
             opt.connectWaitSeconds = std::stoul(Narrow(needVal(i, a)));
+        else if (a == L"--no-audio") opt.enableAudio = false;
+        else if (a == L"--no-audio-capture") opt.enableAudioCapture = false;
         else if (a == L"--tray") opt.enableTray = true;
         else if (a == L"--console-pipe") opt.enableConsolePipe = true;
         else if (a == L"--help" || a == L"-h")
@@ -145,6 +149,8 @@ DaemonOptions ParseArgs(int argc, wchar_t** argv)
                 << "  --cpus N --mem MiB           vCPU count (default 4) & guest RAM MiB (default 4096)\n"
                 << "  --idle-reclaim-seconds N     auto virtio-balloon reclaim idle delay (default 60, 0=off)\n"
                 << "  --min-headroom-mb MiB        minimum guest RAM headroom outside balloon (default 1280)\n"
+                << "  --no-audio                   use silent null virtio-snd backend instead of WASAPI\n"
+                << "  --no-audio-capture           disable host WASAPI microphone pass-through\n"
                 << "  --tray                       show Windows system tray icon + menu\n"
                 << "  --console-pipe               attach hvc1 console pipe for graceful S5 shutdown\n";
             throw std::runtime_error("help");
@@ -189,6 +195,8 @@ int wmain(int argc, wchar_t** argv)
         vmCfg.logDir = opt.logDir;
         vmCfg.cpus = opt.cpus;
         vmCfg.memMb = opt.memMb;
+        vmCfg.enableAudio = opt.enableAudio;
+        vmCfg.enableAudioCapture = opt.enableAudioCapture;
         vmCfg.enableConsolePipe = opt.enableConsolePipe;
 
         VmSupervisor vm(vmCfg);

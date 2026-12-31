@@ -9,9 +9,12 @@ LOCAL_ENABLE_INIT_DEV_CONFIG := false
 TARGET_DISABLE_BIOMETRICS_FACE := true
 TARGET_NO_TELEPHONY := true
 TARGET_USES_CF_RILD := false
+LOCAL_USE_VENDOR_AUDIO_CONFIGURATION := true
 
 $(call inherit-product, device/google/cuttlefish/vsoc_x86_64_only/phone/aosp_cf.mk)
+$(call inherit-product, hardware/interfaces/audio/aidl/default/audio_effects.mk)
 $(call soong_config_set_bool,cuttlefish_config,use_general_files,false)
+$(call soong_config_set_bool,cuttlefish_config,use_audio_policy,false)
 $(call soong_config_set_bool,cuttlefish_config,wsa_trimmed,true)
 $(call soong_config_set_bool,cvd,use_vulkan_pastel,false)
 $(call soong_config_set_bool,wsa_platform,whp,true)
@@ -24,6 +27,7 @@ PRODUCT_MODEL := WSA WHP x86_64
 
 PRODUCT_PACKAGES := $(filter-out \
     device_google_cuttlefish_shared_config_init_vendor_rc \
+    device_google_cuttlefish_shared_config_audio_policy \
     socket_vsock_proxy \
     fstab.cf.f2fs.hctr2 \
     fstab.cf.f2fs.hctr2.vendor_ramdisk \
@@ -40,6 +44,8 @@ PRODUCT_PACKAGES += \
     fstab.wsa_whp.vendor_ramdisk \
     wsa_whp_init_vendor_rc \
     wsa_whp_ueventd_rc \
+    wsa_whp_audio_policy_cfg \
+    wsa_whp_primary_audio_policy_cfg \
     wsa_whp_overlay_frameworks_base_core \
     WsaBridge
 

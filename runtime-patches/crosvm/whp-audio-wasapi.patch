@@ -1,0 +1,2050 @@
+diff --git a/devices/device_virtio_snd/src/common_backend/async_funcs.rs b/devices/device_virtio_snd/src/common_backend/async_funcs.rs
+index a3968f7..becffa5 100644
+--- a/devices/device_virtio_snd/src/common_backend/async_funcs.rs
++++ b/devices/device_virtio_snd/src/common_backend/async_funcs.rs
+@@ -413,8 +413,8 @@ async fn pcm_worker_loop(
+                 },
+                 buf = next_buf => buf.map_err(Error::FetchBuffer)?,
+             };
+-            let worker_status = status_mutex.lock().await;
+-            match *worker_status {
++            let current_status = *status_mutex.read_lock().await;
++            match current_status {
+                 WorkerStatus::Quit => {
+                     drain_desc_receiver(desc_receiver, sender).await?;
+                     if let Err(e) = write_data(dst_buf, None, buffer_writer).await {
+@@ -428,37 +428,76 @@ async fn pcm_worker_loop(
+                 WorkerStatus::Pause => {
+                     write_data(dst_buf, None, buffer_writer).await?;
+                 }
+-                WorkerStatus::Running => match desc_receiver.try_next() {
+-                    Err(e) => {
+-                        error!(
+-                            "[Card {}] Underrun. No new DescriptorChain while running: {}",
+-                            card_index, e
+-                        );
+-                        write_data(dst_buf, None, buffer_writer).await?;
+-                    }
+-                    Ok(None) => {
+-                        error!("[Card {}] Unreachable. status should be Quit when the channel is closed", card_index);
+-                        write_data(dst_buf, None, buffer_writer).await?;
+-                        return Err(Error::InvalidPCMWorkerState);
+-                    }
+-                    Ok(Some(mut desc_chain)) => {
+-                        let reader = if muted.load(Ordering::Relaxed) {
+-                            None
+-                        } else {
+-                            // stream_id was already read in handle_pcm_queue
+-                            Some(&mut desc_chain.reader)
+-                        };
+-                        let status = write_data(dst_buf, reader, buffer_writer).await.into();
+-                        sender
+-                            .send(PcmResponse {
+-                                desc_chain,
+-                                status,
+-                                done: None,
+-                            })
+-                            .await
+-                            .map_err(Error::MpscSend)?;
++                WorkerStatus::Running => {
++                    let next_desc = match desc_receiver.try_next() {
++                        Ok(Some(desc_chain)) => Ok(Some(desc_chain)),
++                        Ok(None) => Ok(None),
++                        Err(e) => {
++                            // Allow up to 2 periods of transient guest scheduling / modeset jitter
++                            // while the host audio backend plays smoothly from its pre-buffered cushion.
++                            let grace_timer = async {
++                                let _ = TimerAsync::sleep(&ex, period_dur * 2).await;
++                            }
++                            .fuse();
++                            pin_mut!(grace_timer);
++                            let mut next_chain = desc_receiver.next().fuse();
++                            select! {
++                                _ = on_release => {
++                                    drain_desc_receiver(desc_receiver, sender).await?;
++                                    if let Err(we) = write_data(dst_buf, None, buffer_writer).await {
++                                        error!(
++                                            "[Card {}] Error on write_data after release: {}",
++                                            card_index, we
++                                        );
++                                    }
++                                    break Ok(());
++                                }
++                                item = next_chain => Ok(item),
++                                _ = grace_timer => Err(e),
++                            }
++                        }
++                    };
++                    match next_desc {
++                        Err(e) => {
++                            if *status_mutex.read_lock().await == WorkerStatus::Quit {
++                                drain_desc_receiver(desc_receiver, sender).await?;
++                                let _ = write_data(dst_buf, None, buffer_writer).await;
++                                break Ok(());
++                            }
++                            error!(
++                                "[Card {}] Underrun. No new DescriptorChain while running: {}",
++                                card_index, e
++                            );
++                            write_data(dst_buf, None, buffer_writer).await?;
++                        }
++                        Ok(None) => {
++                            if *status_mutex.read_lock().await == WorkerStatus::Quit {
++                                let _ = write_data(dst_buf, None, buffer_writer).await;
++                                break Ok(());
++                            }
++                            error!("[Card {}] Unreachable. status should be Quit when the channel is closed", card_index);
++                            write_data(dst_buf, None, buffer_writer).await?;
++                            return Err(Error::InvalidPCMWorkerState);
++                        }
++                        Ok(Some(mut desc_chain)) => {
++                            let reader = if muted.load(Ordering::Relaxed) {
++                                None
++                            } else {
++                                // stream_id was already read in handle_pcm_queue
++                                Some(&mut desc_chain.reader)
++                            };
++                            let status = write_data(dst_buf, reader, buffer_writer).await.into();
++                            sender
++                                .send(PcmResponse {
++                                    desc_chain,
++                                    status,
++                                    done: None,
++                                })
++                                .await
++                                .map_err(Error::MpscSend)?;
++                        }
+                     }
+-                },
++                }
+             }
+         },
+         DirectionalStream::Input(period_bytes, mut buffer_reader) => loop {
+diff --git a/devices/device_virtio_snd/src/sys/windows.rs b/devices/device_virtio_snd/src/sys/windows.rs
+index 1257e73..328a8b2 100644
+--- a/devices/device_virtio_snd/src/sys/windows.rs
++++ b/devices/device_virtio_snd/src/sys/windows.rs
+@@ -77,12 +77,12 @@ impl TryFrom<&str> for StreamSourceBackend {
+ pub(crate) fn create_stream_source_generators(
+     _backend: StreamSourceBackend,
+     _params: &Parameters,
+-    _snd_data: &SndData,
++    snd_data: &SndData,
+ ) -> Vec<SysAudioStreamSourceGenerator> {
+-    vec![
+-        Box::new(WinAudioStreamSourceGenerator {}),
+-        Box::new(WinAudioStreamSourceGenerator {}),
+-    ]
++    win_audio::init_wsa_audio_ctrl();
++    (0..snd_data.pcm_info_len())
++        .map(|_| Box::new(WinAudioStreamSourceGenerator {}) as SysAudioStreamSourceGenerator)
++        .collect()
+ }
+ 
+ impl StreamInfo {
+diff --git a/src/crosvm/cmdline.rs b/src/crosvm/cmdline.rs
+index eccd925..7b77729 100644
+--- a/src/crosvm/cmdline.rs
++++ b/src/crosvm/cmdline.rs
+@@ -2925,8 +2925,15 @@ impl TryFrom<RunCommand> for super::config::Config {
+         {
+             for (i, mut snd) in cmd.virtio_snd.into_iter().enumerate() {
+                 snd.card_index = i;
+-                cfg.virtio_device_modules
+-                    .push(device_virtio_snd::VirtioSndModule::new(snd).into());
++                #[cfg(windows)]
++                {
++                    cfg.snd_parameters.push(snd);
++                }
++                #[cfg(not(windows))]
++                {
++                    cfg.virtio_device_modules
++                        .push(device_virtio_snd::VirtioSndModule::new(snd).into());
++                }
+             }
+         }
+ 
+diff --git a/src/crosvm/config.rs b/src/crosvm/config.rs
+index 9eda2bc..f5458c7 100644
+--- a/src/crosvm/config.rs
++++ b/src/crosvm/config.rs
+@@ -30,6 +30,8 @@ use base::debug;
+ use base::pagesize;
+ use cros_async::ExecutorKind;
+ #[cfg(all(windows, feature = "audio"))]
++use device_virtio_snd::parameters::Parameters as SndParameters;
++#[cfg(all(windows, feature = "audio"))]
+ use device_virtio_snd::vhost_user::sys::windows::SndSplitConfig;
+ use devices::serial_device::SerialHardware;
+ use devices::serial_device::SerialParameters;
+@@ -762,6 +764,8 @@ pub struct Config {
+     pub smbios: SmbiosOptions,
+     pub smccc_trng: bool,
+     #[cfg(all(windows, feature = "audio"))]
++    pub snd_parameters: Vec<SndParameters>,
++    #[cfg(all(windows, feature = "audio"))]
+     pub snd_split_configs: Vec<SndSplitConfig>,
+     pub socket_path: Option<PathBuf>,
+     #[cfg(feature = "audio")]
+@@ -993,6 +997,8 @@ impl Default for Config {
+             smbios: SmbiosOptions::default(),
+             smccc_trng: false,
+             #[cfg(all(windows, feature = "audio"))]
++            snd_parameters: Vec::new(),
++            #[cfg(all(windows, feature = "audio"))]
+             snd_split_configs: Vec::new(),
+             socket_path: None,
+             #[cfg(feature = "audio")]
+diff --git a/src/crosvm/sys/windows/broker.rs b/src/crosvm/sys/windows/broker.rs
+index be1885e..ce8bf6b 100644
+--- a/src/crosvm/sys/windows/broker.rs
++++ b/src/crosvm/sys/windows/broker.rs
+@@ -649,27 +649,43 @@ fn run_internal(mut cfg: Config, log_args: LogArgs) -> Result<()> {
+         &process_invariants,
+     )?;
+ 
+-    #[cfg(feature = "audio")]
+-    let num_audio_devices = if let Some(gpu_params) = cfg.gpu_parameters.as_ref() {
+-        match gpu_params.audio_device_mode {
+-            AudioDeviceMode::PerSurface => gpu_params.max_num_displays,
+-            AudioDeviceMode::OneGlobal => 1,
+-        }
+-    } else {
+-        1
+-    };
+-
+     #[cfg(feature = "audio")]
+     let mut snd_cfgs = Vec::new();
+     #[cfg(feature = "audio")]
+     {
+-        for card_index in 0..num_audio_devices {
+-            snd_cfgs.push(platform_create_snd(
+-                &cfg,
+-                card_index as usize,
+-                &mut main_child,
+-                &mut exit_events,
+-            )?);
++        if !cfg.snd_parameters.is_empty() {
++            let custom_params = cfg.snd_parameters.clone();
++            for (card_index, mut params) in custom_params.into_iter().enumerate() {
++                if params.num_output_devices == 0 && params.num_input_devices == 0 {
++                    continue;
++                }
++                params.card_index = card_index;
++                snd_cfgs.push(platform_create_snd(
++                    &cfg,
++                    card_index,
++                    Some(params),
++                    &mut main_child,
++                    &mut exit_events,
++                )?);
++            }
++        } else {
++            let num_audio_devices = if let Some(gpu_params) = cfg.gpu_parameters.as_ref() {
++                match gpu_params.audio_device_mode {
++                    AudioDeviceMode::PerSurface => gpu_params.max_num_displays,
++                    AudioDeviceMode::OneGlobal => 1,
++                }
++            } else {
++                1
++            };
++            for card_index in 0..num_audio_devices {
++                snd_cfgs.push(platform_create_snd(
++                    &cfg,
++                    card_index as usize,
++                    None,
++                    &mut main_child,
++                    &mut exit_events,
++                )?);
++            }
+         }
+     }
+ 
+@@ -1585,6 +1601,7 @@ fn spawn_net_backend(
+ fn platform_create_snd(
+     cfg: &Config,
+     card_index: usize,
++    override_params: Option<SndParameters>,
+     main_child: &mut ChildProcess,
+     exit_events: &mut Vec<Event>,
+ ) -> Result<SndSplitConfig> {
+@@ -1603,11 +1620,26 @@ fn platform_create_snd(
+ 
+     let (backend_config_product, vmm_config_product) = get_snd_product_configs()?;
+ 
+-    let parameters = SndParameters {
+-        backend: "winaudio".try_into().unwrap(),
+-        num_input_devices: num_input_sound_devices(cfg),
+-        num_input_streams: num_input_sound_streams(cfg),
+-        ..Default::default()
++    let parameters = if let Some(mut params) = override_params {
++        params.card_index = card_index;
++        if !params.capture {
++            params.num_input_devices = 0;
++            params.num_input_streams = 0;
++        }
++        params
++    } else {
++        let in_devs = num_input_sound_devices(cfg);
++        let in_streams = num_input_sound_streams(cfg);
++        SndParameters {
++            backend: "winaudio".try_into().unwrap(),
++            capture: in_devs > 0 && in_streams > 0,
++            num_output_devices: 1,
++            num_output_streams: 2,
++            num_input_devices: in_devs,
++            num_input_streams: in_streams,
++            card_index,
++            ..Default::default()
++        }
+     };
+ 
+     let audio_client_guid = generate_uuid();
+diff --git a/src/sys/windows/generic.rs b/src/sys/windows/generic.rs
+index 4a72672..6d2ebfa 100644
+--- a/src/sys/windows/generic.rs
++++ b/src/sys/windows/generic.rs
+@@ -199,12 +199,12 @@ pub(super) fn push_snd_control_tubes(
+ 
+ #[cfg(feature = "audio")]
+ pub(crate) fn num_input_sound_devices(_cfg: &Config) -> u32 {
+-    0
++    1
+ }
+ 
+ #[cfg(feature = "audio")]
+ pub(crate) fn num_input_sound_streams(_cfg: &Config) -> u32 {
+-    0
++    1
+ }
+ 
+ #[cfg(feature = "gpu")]
+diff --git a/win_audio/src/intermediate_resampler_buffer.rs b/win_audio/src/intermediate_resampler_buffer.rs
+index f97d6e4..abdf1ba 100644
+--- a/win_audio/src/intermediate_resampler_buffer.rs
++++ b/win_audio/src/intermediate_resampler_buffer.rs
+@@ -21,7 +21,7 @@ use crate::ER8BResamplerRes_r8brr24;
+ // Increasing this constant won't do much now. In the future, we may want to read from the shm
+ // buffer mulitple times in a row to prevent the chance of us running out of audio frames to write
+ // to the Windows audio engine buffer.
+-const PERIOD_COUNT: usize = 4;
++const PERIOD_COUNT: usize = 8;
+ pub const STEREO_CHANNEL_COUNT: usize = win_audio_impl::STEREO_CHANNEL_COUNT as usize;
+ const MONO_CHANNEL_COUNT: usize = win_audio_impl::MONO_CHANNEL_COUNT as usize;
+ pub const BYTES_PER_32FLOAT: usize = 4;
+@@ -337,6 +337,11 @@ impl PlaybackResamplerBuffer {
+         }
+     }
+ 
++    pub fn is_next_period_available(&self) -> bool {
++        self.resampler_container.ring_buf.len()
++            >= self.shared_audio_engine_period_in_frames * self.num_channels
++    }
++
+     pub fn get_next_period(&mut self) -> Option<&Vec<u8>> {
+         // This value is equal to one full audio engine period of audio frames.
+         let sample_threshold = self.shared_audio_engine_period_in_frames * self.num_channels;
+@@ -429,10 +434,8 @@ impl CaptureResamplerBuffer {
+ 
+                 if let Some(channel_converted) = channel_converted {
+                     for sample in channel_converted {
+-                        // SAFETY: `int_val` won't be infinity or NAN.
+-                        // Also its value can be represented by an int once their fractional
+-                        // parts are removed.
+-                        let int_val = unsafe { (*sample).to_int_unchecked() };
++                        let int_val =
++                            (*sample).clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+ 
+                         // Copy bytes to create 2 channel frames
+                         self.resampler_container.ring_buf.push_back(int_val);
+@@ -474,12 +477,10 @@ impl CaptureResamplerBuffer {
+                     .iter()
+                     .zip(right_channel_converted.iter())
+                 {
+-                    // SAFETY: `left_sample` and `right_sample` won't be infinity or NAN.
+-                    // Also their values can be represented by an int once their fractional
+-                    // parts are removed.
+-                    let left_val = unsafe { (*left_sample).to_int_unchecked() };
+-                    // SAFETY: ditto
+-                    let right_val = unsafe { (*right_sample).to_int_unchecked() };
++                    let left_val =
++                        (*left_sample).clamp(i16::MIN as f64, i16::MAX as f64) as i16;
++                    let right_val =
++                        (*right_sample).clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+ 
+                     self.resampler_container.ring_buf.push_back(left_val);
+                     self.resampler_container.ring_buf.push_back(right_val);
+diff --git a/win_audio/src/lib.rs b/win_audio/src/lib.rs
+index 35b88e2..fdfd05c 100644
+--- a/win_audio/src/lib.rs
++++ b/win_audio/src/lib.rs
+@@ -377,3 +377,7 @@ impl WinAudioServer for NoopStreamSource {
+ pub fn create_win_audio_device() -> Result<WinAudio, BoxError> {
+     WinAudio::new()
+ }
++
++pub fn init_wsa_audio_ctrl() {
++    let _ = win_audio_impl::wsa_audio_ctrl();
++}
+diff --git a/win_audio/src/win_audio_impl/async_stream.rs b/win_audio/src/win_audio_impl/async_stream.rs
+index 412e47e..4953987 100644
+--- a/win_audio/src/win_audio_impl/async_stream.rs
++++ b/win_audio/src/win_audio_impl/async_stream.rs
+@@ -22,6 +22,8 @@ use base::error;
+ use base::warn;
+ use metrics::MetricEventType;
+ 
++use super::query_default_endpoint_id_and_name;
++use super::wsa_audio_ctrl;
+ use super::NoopBufferCommit;
+ use crate::intermediate_resampler_buffer::CaptureResamplerBuffer;
+ use crate::intermediate_resampler_buffer::PlaybackResamplerBuffer;
+@@ -111,7 +113,7 @@ impl WinAudioRenderer {
+             frame_rate,
+             incoming_buffer_size_in_frames,
+             Some(ex),
+-            audio_client_guid.clone(),
++            None,
+         )
+         .map_err(|e| {
+             match &e {
+@@ -136,47 +138,166 @@ impl WinAudioRenderer {
+         })
+     }
+ 
+-    fn unregister_notification_client_and_make_new_device_renderer(
+-        &mut self,
+-        ex: &dyn audio_streams::AudioStreamsExecutor,
+-    ) -> Result<(), BoxError> {
+-        base::info!("Device found. Will attempt to make a DeviceRenderer");
+-        let device_renderer = DeviceRendererWrapper::create_device_renderer_and_log_time(
++    fn switch_to_noop_with_async_drop(&mut self) -> Result<bool, RenderError> {
++        if !matches!(self.device.renderer_stream, RendererStream::Device(_)) {
++            return Ok(false);
++        }
++        let noop = DeviceRendererWrapper::create_noop_stream_with_device_notification(
+             self.device.num_channels,
+             self.device.guest_frame_rate,
+             self.device.incoming_buffer_size_in_frames,
+-            Some(ex),
+-            self.audio_client_guid.clone(),
+-        )
+-        .map_err(|e| {
+-            match &e {
+-                RenderError::WinAudioError(win_audio_error) => {
+-                    log_playback_error_with_limit(win_audio_error.into())
+-                }
+-                _ => log_playback_error_with_limit((&WinAudioError::Unknown).into()),
+-            }
+-            Box::new(e)
+-        })?;
++        )?;
++        let old_stream = std::mem::replace(&mut self.device.renderer_stream, noop);
++        if let RendererStream::Device((old_device, _)) = old_stream {
++            // Offload `IAudioClient::Stop()` + COM `Release()` (~250-285ms on drivers like
++            // SoundWire) onto the FIFO MTA worker thread so the `virtio-snd` executor thread never
++            // stalls the guest's 4-period ALSA ring into an XRUN (`VIRTIO_SND_R_PCM_STOP`), while
++            // preserving strict FIFO teardown-before-reopen ordering on that worker thread.
++            let _ = wsa_wasapi_init_worker()
++                .lock()
++                .unwrap()
++                .send(Box::new(move || {
++                    drop(old_device);
++                }));
++        }
++        Ok(true)
++    }
+ 
+-        let audio_shared_format = device_renderer.audio_shared_format;
++    fn start_async_device_renderer_open(&mut self) -> Result<(), BoxError> {
++        self.switch_to_noop_with_async_drop()?;
++        if self.device.pending_rebind.is_some() {
++            self.device.rebind_queued = true;
++            return Ok(());
++        }
++        self.device.rebind_queued = false;
++        let (tx, rx) = std::sync::mpsc::channel();
++        let num_channels = self.device.num_channels;
++        let guest_frame_rate = self.device.guest_frame_rate;
++        let incoming_frames = self.device.incoming_buffer_size_in_frames;
++        base::info!("Queueing background MTA WASAPI DeviceRenderer activation...");
++        wsa_wasapi_init_worker()
++            .lock()
++            .unwrap()
++            .send(Box::new(move || {
++                let res = DeviceRendererWrapper::create_device_renderer_and_log_time(
++                    num_channels,
++                    guest_frame_rate,
++                    incoming_frames,
++                    None,
++                    None,
++                );
++                let _ = tx.send(res);
++            }))
++            .map_err(|_| Box::new(WinAudioError::Unknown) as BoxError)?;
++        self.device.pending_rebind = Some(rx);
++        Ok(())
++    }
+ 
+-        let playback_resampler_buffer = PlaybackResamplerBuffer::new(
+-            self.device.guest_frame_rate as usize,
+-            audio_shared_format.frame_rate,
+-            self.device.incoming_buffer_size_in_frames,
+-            audio_shared_format.shared_audio_engine_period_in_frames,
+-            audio_shared_format.channels,
+-            audio_shared_format.channel_mask,
+-        )
+-        .expect("Failed to create PlaybackResamplerBuffer");
++    fn poll_async_device_renderer_open(
++        &mut self,
++        ex: &dyn audio_streams::AudioStreamsExecutor,
++        force_noop: bool,
++    ) -> Result<(), BoxError> {
++        let completed = match self.device.pending_rebind.as_ref() {
++            Some(rx) => match rx.try_recv() {
++                Ok(res) => Some(res),
++                Err(std::sync::mpsc::TryRecvError::Empty) => None,
++                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
++                    Some(Err(RenderError::WinAudioError(WinAudioError::Unknown)))
++                }
++            },
++            None => None,
++        };
++        let Some(res) = completed else {
++            return Ok(());
++        };
++        self.device.pending_rebind = None;
++
++        if force_noop {
++            self.device.rebind_queued = false;
++            let _ = wsa_wasapi_init_worker()
++                .lock()
++                .unwrap()
++                .send(Box::new(move || drop(res)));
++            return Ok(());
++        }
+ 
+-        self.device.renderer_stream =
+-            RendererStream::Device((device_renderer, playback_resampler_buffer));
++        if self.device.rebind_queued {
++            // Another rebind arrived while this open was in flight; drop the stale client cleanly
++            // off-thread and immediately start opening the latest endpoint.
++            let _ = wsa_wasapi_init_worker()
++                .lock()
++                .unwrap()
++                .send(Box::new(move || drop(res)));
++            return self.start_async_device_renderer_open();
++        }
+ 
++        match res {
++            Ok(mut device_renderer) => {
++                if let Err(e) = device_renderer.attach_executor(ex) {
++                    warn!("Failed to attach executor to new DeviceRenderer: {}", e);
++                    return Ok(());
++                }
++                let audio_shared_format = device_renderer.audio_shared_format;
++                let playback_resampler_buffer = PlaybackResamplerBuffer::new(
++                    self.device.guest_frame_rate as usize,
++                    audio_shared_format.frame_rate,
++                    self.device.incoming_buffer_size_in_frames,
++                    audio_shared_format.shared_audio_engine_period_in_frames,
++                    audio_shared_format.channels,
++                    audio_shared_format.channel_mask,
++                )
++                .expect("Failed to create PlaybackResamplerBuffer");
++                self.device.renderer_stream =
++                    RendererStream::Device((device_renderer, playback_resampler_buffer));
++                wsa_audio_ctrl()
++                    .render_hot_switches
++                    .fetch_add(1, Ordering::Relaxed);
++            }
++            Err(e) => {
++                match &e {
++                    RenderError::WinAudioError(win_audio_error) => {
++                        log_playback_error_with_limit(win_audio_error.into())
++                    }
++                    _ => log_playback_error_with_limit((&WinAudioError::Unknown).into()),
++                }
++                warn!(
++                    "Background DeviceRenderer open failed; continuing on NoopStream: {}",
++                    e
++                );
++            }
++        }
+         Ok(())
+     }
+ }
+ 
++fn wsa_wasapi_init_worker(
++) -> &'static std::sync::Mutex<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>> {
++    static WORKER: std::sync::OnceLock<
++        std::sync::Mutex<std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>>,
++    > = std::sync::OnceLock::new();
++    WORKER.get_or_init(|| {
++        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
++        let _ = std::thread::Builder::new()
++            .name("wsa_wasapi_init".to_string())
++            .spawn(move || {
++                // Keep a permanent MTA apartment alive for the lifetime of the process so
++                // background-activated WASAPI COM interfaces remain valid across hot-switches.
++                // SAFETY: Valid COM initialization flags for this persistent worker thread.
++                unsafe {
++                    winapi::um::combaseapi::CoInitializeEx(
++                        std::ptr::null_mut(),
++                        winapi::um::objbase::COINIT_MULTITHREADED,
++                    );
++                }
++                while let Ok(job) = rx.recv() {
++                    job();
++                }
++            });
++        std::sync::Mutex::new(tx)
++    })
++}
++
+ /// Attach `descriptor` to the event code `AudioNoopStreamForced` and upload to clearcut.
+ ///
+ /// This method will stop uploading after `ERRO_METRICS_LOG_LIMIT` uploads in order to prevent
+@@ -194,49 +315,106 @@ impl AsyncPlaybackBufferStream for WinAudioRenderer {
+         &'a mut self,
+         ex: &dyn audio_streams::AudioStreamsExecutor,
+     ) -> Result<audio_streams::AsyncPlaybackBuffer<'a>, BoxError> {
+-        // Check to see if a new device is available, if so, create a new `DeviceRenderer`.
+-        if let RendererStream::Noop(noop_renderer) = &self.device.renderer_stream {
+-            if noop_renderer
+-                .is_device_available
+-                .fetch_and(false, Ordering::SeqCst)
++        let ctrl = wsa_audio_ctrl();
++        let target_rebind = ctrl.rebind_render_seq.load(Ordering::Acquire);
++        let rebind_requested = self.device.seen_rebind_seq != target_rebind;
++        self.device.seen_rebind_seq = target_rebind;
++        let default_notif = self.device.default_device_changed.swap(false, Ordering::SeqCst);
++        let force_noop = ctrl.forced_noop_render.load(Ordering::Acquire);
++
++        self.poll_async_device_renderer_open(ex, force_noop)?;
++
++        if force_noop {
++            self.device.rebind_queued = false;
++            if self.switch_to_noop_with_async_drop()? {
++                ctrl.render_hot_switches.fetch_add(1, Ordering::Relaxed);
++            }
++        } else {
++            let noop_ready = match &self.device.renderer_stream {
++                RendererStream::Noop(noop_renderer) => {
++                    let avail = noop_renderer
++                        .is_device_available
++                        .fetch_and(false, Ordering::SeqCst);
++                    (avail || default_notif || rebind_requested)
++                        && self.device.pending_rebind.is_none()
++                }
++                RendererStream::Device(_) => false,
++            };
++            if noop_ready {
++                self.start_async_device_renderer_open()?;
++            } else if let RendererStream::Device((device_renderer, _)) =
++                &self.device.renderer_stream
+             {
+-                match self.unregister_notification_client_and_make_new_device_renderer(ex) {
+-                    Ok(()) => {}
+-                    Err(e) => warn!(
+-                        "Making a new DeviceRenderer failed in the middle of playback. \
+-                            Will continue using NoopStream and listening for new devices: {}",
+-                        e
+-                    ),
++                let should_switch = if rebind_requested {
++                    true
++                } else if default_notif {
++                    match query_default_endpoint_id_and_name(winapi::um::mmdeviceapi::eRender) {
++                        Ok((new_id, _)) => new_id != device_renderer.endpoint_id,
++                        Err(_) => true,
++                    }
++                } else {
++                    false
+                 };
++                if should_switch {
++                    ctrl.render_hot_switches.fetch_add(1, Ordering::Relaxed);
++                    self.start_async_device_renderer_open()?;
++                }
++            } else if rebind_requested && self.device.pending_rebind.is_some() {
++                self.device.rebind_queued = true;
+             }
+         }
+ 
+-        if let RendererStream::Device((device_renderer, _)) = &mut self.device.renderer_stream {
+-            if device_renderer.should_get_next_win_buffer {
+-                if let Err(e) = device_renderer.async_next_win_buffer().await {
++        let mut need_immediate_recovery = false;
++        if let RendererStream::Device((device_renderer, playback_resampler_buffer)) =
++            &mut self.device.renderer_stream
++        {
++            // Drain any full WASAPI periods already buffered in `playback_resampler_buffer`
++            // (e.g. when guest period = 1024 frames and WASAPI period = 480 frames) at WASAPI's
++            // hardware rate before asking `pcm_worker_loop` for the next guest TX descriptor.
++            while playback_resampler_buffer.is_next_period_available() {
++                if let Err(e) = device_renderer.async_next_win_buffer(ex).await {
++                    ctrl.render_errors.fetch_add(1, Ordering::Relaxed);
+                     Self::handle_playback_logging_on_error(&e);
+-                    // At this point, the `DeviceRenderer` doesn't exist, so we assume that
+-                    // there were no available audio devices.
+-                    base::info!(
+-                        "async_next_win_buffer failed. Starting NoopStream and start \
+-                        listening for a new default device"
++                    need_immediate_recovery = true;
++                    break;
++                }
++                if let Some(next_period) = playback_resampler_buffer.get_next_period() {
++                    DeviceRendererWrapper::write_slice_to_wasapi_buffer_and_release_buffer(
++                        device_renderer,
++                        next_period,
+                     );
+-                    self.device.renderer_stream =
+-                        DeviceRendererWrapper::create_noop_stream_with_device_notification(
+-                            self.device.num_channels,
+-                            self.device.guest_frame_rate,
+-                            self.device.incoming_buffer_size_in_frames,
+-                        )
+-                        .inspect_err(|e| match &e {
+-                            RenderError::WinAudioError(win_audio_error) => {
+-                                log_playback_error_with_limit(win_audio_error.into())
+-                            }
+-                            _ => log_playback_error_with_limit((&WinAudioError::Unknown).into()),
+-                        })?;
++                    device_renderer.win_buffer = std::ptr::null_mut();
++                    device_renderer.should_get_next_win_buffer = true;
++                } else {
++                    break;
++                }
++            }
++            if !need_immediate_recovery && device_renderer.should_get_next_win_buffer {
++                if let Err(e) = device_renderer.async_next_win_buffer(ex).await {
++                    ctrl.render_errors.fetch_add(1, Ordering::Relaxed);
++                    Self::handle_playback_logging_on_error(&e);
++                    need_immediate_recovery = true;
+                 }
+             }
+         }
+ 
++        if need_immediate_recovery {
++            base::info!(
++                "async_next_win_buffer failed; switching to NoopStream and scheduling async WASAPI recovery"
++            );
++            self.switch_to_noop_with_async_drop()
++                .inspect_err(|e| match &e {
++                    RenderError::WinAudioError(win_audio_error) => {
++                        log_playback_error_with_limit(win_audio_error.into())
++                    }
++                    _ => log_playback_error_with_limit((&WinAudioError::Unknown).into()),
++                })?;
++            ctrl.render_hot_switches.fetch_add(1, Ordering::Relaxed);
++            if !force_noop {
++                let _ = self.start_async_device_renderer_open();
++            }
++        }
++
+         if let RendererStream::Noop(noop_renderer) = &mut self.device.renderer_stream {
+             // This will trigger the sleep so that virtio sound doesn't write to win_audio too
+             // quickly, which will cause underruns. No audio samples will actually be written to
+@@ -264,6 +442,9 @@ impl AsyncBufferCommit for DeviceRendererWrapper {
+ 
+         match &mut self.renderer_stream {
+             RendererStream::Device((device_renderer, playback_resampler_buffer)) => {
++                wsa_audio_ctrl()
++                    .render_periods_committed
++                    .fetch_add(1, Ordering::Relaxed);
+                 // `intermediate_buffer` will contain audio samples from CrosVm's emulated audio
+                 // device (ie. Virtio Sound). First, we will add the audio samples to the resampler
+                 // buffer.
+@@ -357,24 +538,45 @@ impl DeviceRenderer {
+     ///
+     /// Unlike `next_win_buffer`, there is no timeout if `async_ready_to_read_event` doesn't fire.
+     /// This should be fine, since the end result with or without the timeout will be no audio.
+-    async fn async_next_win_buffer(&mut self) -> Result<(), RenderError> {
++    async fn async_next_win_buffer(
++        &mut self,
++        ex: &dyn audio_streams::AudioStreamsExecutor,
++    ) -> Result<(), RenderError> {
+         self.win_buffer = std::ptr::null_mut();
+ 
+-        // We will wait for windows to tell us when it is ready to take in the next set of
+-        // audio samples from the guest
++        // Maintain a 5..6-period (~50-60ms) WASAPI cushion without over-draining the guest ALSA
++        // ring: when padding is healthy (>= 5 periods), pace on WASAPI's hardware period event
++        // with a 10ms timer fallback (guards virtual audio drivers that delay EVENTCALLBACK after
++        // endpoint idle/rebind); if padding dipped below 5 periods after a surface resize modeset,
++        // refill immediately from queued periods as long as a buffer slot is available.
++        let period_frames = self
++            .audio_shared_format
++            .shared_audio_engine_period_in_frames;
++        let min_cushion = period_frames * 5;
++        let max_cushion = (period_frames * 6)
++            .min((self.audio_render_client_buffer_frame_count as usize) * 3 / 4)
++            .max(period_frames);
+         loop {
++            if self.current_padding_frames()? < min_cushion && self.enough_available_frames()? {
++                break;
++            }
+             let async_ready_to_read_event = self
+                 .async_ready_to_read_event
+                 .as_ref()
+                 .ok_or(RenderError::WinAudioError(WinAudioError::MissingEventAsync))?;
+-            async_ready_to_read_event.wait().await.map_err(|e| {
+-                RenderError::WinAudioError(WinAudioError::AsyncError(
+-                    e,
+-                    "Failed to wait for async event to get next playback buffer.".to_string(),
+-                ))
+-            })?;
+-
+-            if self.enough_available_frames()? {
++            let wait_fut = async_ready_to_read_event.wait();
++            let timer_fut = ex.delay(std::time::Duration::from_millis(12));
++            if let (cros_async::SelectResult::Finished(res), _) =
++                cros_async::select2(wait_fut, timer_fut).await
++            {
++                res.map_err(|e| {
++                    RenderError::WinAudioError(WinAudioError::AsyncError(
++                        e,
++                        "Failed to wait for async event to get next playback buffer.".to_string(),
++                    ))
++                })?;
++            }
++            if self.current_padding_frames()? < max_cushion && self.enough_available_frames()? {
+                 break;
+             }
+         }
+@@ -404,10 +606,36 @@ impl WinAudioCapturer {
+         Ok(Self { device })
+     }
+ 
++    fn switch_capture_to_noop_with_async_drop(&mut self) -> Result<bool, BoxError> {
++        if !matches!(self.device.capturer_stream, CapturerStream::Device(_)) {
++            return Ok(false);
++        }
++        let noop_stream =
++            DeviceCapturerWrapper::create_noop_capture_stream_with_device_notification(
++                self.device.num_channels,
++                self.device.guest_bit_depth,
++                self.device.guest_frame_rate,
++                self.device.outgoing_buffer_size_in_frames,
++            )
++            .map_err(Box::new)?;
++        let prev = std::mem::replace(&mut self.device.capturer_stream, noop_stream);
++        if let CapturerStream::Device((mut old_capturer, _, _)) = prev {
++            old_capturer.async_ready_to_write_event = None;
++            if let Ok(tx) = wsa_wasapi_init_worker().lock() {
++                let _ = tx.send(Box::new(move || {
++                    drop(old_capturer);
++                }));
++            }
++            return Ok(true);
++        }
++        Ok(false)
++    }
++
+     fn unregister_notification_client_and_make_new_device_capturer(
+         &mut self,
+         ex: &dyn AudioStreamsExecutor,
+     ) -> Result<(), BoxError> {
++        let _ = self.switch_capture_to_noop_with_async_drop()?;
+         let device_capturer = DeviceCapturerWrapper::create_device_capturer_and_log_time(
+             self.device.num_channels,
+             self.device.guest_frame_rate,
+@@ -440,58 +668,131 @@ impl AsyncCaptureBufferStream for WinAudioCapturer {
+         &'a mut self,
+         ex: &dyn AudioStreamsExecutor,
+     ) -> Result<AsyncCaptureBuffer<'a>, BoxError> {
+-        // In the `Noop` state, check to see if there is a new device connected. If so, create a
+-        // `DeviceCapturer`.
+-        if let CapturerStream::Noop(noop_capturer) = &self.device.capturer_stream {
+-            if noop_capturer
+-                .is_device_available
+-                .fetch_and(false, Ordering::SeqCst)
+-            {
++        let ctrl = wsa_audio_ctrl();
++        let target_rebind = ctrl.rebind_capture_seq.load(Ordering::Acquire);
++        let rebind_requested = self.device.seen_rebind_seq != target_rebind;
++        self.device.seen_rebind_seq = target_rebind;
++        let default_notif = self.device.default_device_changed.swap(false, Ordering::SeqCst);
++        let force_noop = ctrl.forced_noop_capture.load(Ordering::Acquire);
++
++        if force_noop {
++            if self.switch_capture_to_noop_with_async_drop()? {
++                ctrl.capture_hot_switches.fetch_add(1, Ordering::Relaxed);
++            }
++        } else {
++            let noop_ready = match &self.device.capturer_stream {
++                CapturerStream::Noop(noop_capturer) => {
++                    let avail = noop_capturer
++                        .is_device_available
++                        .fetch_and(false, Ordering::SeqCst);
++                    avail || default_notif || rebind_requested
++                }
++                CapturerStream::Device(_) => false,
++            };
++            if noop_ready {
+                 match self.unregister_notification_client_and_make_new_device_capturer(ex) {
+-                    Ok(()) => {}
++                    Ok(()) => {
++                        ctrl.capture_hot_switches.fetch_add(1, Ordering::Relaxed);
++                    }
+                     Err(e) => warn!(
+                         "Making a new DeviceCapturer failed in the middle of capture \
+                     Will continue using NoopCaptureStream and listening for new devices: {}",
+                         e
+                     ),
+                 }
++            } else if let CapturerStream::Device((device_capturer, _, _)) =
++                &self.device.capturer_stream
++            {
++                let should_switch = if rebind_requested {
++                    true
++                } else if default_notif {
++                    match query_default_endpoint_id_and_name(winapi::um::mmdeviceapi::eCapture) {
++                        Ok((new_id, _)) => new_id != device_capturer.endpoint_id,
++                        Err(_) => true,
++                    }
++                } else {
++                    false
++                };
++                if should_switch {
++                    match self.unregister_notification_client_and_make_new_device_capturer(ex) {
++                        Ok(()) => {
++                            ctrl.capture_hot_switches.fetch_add(1, Ordering::Relaxed);
++                        }
++                        Err(e) => {
++                            warn!(
++                                "Hot-switching DeviceCapturer failed ({}); falling back to NoopCaptureStream",
++                                e
++                            );
++                            let _ = self.switch_capture_to_noop_with_async_drop()?;
++                            ctrl.capture_hot_switches.fetch_add(1, Ordering::Relaxed);
++                        }
++                    }
++                }
+             }
+         }
+ 
+         // Try to drain bytes from the Windows buffer into the capture resample buffer, which acts
+-        // as a sink. If any part fails, the `Noop` state is set.
++        // as a sink. If any part fails, attempt immediate rebind to new default endpoint before Noop.
++        let mut need_immediate_recovery = false;
++        let seen_rebind_seq = self.device.seen_rebind_seq;
++        let default_changed_ref = self.device.default_device_changed.as_ref();
+         if let CapturerStream::Device((device_capturer, capture_resampler_buffer, _)) =
+             &mut self.device.capturer_stream
+         {
+-            match DeviceCapturerWrapper::drain_until_bytes_avaialable(
++            if let Err(e) = DeviceCapturerWrapper::drain_until_bytes_avaialable(
+                 device_capturer,
+                 capture_resampler_buffer,
+                 self.device.outgoing_buffer_size_in_frames,
++                ex,
++                default_changed_ref,
++                seen_rebind_seq,
+             )
+             .await
+             {
+-                Ok(()) => {}
+-                Err(e) => {
+-                    warn!(
+-                        "Making a new DeviceCapturer failed in the middle of capture. \
+-                        Will continue using NoopStream and listening for new devices: {}",
+-                        e
+-                    );
+-                    self.device.capturer_stream =
+-                        DeviceCapturerWrapper::create_noop_capture_stream_with_device_notification(
+-                            self.device.num_channels,
+-                            self.device.guest_bit_depth,
+-                            self.device.guest_frame_rate,
+-                            self.device.outgoing_buffer_size_in_frames,
+-                        )
+-                        .map_err(Box::new)?;
++                ctrl.capture_errors.fetch_add(1, Ordering::Relaxed);
++                warn!("DeviceCapturer drain failed ({}); attempting recovery", e);
++                need_immediate_recovery = true;
++            }
++        }
++
++        if need_immediate_recovery {
++            let mut recovered = false;
++            if !force_noop
++                && self
++                    .unregister_notification_client_and_make_new_device_capturer(ex)
++                    .is_ok()
++            {
++                let seen_rebind_seq = self.device.seen_rebind_seq;
++                let default_changed_ref = self.device.default_device_changed.as_ref();
++                if let CapturerStream::Device((device_capturer, capture_resampler_buffer, _)) =
++                    &mut self.device.capturer_stream
++                {
++                    if DeviceCapturerWrapper::drain_until_bytes_avaialable(
++                        device_capturer,
++                        capture_resampler_buffer,
++                        self.device.outgoing_buffer_size_in_frames,
++                        ex,
++                        default_changed_ref,
++                        seen_rebind_seq,
++                    )
++                    .await
++                    .is_ok()
++                    {
++                        ctrl.capture_hot_switches.fetch_add(1, Ordering::Relaxed);
++                        recovered = true;
++                    }
+                 }
+-            };
++            }
++            if !recovered {
++                let _ = self.switch_capture_to_noop_with_async_drop()?;
++                ctrl.capture_hot_switches.fetch_add(1, Ordering::Relaxed);
++            }
+         }
+ 
+         // Return the buffer to be written to shared memory.
+         match &mut self.device.capturer_stream {
+             CapturerStream::Device((_, capture_resampler_buffer, noop_buffer_commit)) => {
++                ctrl.capture_periods_read.fetch_add(1, Ordering::Relaxed);
+                 DeviceCapturerWrapper::get_async_capture_buffer(
+                     capture_resampler_buffer,
+                     noop_buffer_commit,
+diff --git a/win_audio/src/win_audio_impl/device_notification.rs b/win_audio/src/win_audio_impl/device_notification.rs
+index fd219e2..5233ba9 100644
+--- a/win_audio/src/win_audio_impl/device_notification.rs
++++ b/win_audio/src/win_audio_impl/device_notification.rs
+@@ -164,24 +164,28 @@ const IMM_NOTIFICATION_CLIENT_VTBL: &IMMNotificationClientVtbl = {
+ };
+ 
+ unsafe extern "system" fn on_device_state_change(
+-    _this: *mut IMMNotificationClient,
++    this: *mut IMMNotificationClient,
+     _pwstr_device_id: LPCWSTR,
+     _dw_new_state: DWORD,
+ ) -> HRESULT {
+     info!("IMMNotificationClient: on_device_state_change called");
++    if !this.is_null() {
++        let win = &*(this as *mut WinIMMNotificationClient);
++        win.device_available.store(true, SeqCst);
++    }
+     0
+ }
+ 
+-/// Indicates that an audio enpoint device has been added. In practice, I have not seen this get
+-/// triggered, even if I add an audio device.
+-///
+-/// # Safety
+-/// This is safe because this callback does nothing except for logging.
++/// Indicates that an audio enpoint device has been added.
+ unsafe extern "system" fn on_device_added(
+-    _this: *mut IMMNotificationClient,
++    this: *mut IMMNotificationClient,
+     _pwstr_device_id: LPCWSTR,
+ ) -> HRESULT {
+     info!("IMMNotificationClient: on_device_added called");
++    if !this.is_null() {
++        let win = &*(this as *mut WinIMMNotificationClient);
++        win.device_available.store(true, SeqCst);
++    }
+     0
+ }
+ 
+@@ -207,13 +211,16 @@ unsafe extern "system" fn on_device_removed(
+ unsafe extern "system" fn on_default_device_changed(
+     this: *mut IMMNotificationClient,
+     flow: EDataFlow,
+-    _role: ERole,
++    role: ERole,
+     _pwstr_default_device_id: LPCWSTR,
+ ) -> HRESULT {
+     info!("IMMNotificationClient: on_default_device_changed called");
+     let win = &*(this as *mut WinIMMNotificationClient);
+-    if flow == win.data_flow {
+-        base::info!("New device found");
++    if flow == win.data_flow
++        && (role == winapi::um::mmdeviceapi::eConsole
++            || role == winapi::um::mmdeviceapi::eMultimedia)
++    {
++        base::info!("Default audio device changed for flow={}", flow);
+         win.device_available.store(true, SeqCst);
+     }
+     0
+diff --git a/win_audio/src/win_audio_impl/mod.rs b/win_audio/src/win_audio_impl/mod.rs
+index d56f3c1..c1c3971 100644
+--- a/win_audio/src/win_audio_impl/mod.rs
++++ b/win_audio/src/win_audio_impl/mod.rs
+@@ -15,8 +15,11 @@ use std::num::ParseIntError;
+ use std::os::raw::c_void;
+ use std::ptr::null_mut;
+ use std::sync::atomic::AtomicBool;
++use std::sync::atomic::AtomicU64;
++use std::sync::atomic::Ordering;
+ use std::sync::Arc;
+ use std::sync::Once;
++use std::sync::OnceLock;
+ use std::thread_local;
+ use std::time::Duration;
+ 
+@@ -55,20 +58,17 @@ use wave_format::*;
+ use winapi::shared::guiddef::GUID;
+ use winapi::shared::guiddef::REFCLSID;
+ use winapi::um::audioclient::*;
+-use winapi::um::audiosessiontypes::AUDCLNT_SESSIONFLAGS_DISPLAY_HIDEWHENEXPIRED;
+-use winapi::um::audiosessiontypes::AUDCLNT_SESSIONFLAGS_EXPIREWHENUNOWNED;
+ use winapi::um::audiosessiontypes::AUDCLNT_SHAREMODE_SHARED;
+ use winapi::um::audiosessiontypes::AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+ use winapi::um::combaseapi::*;
+ use winapi::um::coml2api::STGM_READ;
+ use winapi::um::functiondiscoverykeys_devpkey::PKEY_Device_FriendlyName;
+ use winapi::um::mmdeviceapi::*;
+-use winapi::um::objbase::COINIT_APARTMENTTHREADED;
++use winapi::um::objbase::COINIT_MULTITHREADED;
+ use winapi::um::propidl::PropVariantClear;
+ use winapi::um::propidl::PROPVARIANT;
+ use winapi::um::propsys::IPropertyStore;
+ use winapi::um::synchapi::WaitForSingleObject;
+-use winapi::um::unknwnbase::IUnknown;
+ use winapi::um::winbase::WAIT_OBJECT_0;
+ use winapi::Interface;
+ use wio::com::ComPtr;
+@@ -99,12 +99,285 @@ const S_SKIPPED_COINIT: i32 = 2;
+ 
+ const ACTIVATE_AUDIO_EVENT_TIMEOUT: Duration = Duration::from_secs(5);
+ 
++#[derive(Clone, Default)]
++pub(crate) struct WsaStreamTelemetry {
++    pub state: &'static str,
++    pub endpoint_id: String,
++    pub endpoint_name: String,
++    pub sample_rate: usize,
++    pub channels: usize,
++    pub period_frames: usize,
++}
++
++pub(crate) struct WsaAudioCtrl {
++    pub forced_noop_render: AtomicBool,
++    pub forced_noop_capture: AtomicBool,
++    pub rebind_render_seq: AtomicU64,
++    pub rebind_capture_seq: AtomicU64,
++    pub active_render_devices: AtomicU64,
++    pub active_capture_devices: AtomicU64,
++    pub render_info: Mutex<WsaStreamTelemetry>,
++    pub capture_info: Mutex<WsaStreamTelemetry>,
++    pub render_periods_committed: AtomicU64,
++    pub render_hot_switches: AtomicU64,
++    pub render_errors: AtomicU64,
++    pub capture_periods_read: AtomicU64,
++    pub capture_hot_switches: AtomicU64,
++    pub capture_errors: AtomicU64,
++}
++
++impl WsaAudioCtrl {
++    fn new() -> Self {
++        Self {
++            forced_noop_render: AtomicBool::new(false),
++            forced_noop_capture: AtomicBool::new(false),
++            rebind_render_seq: AtomicU64::new(0),
++            rebind_capture_seq: AtomicU64::new(0),
++            active_render_devices: AtomicU64::new(0),
++            active_capture_devices: AtomicU64::new(0),
++            render_info: Mutex::new(WsaStreamTelemetry {
++                state: "idle",
++                ..Default::default()
++            }),
++            capture_info: Mutex::new(WsaStreamTelemetry {
++                state: "idle",
++                ..Default::default()
++            }),
++            render_periods_committed: AtomicU64::new(0),
++            render_hot_switches: AtomicU64::new(0),
++            render_errors: AtomicU64::new(0),
++            capture_periods_read: AtomicU64::new(0),
++            capture_hot_switches: AtomicU64::new(0),
++            capture_errors: AtomicU64::new(0),
++        }
++    }
++
++    pub(crate) fn set_render_device(&self, id: &str, name: &str, fmt: &AudioSharedFormat) {
++        let mut info = self.render_info.lock();
++        info.state = "device";
++        info.endpoint_id = id.to_string();
++        info.endpoint_name = name.to_string();
++        info.sample_rate = fmt.frame_rate;
++        info.channels = fmt.channels;
++        info.period_frames = fmt.shared_audio_engine_period_in_frames;
++    }
++
++    pub(crate) fn set_render_noop(&self) {
++        let mut info = self.render_info.lock();
++        info.state = "noop";
++        info.endpoint_id.clear();
++        info.endpoint_name.clear();
++    }
++
++    pub(crate) fn set_capture_device(&self, id: &str, name: &str, fmt: &AudioSharedFormat) {
++        let mut info = self.capture_info.lock();
++        info.state = "device";
++        info.endpoint_id = id.to_string();
++        info.endpoint_name = name.to_string();
++        info.sample_rate = fmt.frame_rate;
++        info.channels = fmt.channels;
++        info.period_frames = fmt.shared_audio_engine_period_in_frames;
++    }
++
++    pub(crate) fn set_capture_noop(&self) {
++        let mut info = self.capture_info.lock();
++        info.state = "noop";
++        info.endpoint_id.clear();
++        info.endpoint_name.clear();
++    }
++
++    pub(crate) fn set_render_idle_if_inactive(&self) {
++        if self.active_render_devices.load(Ordering::Acquire) == 0 {
++            let mut info = self.render_info.lock();
++            if info.state == "noop" {
++                info.state = "idle";
++            }
++        }
++    }
++
++    pub(crate) fn set_capture_idle_if_inactive(&self) {
++        if self.active_capture_devices.load(Ordering::Acquire) == 0 {
++            let mut info = self.capture_info.lock();
++            if info.state == "noop" {
++                info.state = "idle";
++            }
++        }
++    }
++
++    pub(crate) fn status_json(&self) -> String {
++        let r = self.render_info.lock().clone();
++        let c = self.capture_info.lock().clone();
++        format!(
++            concat!(
++                "{{\"ok\":true,\"backend\":\"winaudio\",",
++                "\"forced_noop_render\":{},\"forced_noop_capture\":{},",
++                "\"render_state\":\"{}\",\"render_endpoint_id\":\"{}\",\"render_endpoint_name\":\"{}\",",
++                "\"render_sample_rate\":{},\"render_channels\":{},\"render_period_frames\":{},",
++                "\"render_periods_committed\":{},\"render_hot_switches\":{},\"render_errors\":{},",
++                "\"capture_state\":\"{}\",\"capture_endpoint_id\":\"{}\",\"capture_endpoint_name\":\"{}\",",
++                "\"capture_sample_rate\":{},\"capture_channels\":{},\"capture_period_frames\":{},",
++                "\"capture_periods_read\":{},\"capture_hot_switches\":{},\"capture_errors\":{}}}"
++            ),
++            self.forced_noop_render.load(Ordering::Acquire),
++            self.forced_noop_capture.load(Ordering::Acquire),
++            wsa_json_escape(r.state),
++            wsa_json_escape(&r.endpoint_id),
++            wsa_json_escape(&r.endpoint_name),
++            r.sample_rate,
++            r.channels,
++            r.period_frames,
++            self.render_periods_committed.load(Ordering::Relaxed),
++            self.render_hot_switches.load(Ordering::Relaxed),
++            self.render_errors.load(Ordering::Relaxed),
++            wsa_json_escape(c.state),
++            wsa_json_escape(&c.endpoint_id),
++            wsa_json_escape(&c.endpoint_name),
++            c.sample_rate,
++            c.channels,
++            c.period_frames,
++            self.capture_periods_read.load(Ordering::Relaxed),
++            self.capture_hot_switches.load(Ordering::Relaxed),
++            self.capture_errors.load(Ordering::Relaxed),
++        )
++    }
++}
++
++fn wsa_json_escape(s: &str) -> String {
++    let mut out = String::with_capacity(s.len());
++    for ch in s.chars() {
++        match ch {
++            '\\' => out.push_str("\\\\"),
++            '"' => out.push_str("\\\""),
++            '\n' => out.push_str("\\n"),
++            '\r' => out.push_str("\\r"),
++            '\t' => out.push_str("\\t"),
++            c if (c as u32) < 0x20 => {}
++            c => out.push(c),
++        }
++    }
++    out
++}
++
++fn wsa_parse_str_field(json: &str, key: &str) -> Option<String> {
++    let needle = format!("\"{}\"", key);
++    let pos = json.find(&needle)?;
++    let rest = &json[pos + needle.len()..];
++    let colon = rest.find(':')?;
++    let after = rest[colon + 1..].trim_start();
++    if !after.starts_with('"') {
++        return None;
++    }
++    let inner = &after[1..];
++    let end = inner.find('"')?;
++    Some(inner[..end].to_string())
++}
++
++fn run_wsa_snd_ctrl_server(pipe_name: String, ctrl: Arc<WsaAudioCtrl>) {
++    use std::io::BufRead;
++    use std::io::Write;
++    loop {
++        let pipe = match base::named_pipes::create_multi_instance_server_pipe(
++            &pipe_name,
++            &base::named_pipes::FramingMode::Byte,
++            &base::named_pipes::BlockingMode::Wait,
++            0,
++            64 * 1024,
++            false,
++        ) {
++            Ok(p) => p,
++            Err(e) => {
++                error!("wsa_snd_ctrl pipe create failed: {}", e);
++                std::thread::sleep(Duration::from_millis(200));
++                continue;
++            }
++        };
++        if let Err(e) = pipe.wait_for_client_connection() {
++            error!("wsa_snd_ctrl wait_for_client_connection failed: {}", e);
++            continue;
++        }
++        let mut writer = match pipe.try_clone() {
++            Ok(p) => p,
++            Err(_) => continue,
++        };
++        let mut reader = std::io::BufReader::new(pipe);
++        let mut line = String::new();
++        while let Ok(n) = reader.read_line(&mut line) {
++            if n == 0 {
++                break;
++            }
++            let trimmed = line.trim().to_string();
++            line.clear();
++            if trimmed.is_empty() {
++                continue;
++            }
++            let cmd = wsa_parse_str_field(&trimmed, "cmd").unwrap_or_default();
++            let reply = match cmd.as_str() {
++                "status" => ctrl.status_json(),
++                "rebind" => {
++                    ctrl.rebind_render_seq.fetch_add(1, Ordering::AcqRel);
++                    ctrl.rebind_capture_seq.fetch_add(1, Ordering::AcqRel);
++                    info!("wsa_snd_ctrl: requested live WASAPI rebind");
++                    ctrl.status_json()
++                }
++                "set_mode" => {
++                    if let Some(rm) = wsa_parse_str_field(&trimmed, "render") {
++                        let force_noop = rm.eq_ignore_ascii_case("noop");
++                        ctrl.forced_noop_render.store(force_noop, Ordering::Release);
++                        if force_noop {
++                            ctrl.set_render_noop();
++                        } else {
++                            ctrl.set_render_idle_if_inactive();
++                        }
++                        ctrl.rebind_render_seq.fetch_add(1, Ordering::AcqRel);
++                        info!("wsa_snd_ctrl: render mode={}", rm);
++                    }
++                    if let Some(cm) = wsa_parse_str_field(&trimmed, "capture") {
++                        let force_noop = cm.eq_ignore_ascii_case("noop");
++                        ctrl.forced_noop_capture
++                            .store(force_noop, Ordering::Release);
++                        if force_noop {
++                            ctrl.set_capture_noop();
++                        } else {
++                            ctrl.set_capture_idle_if_inactive();
++                        }
++                        ctrl.rebind_capture_seq.fetch_add(1, Ordering::AcqRel);
++                        info!("wsa_snd_ctrl: capture mode={}", cm);
++                    }
++                    ctrl.status_json()
++                }
++                _ => r#"{"ok":false,"error":"unknown snd ctrl cmd"}"#.to_string(),
++            };
++            if writeln!(writer, "{}", reply).is_err() {
++                break;
++            }
++        }
++    }
++}
++
++pub(crate) fn wsa_audio_ctrl() -> &'static Arc<WsaAudioCtrl> {
++    static CTRL: OnceLock<Arc<WsaAudioCtrl>> = OnceLock::new();
++    CTRL.get_or_init(|| {
++        let ctrl = Arc::new(WsaAudioCtrl::new());
++        if let Ok(pipe_name) = std::env::var("WSA_SND_CTRL_PIPE") {
++            let trimmed = pipe_name.trim().to_string();
++            if !trimmed.is_empty() {
++                let ctrl_clone = ctrl.clone();
++                let _ = std::thread::Builder::new()
++                    .name("wsa_snd_ctrl".to_string())
++                    .spawn(move || run_wsa_snd_ctrl_server(trimmed, ctrl_clone));
++            }
++        }
++        ctrl
++    })
++}
++
+ pub struct WinAudio {
+     pub cached_playback_buffer_stream:
+         Option<(Arc<Mutex<Box<dyn PlaybackBufferStream>>>, AudioSharedFormat)>,
+ }
+ impl WinAudio {
+     pub fn new() -> Result<Self, BoxError> {
++        let _ = wsa_audio_ctrl();
+         Ok(WinAudio {
+             cached_playback_buffer_stream: None,
+         })
+@@ -125,7 +398,7 @@ impl WinAudio {
+                     // starting and `CoUninitialize` when the thread ends. However when switching to
+                     // virtio-snd, we need to make sure cros_async threads get `Co(Un)Initialize`
+                     // support if needed.
+-                    hr = CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED);
++                    hr = CoInitializeEx(null_mut(), COINIT_MULTITHREADED);
+                 };
+             })
+         });
+@@ -192,6 +465,7 @@ impl StreamSource for WinAudio {
+ /// `DeviceRenderer` on a new device.
+ pub(crate) struct WinAudioRenderer {
+     pub device: DeviceRendererWrapper,
++    #[allow(dead_code)]
+     audio_client_guid: Option<String>,
+ }
+ 
+@@ -401,6 +675,13 @@ pub(crate) struct DeviceRendererWrapper {
+     guest_frame_rate: u32,
+     // incoming buffer size from the guest per period.
+     incoming_buffer_size_in_frames: usize,
++    // Persistent default-endpoint notification flag & notifier while DeviceRenderer is active.
++    pub(crate) default_device_changed: Arc<AtomicBool>,
++    _default_notifier: Option<DeviceNotifier>,
++    pub(crate) seen_rebind_seq: u64,
++    pub(crate) pending_rebind:
++        Option<std::sync::mpsc::Receiver<Result<DeviceRenderer, RenderError>>>,
++    pub(crate) rebind_queued: bool,
+ }
+ 
+ impl DeviceRendererWrapper {
+@@ -414,6 +695,12 @@ impl DeviceRendererWrapper {
+         ex: Option<&dyn AudioStreamsExecutor>,
+         audio_client_guid: Option<String>,
+     ) -> Result<Self, RenderError> {
++        let ctrl = wsa_audio_ctrl();
++        let seen_rebind_seq = ctrl.rebind_render_seq.load(Ordering::Acquire);
++        let default_device_changed = Arc::new(AtomicBool::new(false));
++        let default_notifier =
++            DeviceNotifier::create_imm_device_notification(default_device_changed.clone(), eRender)
++                .ok();
+         let renderer_stream = match Self::create_device_renderer_and_log_time(
+             num_channels,
+             guest_frame_rate,
+@@ -458,6 +745,11 @@ impl DeviceRendererWrapper {
+             guest_bit_depth,
+             guest_frame_rate,
+             incoming_buffer_size_in_frames,
++            default_device_changed,
++            _default_notifier: default_notifier,
++            seen_rebind_seq,
++            pending_rebind: None,
++            rebind_queued: false,
+         })
+     }
+ 
+@@ -513,6 +805,7 @@ impl DeviceRendererWrapper {
+             is_device_available,
+         };
+ 
++        wsa_audio_ctrl().set_render_noop();
+         Ok(RendererStream::Noop(noop_renderer))
+     }
+ 
+@@ -564,6 +857,9 @@ pub(crate) struct DeviceRenderer {
+     audio_client: ComPtr<IAudioClient>,
+     win_buffer: *mut u8,
+     pub audio_shared_format: AudioSharedFormat,
++    pub(crate) endpoint_id: String,
++    #[allow(dead_code)]
++    pub(crate) endpoint_name: String,
+     audio_render_client_buffer_frame_count: u32,
+     ready_to_read_event: Event,
+     async_ready_to_read_event: Option<Box<dyn EventAsyncWrapper>>,
+@@ -581,6 +877,9 @@ impl DeviceRenderer {
+         ex: Option<&dyn AudioStreamsExecutor>,
+         audio_client_guid: Option<String>,
+     ) -> Result<Self, RenderError> {
++        if wsa_audio_ctrl().forced_noop_render.load(Ordering::Acquire) {
++            return Err(RenderError::WinAudioError(WinAudioError::DeviceInvalidated));
++        }
+         if num_channels > 2 {
+             return Err(RenderError::WinAudioError(
+                 WinAudioError::InvalidChannelCount(num_channels),
+@@ -589,7 +888,8 @@ impl DeviceRenderer {
+ 
+         info!("Render guest frame rate: {}", guest_frame_rate);
+ 
+-        let audio_client = create_audio_client(eRender).map_err(RenderError::WinAudioError)?;
++        let (audio_client, endpoint_id, endpoint_name) =
++            create_audio_client_with_info(eRender).map_err(RenderError::WinAudioError)?;
+ 
+         let format = get_valid_mix_format(&audio_client).map_err(RenderError::WinAudioError)?;
+ 
+@@ -614,11 +914,9 @@ impl DeviceRenderer {
+                 AUDCLNT_SHAREMODE_SHARED,
+                 AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                     | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+-                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+-                    | AUDCLNT_SESSIONFLAGS_DISPLAY_HIDEWHENEXPIRED
+-                    | AUDCLNT_SESSIONFLAGS_EXPIREWHENUNOWNED,
+-                0, /* hnsBufferDuration */
+-                0, /* hnsPeriodicity */
++                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
++                1_000_000, /* 100ms hnsBufferDuration to absorb 40-50ms surface resize modesets */
++                0,       /* hnsPeriodicity */
+                 format.as_ptr(),
+                 match res {
+                     Some(guid) => &guid as *const GUID,
+@@ -653,6 +951,26 @@ impl DeviceRenderer {
+             );
+         }
+ 
++        // Pre-commit 6 periods (60ms at 10ms period) of initial silent lead cushion before
++        // starting the shared WASAPI stream so 40-50ms surface recreation / guest DRM modesets
++        // during live window resize play seamlessly out of the WASAPI ring buffer with zero underruns.
++        let lead_frames = (shared_audio_engine_period_in_frames * 6)
++            .min((audio_render_client_buffer_frame_count as usize) * 3 / 4);
++        if lead_frames > 0 {
++            let mut prefill_buf: *mut u8 = null_mut();
++            // SAFETY: `audio_render_client` is initialized and `lead_frames` <= buffer capacity.
++            let pre_hr = unsafe {
++                audio_render_client.GetBuffer(lead_frames as u32, &mut prefill_buf)
++            };
++            if pre_hr >= 0 {
++                // SAFETY: `GetBuffer` succeeded for `lead_frames`.
++                let _ = unsafe {
++                    audio_render_client
++                        .ReleaseBuffer(lead_frames as u32, AUDCLNT_BUFFERFLAGS_SILENT)
++                };
++            }
++        }
++
+         // SAFETY: `audio_client` is initialized
+         let hr = unsafe {
+             // Starts the audio stream for playback
+@@ -667,11 +985,18 @@ impl DeviceRenderer {
+ 
+         let audio_shared_format =
+             format.create_audio_shared_format(shared_audio_engine_period_in_frames);
++        let ctrl = wsa_audio_ctrl();
++        ctrl.active_render_devices.fetch_add(1, Ordering::AcqRel);
++        if ex.is_some() {
++            ctrl.set_render_device(&endpoint_id, &endpoint_name, &audio_shared_format);
++        }
+         Ok(Self {
+             audio_render_client,
+             audio_client,
+             win_buffer: std::ptr::null_mut(),
+             audio_shared_format,
++            endpoint_id,
++            endpoint_name,
+             audio_render_client_buffer_frame_count,
+             ready_to_read_event,
+             async_ready_to_read_event,
+@@ -736,12 +1061,35 @@ impl DeviceRenderer {
+         Ok(())
+     }
+ 
+-    /// Returns true if the number of frames avaialble in the Windows playback buffer is at least
+-    /// the size of one full period worth of audio samples.
+-    fn enough_available_frames(&mut self) -> Result<bool, RenderError> {
++    pub(crate) fn attach_executor(
++        &mut self,
++        ex: &dyn AudioStreamsExecutor,
++    ) -> Result<(), WinAudioError> {
++        if self.async_ready_to_read_event.is_none() {
++            let cloned = self
++                .ready_to_read_event
++                .try_clone()
++                .map_err(WinAudioError::CloneEvent)?;
++            // SAFETY: `cloned` is a valid Win32 auto-reset Event handle.
++            let async_ev = unsafe {
++                ex.async_event(cloned.into_raw_descriptor())
++                    .map_err(|e| {
++                        WinAudioError::AsyncError(e, "Failed to attach async event".to_string())
++                    })?
++            };
++            self.async_ready_to_read_event = Some(async_ev);
++            wsa_audio_ctrl().set_render_device(
++                &self.endpoint_id,
++                &self.endpoint_name,
++                &self.audio_shared_format,
++            );
++        }
++        Ok(())
++    }
++
++    pub(crate) fn current_padding_frames(&self) -> Result<usize, RenderError> {
+         let mut num_frames_padding = 0u32;
+-        // SAFETY: `num_frames_padding` is an u32 and `GetCurrentPadding` is a simple
+-        // Windows function that shouldn't fail.
++        // SAFETY: `num_frames_padding` is a valid u32 out-pointer on initialized `audio_client`.
+         let hr = unsafe { self.audio_client.GetCurrentPadding(&mut num_frames_padding) };
+         check_hresult!(
+             hr,
+@@ -749,6 +1097,13 @@ impl DeviceRenderer {
+             "Audio Client GetCurrentPadding() failed."
+         )
+         .map_err(RenderError::WinAudioError)?;
++        Ok(num_frames_padding as usize)
++    }
++
++    /// Returns true if the number of frames avaialble in the Windows playback buffer is at least
++    /// the size of one full period worth of audio samples.
++    fn enough_available_frames(&mut self) -> Result<bool, RenderError> {
++        let num_frames_padding = self.current_padding_frames()? as u32;
+ 
+         // If the available free frames is less than the frames that are being sent over from the
+         // guest, then we want to only grab the number of frames available.
+@@ -905,6 +1260,9 @@ impl Drop for DeviceRenderer {
+                 "Audio Render Client Stop() failed."
+             );
+         }
++        wsa_audio_ctrl()
++            .active_render_devices
++            .fetch_sub(1, Ordering::AcqRel);
+     }
+ }
+ 
+@@ -976,6 +1334,9 @@ pub(crate) struct DeviceCapturerWrapper {
+     guest_frame_rate: u32,
+     // incoming buffer size from the guest per period.
+     outgoing_buffer_size_in_frames: usize,
++    pub(crate) default_device_changed: Arc<AtomicBool>,
++    _default_notifier: Option<DeviceNotifier>,
++    pub(crate) seen_rebind_seq: u64,
+ }
+ 
+ impl DeviceCapturerWrapper {
+@@ -986,6 +1347,14 @@ impl DeviceCapturerWrapper {
+         outgoing_buffer_size_in_frames: usize,
+         ex: Option<&dyn audio_streams::AudioStreamsExecutor>,
+     ) -> Result<Self, CaptureError> {
++        let ctrl = wsa_audio_ctrl();
++        let seen_rebind_seq = ctrl.rebind_capture_seq.load(Ordering::Acquire);
++        let default_device_changed = Arc::new(AtomicBool::new(false));
++        let default_notifier = DeviceNotifier::create_imm_device_notification(
++            default_device_changed.clone(),
++            eCapture,
++        )
++        .ok();
+         let capturer_stream = match Self::create_device_capturer_and_log_time(
+             num_channels,
+             guest_frame_rate,
+@@ -1021,6 +1390,9 @@ impl DeviceCapturerWrapper {
+             guest_bit_depth,
+             guest_frame_rate,
+             outgoing_buffer_size_in_frames,
++            default_device_changed,
++            _default_notifier: default_notifier,
++            seen_rebind_seq,
+         })
+     }
+ 
+@@ -1044,13 +1416,37 @@ impl DeviceCapturerWrapper {
+ 
+     /// Read from the Windows capture buffer into the resampler until the resampler has bytes
+     /// available to be written to the guest.
+-    async fn drain_until_bytes_avaialable(
++    pub(crate) async fn drain_until_bytes_avaialable(
+         device_capturer: &mut DeviceCapturer,
+         capture_resampler_buffer: &mut CaptureResamplerBuffer,
+         outgoing_buffer_size_in_frames: usize,
++        ex: &dyn audio_streams::AudioStreamsExecutor,
++        default_device_changed: &AtomicBool,
++        seen_rebind_seq: u64,
+     ) -> Result<(), CaptureError> {
++        let ctrl = wsa_audio_ctrl();
++        let mut consecutive_empty_wakeups = 0usize;
+         while !capture_resampler_buffer.is_next_period_available() {
+-            device_capturer.async_next_win_buffer().await?;
++            if ctrl.forced_noop_capture.load(Ordering::Acquire)
++                || ctrl.rebind_capture_seq.load(Ordering::Acquire) != seen_rebind_seq
++                || default_device_changed.load(Ordering::Acquire)
++            {
++                return Err(CaptureError::WinAudioError(
++                    WinAudioError::DeviceInvalidated,
++                ));
++            }
++            device_capturer.async_next_win_buffer(ex).await?;
++            if device_capturer.win_buffer.is_empty() {
++                consecutive_empty_wakeups += 1;
++                if consecutive_empty_wakeups >= 10 {
++                    // >200ms without a single WASAPI capture packet (e.g. stalled/unplugged USB mic)
++                    return Err(CaptureError::WinAudioError(
++                        WinAudioError::DeviceInvalidated,
++                    ));
++                }
++                continue;
++            }
++            consecutive_empty_wakeups = 0;
+             Self::drain_to_resampler(
+                 device_capturer,
+                 capture_resampler_buffer,
+@@ -1142,6 +1538,7 @@ impl DeviceCapturerWrapper {
+             is_device_available,
+         };
+ 
++        wsa_audio_ctrl().set_capture_noop();
+         Ok(CapturerStream::Noop(noop_renderer))
+     }
+ }
+@@ -1154,6 +1551,9 @@ pub(crate) struct DeviceCapturer {
+     _audio_client: ComPtr<IAudioClient>,
+     win_buffer: Vec<u8>,
+     pub audio_shared_format: AudioSharedFormat,
++    pub(crate) endpoint_id: String,
++    #[allow(dead_code)]
++    pub(crate) endpoint_name: String,
+     _ready_to_write_event: Event,
+     async_ready_to_write_event: Option<Box<dyn EventAsyncWrapper>>,
+     last_buffer_flags: u32,
+@@ -1166,6 +1566,11 @@ impl DeviceCapturer {
+         outgoing_buffer_size_in_frames: usize,
+         ex: Option<&dyn audio_streams::AudioStreamsExecutor>,
+     ) -> Result<Self, CaptureError> {
++        if wsa_audio_ctrl().forced_noop_capture.load(Ordering::Acquire) {
++            return Err(CaptureError::WinAudioError(
++                WinAudioError::DeviceInvalidated,
++            ));
++        }
+         if num_channels > 2 {
+             return Err(CaptureError::WinAudioError(
+                 WinAudioError::InvalidChannelCount(num_channels),
+@@ -1174,7 +1579,8 @@ impl DeviceCapturer {
+ 
+         info!("Capture guest frame rate: {}", guest_frame_rate);
+ 
+-        let audio_client = create_audio_client(eCapture).map_err(CaptureError::WinAudioError)?;
++        let (audio_client, endpoint_id, endpoint_name) =
++            create_audio_client_with_info(eCapture).map_err(CaptureError::WinAudioError)?;
+ 
+         let format = get_valid_mix_format(&audio_client).map_err(CaptureError::WinAudioError)?;
+ 
+@@ -1189,11 +1595,9 @@ impl DeviceCapturer {
+                 AUDCLNT_SHAREMODE_SHARED,
+                 AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                     | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+-                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+-                    | AUDCLNT_SESSIONFLAGS_DISPLAY_HIDEWHENEXPIRED
+-                    | AUDCLNT_SESSIONFLAGS_EXPIREWHENUNOWNED,
+-                0, /* hnsBufferDuration */
+-                0, /* hnsPeriodicity */
++                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
++                1_000_000, /* 100ms hnsBufferDuration to absorb 40-50ms surface resize modesets */
++                0,       /* hnsPeriodicity */
+                 format.as_ptr(),
+                 null_mut(),
+             )
+@@ -1237,12 +1641,18 @@ impl DeviceCapturer {
+         )
+         .map_err(CaptureError::WinAudioError)?;
+ 
++        let audio_shared_format =
++            format.create_audio_shared_format(shared_audio_engine_period_in_frames);
++        let ctrl = wsa_audio_ctrl();
++        ctrl.active_capture_devices.fetch_add(1, Ordering::AcqRel);
++        ctrl.set_capture_device(&endpoint_id, &endpoint_name, &audio_shared_format);
+         Ok(Self {
+             audio_capture_client,
+             _audio_client: audio_client,
+             win_buffer: Vec::new(),
+-            audio_shared_format: format
+-                .create_audio_shared_format(shared_audio_engine_period_in_frames),
++            audio_shared_format,
++            endpoint_id,
++            endpoint_name,
+             _ready_to_write_event,
+             async_ready_to_write_event,
+             last_buffer_flags: 0,
+@@ -1277,29 +1687,40 @@ impl DeviceCapturer {
+     }
+ 
+     // Returns a wrapper around the WASAPI buffer
+-    async fn async_next_win_buffer(&mut self) -> Result<(), CaptureError> {
++    async fn async_next_win_buffer(
++        &mut self,
++        ex: &dyn audio_streams::AudioStreamsExecutor,
++    ) -> Result<(), CaptureError> {
+         self.win_buffer.clear();
+ 
+-        // We will wait for windows to tell us when it is ready to take in the next set of
+-        // audio samples from the guest
+-        let async_ready_to_write_event =
+-            self.async_ready_to_write_event
+-                .as_ref()
+-                .ok_or(CaptureError::WinAudioError(
+-                    WinAudioError::MissingEventAsync,
+-                ))?;
+-
+-        // Unlike the sync version, there is no timeout anymore. So we could get stuck here,
+-        // although it is unlikely.
+-        async_ready_to_write_event.wait().await.map_err(|e| {
+-            CaptureError::WinAudioError(WinAudioError::AsyncError(
+-                e,
+-                "Failed to wait for async event to get next capture buffer.".to_string(),
+-            ))
+-        })?;
+-
+-        // TODO(b/253506231): Might need to check for a full period of bytes before returning from
+-        // this function on AMD. For playback, there was a bug caused from us not doing this.
++        {
++            let async_ready_to_write_event =
++                self.async_ready_to_write_event
++                    .as_ref()
++                    .ok_or(CaptureError::WinAudioError(
++                        WinAudioError::MissingEventAsync,
++                    ))?;
++
++            // Bound event wait with a 20ms timer fallback so physical microphone unplugs, stalled
++            // drivers, or runtime hot-switch requests never block indefinitely.
++            let (ev_res, delay_res) = cros_async::select2(
++                async_ready_to_write_event.wait(),
++                ex.delay(Duration::from_millis(20)),
++            )
++            .await;
++            if let cros_async::SelectResult::Finished(Err(e)) = ev_res {
++                return Err(CaptureError::WinAudioError(WinAudioError::AsyncError(
++                    e,
++                    "Failed to wait for async event to get next capture buffer.".to_string(),
++                )));
++            }
++            if let cros_async::SelectResult::Finished(Err(e)) = delay_res {
++                return Err(CaptureError::WinAudioError(WinAudioError::AsyncError(
++                    e,
++                    "Failed delay timer while waiting for capture buffer.".to_string(),
++                )));
++            }
++        }
+ 
+         self.get_buffer()?;
+ 
+@@ -1309,9 +1730,10 @@ impl DeviceCapturer {
+     // Drain the capture buffer and store the bytes in `win_buffer`.
+     fn get_buffer(&mut self) -> Result<(), CaptureError> {
+         // SAFETY:
+-        //   - `GetBuffer` only take output parameters that are all defined in this unsafe block.
+-        //   - `ReleaseBuffer` is called after the audio bytes are copied to `win_buffer`, so the
+-        //     audio bytes from `GetBuffer` will remain valid long enough.
++        //   - `GetBuffer` only takes output parameters defined in this unsafe block.
++        //   - `buffer` is checked for `num_frames_available == 0`, `AUDCLNT_BUFFERFLAGS_SILENT`,
++        //     and `buffer.is_null()` before constructing a Rust slice, avoiding null-pointer UB.
++        //   - `ReleaseBuffer` is called after copying the audio bytes to `win_buffer`.
+         unsafe {
+             let mut packet_length = self.next_packet_size()?;
+ 
+@@ -1339,13 +1761,15 @@ impl DeviceCapturer {
+                 )
+                 .map_err(CaptureError::WinAudioError)?;
+ 
+-                let buffer_slice = std::slice::from_raw_parts_mut(
+-                    buffer,
+-                    num_frames_available as usize
+-                        * self.audio_shared_format.channels
+-                        * self.audio_shared_format.bit_depth
+-                        / 8,
+-                );
++                if num_frames_available == 0 {
++                    let _ = self.audio_capture_client.ReleaseBuffer(0);
++                    break;
++                }
++
++                let byte_len = num_frames_available as usize
++                    * self.audio_shared_format.channels
++                    * self.audio_shared_format.bit_depth
++                    / 8;
+ 
+                 if flags != 0 && self.last_buffer_flags != flags {
+                     warn!(
+@@ -1356,11 +1780,12 @@ impl DeviceCapturer {
+                     self.last_buffer_flags = flags;
+                 }
+ 
+-                if flags & AUDCLNT_BUFFERFLAGS_SILENT == 0 {
+-                    self.win_buffer.extend_from_slice(buffer_slice);
++                if (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || buffer.is_null() {
++                    self.win_buffer.resize(self.win_buffer.len() + byte_len, 0);
+                 } else {
+-                    self.win_buffer
+-                        .resize(self.win_buffer.len() + buffer_slice.len(), 0);
++                    let buffer_slice =
++                        std::slice::from_raw_parts(buffer as *const u8, byte_len);
++                    self.win_buffer.extend_from_slice(buffer_slice);
+                 }
+ 
+                 let hr = self
+@@ -1408,17 +1833,27 @@ impl DeviceCapturer {
+     }
+ }
+ 
++impl Drop for DeviceCapturer {
++    fn drop(&mut self) {
++        // SAFETY: `_audio_client` is a valid initialized `ComPtr<IAudioClient>`.
++        unsafe {
++            let _ = self._audio_client.Stop();
++        }
++        wsa_audio_ctrl()
++            .active_capture_devices
++            .fetch_sub(1, Ordering::AcqRel);
++    }
++}
++
+ // SAFETY: DeviceCapturer can be sent between threads safely
+ unsafe impl Send for DeviceCapturer {}
+ 
+ // Create the `IAudioClient` which is used to create `IAudioRenderClient`, which is used for
+ // audio playback, or used to create `IAudioCaptureClient`, which is used for audio capture.
+-fn create_audio_client(dataflow: EDataFlow) -> Result<ComPtr<IAudioClient>, WinAudioError> {
++pub(crate) fn query_default_endpoint_with_info(
++    dataflow: EDataFlow,
++) -> Result<(ComPtr<IMMDevice>, String, String), WinAudioError> {
+     let mut device_enumerator: *mut c_void = null_mut();
+-
+-    // Creates a device enumerator in order to select our default audio device.
+-    //
+-    // SAFETY: Only `device_enumerator` is being modified and we own it.
+     let hr = unsafe {
+         CoCreateInstance(
+             &CLSID_MMDeviceEnumerator as REFCLSID,
+@@ -1431,70 +1866,75 @@ fn create_audio_client(dataflow: EDataFlow) -> Result<ComPtr<IAudioClient>, WinA
+     check_hresult!(
+         hr,
+         WinAudioError::GetDeviceEnumeratorError(hr),
+-        "Win audio create client CoCreateInstance() failed."
++        "Win audio query endpoint CoCreateInstance() failed."
+     )?;
+-
+     let device_enumerator =
+-        // SAFETY: `device_enumerator` is guaranteed to be initialized
+         unsafe { ComPtr::from_raw(device_enumerator as *mut IMMDeviceEnumerator) };
+ 
+     let mut device: *mut IMMDevice = null_mut();
+-    // SAFETY: `device_enumerator` is guaranteed to be initialized otherwise this method
+-    // would've exited
+     let hr = unsafe { device_enumerator.GetDefaultAudioEndpoint(dataflow, eConsole, &mut device) };
+     check_hresult!(
+         hr,
+         WinAudioError::MissingDeviceError(hr),
+         "Device Enumerator GetDefaultAudioEndpoint() failed."
+     )?;
+-
+-    // SAFETY: `device` is guaranteed to be initialized
+     let device = unsafe { ComPtr::from_raw(device) };
+-    print_device_info(&device)?;
+ 
+-    let is_render = if dataflow == eRender { true } else { false };
+-
+-    // Call Windows API functions to get the `async_op` which will be used to retrieve the
+-    // AudioClient. More details above function definition.
+-    let async_op = enable_auto_stream_routing_and_wait(is_render)?;
++    let mut id_ptr: *mut u16 = null_mut();
++    let hr_id = unsafe { device.GetId(&mut id_ptr) };
++    let endpoint_id = if winapi::shared::winerror::SUCCEEDED(hr_id) && !id_ptr.is_null() {
++        let s = unsafe { win_util::from_ptr_win32_wide_string(id_ptr) };
++        unsafe { CoTaskMemFree(id_ptr as *mut std::ffi::c_void) };
++        s
++    } else {
++        String::new()
++    };
+ 
+-    let mut factory: *mut IUnknown = null_mut();
++    let endpoint_name = get_device_friendly_name(&device).unwrap_or_default();
++    Ok((device, endpoint_id, endpoint_name))
++}
+ 
+-    // SAFETY: `async_op` should be initialized at this point.
+-    let activate_result_hr = unsafe {
+-        let mut activate_result_hr = 0;
+-        let hr = (*async_op).GetActivateResult(&mut activate_result_hr, &mut factory);
++pub(crate) fn query_default_endpoint_id_and_name(
++    dataflow: EDataFlow,
++) -> Result<(String, String), WinAudioError> {
++    query_default_endpoint_with_info(dataflow).map(|(_, id, name)| (id, name))
++}
+ 
+-        check_hresult!(
+-            hr,
+-            WinAudioError::GetActivateResultError(hr),
+-            "GetActivateResult failed. Cannot retrieve factory to create the Audio Client."
+-        )?;
++#[allow(dead_code)]
++fn create_audio_client(dataflow: EDataFlow) -> Result<ComPtr<IAudioClient>, WinAudioError> {
++    create_audio_client_with_info(dataflow).map(|(c, _, _)| c)
++}
+ 
+-        activate_result_hr
++fn create_audio_client_with_info(
++    dataflow: EDataFlow,
++) -> Result<(ComPtr<IAudioClient>, String, String), WinAudioError> {
++    let (device, endpoint_id, endpoint_name) = query_default_endpoint_with_info(dataflow)?;
++    info!(
++        "Creating audio client: {} (id={})",
++        endpoint_name, endpoint_id
++    );
++
++    let mut raw_client: *mut c_void = null_mut();
++    // SAFETY: `device` is an initialized `IMMDevice` and `raw_client` is a valid out-pointer.
++    let hr = unsafe {
++        device.Activate(
++            &IID_IAudioClient as *const GUID,
++            CLSCTX_ALL,
++            null_mut(),
++            &mut raw_client,
++        )
+     };
+     check_hresult!(
+-        activate_result_hr,
+-        WinAudioError::ActivateResultRunningError(activate_result_hr),
+-        "activateResult is an error. Cannot retrieve factory to create the Audio Client."
++        hr,
++        WinAudioError::GetActivateResultError(hr),
++        "IMMDevice::Activate(IID_IAudioClient) failed."
+     )?;
+-
+-    // SAFETY: `factory` is guaranteed to be initialized.
+-    let factory = unsafe { ComPtr::from_raw(factory) };
+-
+-    factory.cast().map_err(WinAudioError::from)
++    // SAFETY: `raw_client` is a valid `IAudioClient` pointer after `SUCCEEDED(hr)`.
++    let client = unsafe { ComPtr::from_raw(raw_client as *mut IAudioClient) };
++    Ok((client, endpoint_id, endpoint_name))
+ }
+ 
+-// Enables automatic audio device routing (only will work for Windows 10, version 1607+).
+-// This will return IActivateAudioInterfaceAsyncOperation that can be used to retrive the
+-// AudioClient.
+-//
+-// This function will pretty much works as follows:
+-// 1. Create the parameters to pass into `ActivateAudioInterfaceAsync`
+-// 2. Call `ActivateAudioInterfaceAsync` which will run asynchrnously and will call a callback when
+-//    completed.
+-// 3. Wait on an event that will be notified when that callback is triggered.
+-// 4. Return an IActivateAudioInterfaceAsyncOperation which can be used to retrived the AudioClient.
++#[allow(dead_code)]
+ fn enable_auto_stream_routing_and_wait(
+     is_render: bool,
+ ) -> Result<ComPtr<IActivateAudioInterfaceAsyncOperation>, WinAudioError> {
+@@ -1615,7 +2055,7 @@ impl Drop for SafePropVariant {
+ 
+ // Prints the friendly name for audio `device` to the log.
+ // Safe when `device` is guaranteed to be successfully initialized.
+-fn print_device_info(device: &IMMDevice) -> Result<(), WinAudioError> {
++fn get_device_friendly_name(device: &IMMDevice) -> Result<String, WinAudioError> {
+     let mut props: *mut IPropertyStore = null_mut();
+     // SAFETY: `device` is guaranteed to be initialized
+     let hr = unsafe { device.OpenPropertyStore(STGM_READ, &mut props) };
+@@ -1648,9 +2088,7 @@ fn print_device_info(device: &IMMDevice) -> Result<(), WinAudioError> {
+     let device_name = unsafe {
+         win_util::from_ptr_win32_wide_string(*(safe_prop_variant.prop_variant).data.pwszVal())
+     };
+-    info!("Creating audio client: {}", device_name);
+-
+-    Ok(())
++    Ok(device_name)
+ }
+ 
+ // TODO(b/259476096): Once Ac97 is deprecated, we won't need to return a regular `Event`.
