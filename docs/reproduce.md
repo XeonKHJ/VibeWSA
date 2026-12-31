@@ -1301,6 +1301,16 @@ wsa-window-host.exe --simulate-whp-missing
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\msix\uninstall-wsa-msix.ps1
 ```
 
+### 15.6 G6：物理硬件边界核查与复验前置检测
+
+在具备对应物理外设（固定非 DRR 120 Hz 显示器、NVIDIA/AMD 独显或双卡、实体触控/数位笔、多 DPI 双屏）的宿主机上，可先以只读方式运行普通用户硬件拓扑探测脚本（不改动显示设置），确认哪些 G6 子项具备物理测试条件：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-g6-hardware.ps1
+```
+
+报告输出至 `%LOCALAPPDATA%\WsaWhp\logs\g6\g6-hardware-audit.json`；任何缺硬件的子项按规范记为阻塞，不得标为通过。
+
 日常启动常驻守护进程与操作剪贴板/共享目录/原生音频（0 ADB）：
 
 ```powershell

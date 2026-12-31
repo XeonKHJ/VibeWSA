@@ -140,7 +140,7 @@ A2 已提供 [测试夹具](../aosp-overlays/wsa-tests/README.md)。未裁剪的
   - **WHP 前置检测与高 DPI WinUI 3 引导界面**：新增 `host/core/WhpPreflight.{h,cpp}`（经 `LOAD_LIBRARY_SEARCH_SYSTEM32` 查询 `WinHvPlatform.dll!WHvGetCapability(HypervisorPresent)`，支持 `--simulate-whp-missing` / `WSA_SIMULATE_WHP_MISSING=1` 与一键打开 `OptionalFeatures.exe`）、`wsa-ctl preflight` 子命令与高 DPI 自适应暗色主题 WinUI 3 引导窗口（含一键打开 Windows 可选功能、复制管理员 PowerShell 开启命令及离屏截图验证）；
   - **实测通过、最新 `user` 回归与独立 Review 闭环（2026-12-31，普通用户 Medium Integrity、0 ADB）**：最新 `aosp_whp_x86_64-cp4a-user`（`audit-whp-release.sh` 8/8 PASS）上 `probe-whp-d1.ps1` **PASS**（C1 26/26、`os_readonly=1` 零改写切换 `AMBER → GREEN`、C3 双窗 `46.78 fps / P95 0.32–0.38 ms`）、`probe-whp-e1.ps1` **PASS**（60 Hz `60.003 fps` / 120 Hz `120.000 fps` / P95 `0.40–0.41 ms` / 6 轮双窗 3D 无泄漏）、`probe-whp-g5.ps1` **PASS**（`WsaWhp_1.10.0.0_x64.msix` `1.18 GiB` `Valid` 签名、普通用户侧载冷启 `24.99 s` 直挂 `WindowsApps\...\os.img` `ro=true` 且 `LocalState` 零复制、`v1.10.0.0 → v1.10.1.0` 原地升级无损保留 `userdata.img` 与稳定别名 `.lnk` 且 `WsaDexProbe` `AMBER → GREEN` `run=2`、`Remove-AppxPackage` 卸载零残留）；经用户本次指定的独立 Review 模型完成代码合规审计与模拟真人实机交互（含 `--packaged-entry` 启动引导、真实 `.lnk` `os.startfile` 启动、打包 `.apk` 与 `wsa-toast://` 激活及原地升级复验）并给出明确 **PASS**。证据见 [交接记录](status.md#g5whp--2026-12-31--通过)。
 
-- [ ] **G6：真实物理硬件边界复验。** 依赖：具备对应物理设备。
-  - 关闭 DRR 后的物理固定 120 Hz 显示器 DWM 锁相实测；
-  - NVIDIA / AMD 独立显卡及核显+独显双卡机实机跨卡 `AdapterLuid` 自动重绑与热路径复验；
-  - 实体多点触控屏 / 数位笔硬件手势体验与跨不同缩放比多显示器拖动复验。
+- [ ] **G6：真实物理硬件边界复验（当前本机缺对应物理外设，按规范记为阻塞，不得标成通过）。** 依赖：具备对应物理设备；前置硬件探测见 `tools/probe-whp-g6-hardware.ps1` 与 [交接记录](status.md#g6whp--2026-12-31--阻塞缺对应物理硬件按规范保留未完成-)。
+  - **阻塞（DRR / 60 Hz 态）**：关闭 DRR 后的物理固定 120 Hz 显示器 DWM 锁相实测（当前实测 `dwmComposeHz=60`，不强改宿主显示设置）；
+  - **阻塞（缺独显/双卡）**：NVIDIA / AMD 独立显卡及核显+独显双卡机实机跨卡 `AdapterLuid` 自动重绑与热路径复验（当前仅单卡 `Intel(R) Arc(TM) 140V GPU`）；
+  - **阻塞（缺触控屏/数位笔与多屏）**：实体多点触控屏 / 数位笔硬件手势体验（当前 `SM_DIGITIZER=0`、`GetPointerDevices=0`）与跨不同缩放比多显示器拖动复验（当前仅 1 块活动显示器）。

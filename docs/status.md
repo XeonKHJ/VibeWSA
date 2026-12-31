@@ -1,8 +1,8 @@
 # 交接记录
 
-**状态：WHP + `crosvm` + `virtio-gpu / gfxstream` 跨进程零拷贝 WinUI 3 全路线里程碑（A1–A3、PoC 1–4、B1–B2、C1–C3、D1、E1、F1–F5 及 v2 G1–G5，协议 v1.10 / `WsaBridge 0.10.0` + `virtio-snd` 原生 WASAPI 音频 + Windows 桌面集成 + 原生平板大屏双栏模式 + ARM64 `libndk_translation` 二进制转译与三方同源性能基准 + 100% 只读 `os.img` 分离与本地/侧载 MSIX 安装包工程化）已全部通过实机验收与独立 Review 闭环（2026-12-31）；历史 Hyper-V Gen 2 A1–D1 里程碑归档于 `milestone/hyperv-gen2-d1-pass`。**
+**状态：WHP + `crosvm` + `virtio-gpu / gfxstream` 跨进程零拷贝 WinUI 3 全路线里程碑（A1–A3、PoC 1–4、B1–B2、C1–C3、D1、E1、F1–F5 及 v2 G1–G5，协议 v1.10 / `WsaBridge 0.10.0` + `virtio-snd` 原生 WASAPI 音频 + Windows 桌面集成 + 原生平板大屏双栏模式 + ARM64 `libndk_translation` 二进制转译与三方同源性能基准 + 100% 只读 `os.img` 分离与本地/侧载 MSIX 安装包工程化）已全部通过实机验收与独立 Review 闭环（2026-12-31）；G6 真实物理硬件边界核查已于本机实测留证并按规范记为阻塞（缺 NVIDIA/AMD 双卡、实体触控/数位笔、多 DPI 双屏与关闭 DRR 的固定 120 Hz DWM 条件），保留未勾选状态；历史 Hyper-V Gen 2 A1–D1 里程碑归档于 `milestone/hyperv-gen2-d1-pass`。**
 
-**下一项：G6 — 真实物理硬件边界核查与复验（见 [实施计划](implementation.md#g-v2-桌面互通生态扩展与-msix-打包发行规划中)）。**
+**下一项：接入对应物理硬件（固定 120 Hz 非 DRR 显示器、NVIDIA/AMD 独显或双卡机、实体触控/数位笔、多 DPI 双屏）后按 `tools\probe-whp-g6-hardware.ps1` 与 [复现手册](reproduce.md#156-g6物理硬件边界核查与复验前置检测) 补测 G6。**
 
 | 项目 | 当前记录 |
 |---|---|
@@ -16,6 +16,16 @@
 | 历史 Gen 2 基线 | Git 标签 `milestone/hyperv-gen2-d1-pass`（`a6848e2`）：Gen 2 H.264 C2 `30.9 fps / P95 27.194 ms`，C3 双窗 `29.1–31.0 fps / P95 10.6–45.5 ms`，D1 `user` 无 ADB PASS |
 | 验收进度（WHP 路线） | **A1、A2、WHP PoC 1–4、A3、B1、B2、C1、C2、C3、D1、E1、F1、F2、F3、F4、F5、G1、G2、G3、G3b、G4、G5 全部通过** |
 | 已知未验证边界 | 1) 活动显示器 `DELL S3225QC`（`3840×2160`、最大 `120 Hz`）开启了 Windows 11 DRR（动态刷新率），空闲测量时 `DwmGetCompositionTimingInfo` 报告 `60.00 Hz`（脚本未调用 `SetDisplayConfig` 强改刷新率），因此 120 Hz 实测仍为来宾 120 Hz VSync 到宿主 Flip-Discard 全速零拷贝吞吐（`119.690–120.004 fps`），固定非 DRR 物理 120 Hz DWM 锁相与真实跨多 DPI 显示器拖动保持“未验证”；2) D1 使用仓库外自有校验密钥生成 `dev-keys` raw 构建，正式对外发布须替换为受保护外部密钥签名产生 `release-keys`；3) F2 已在 Intel Arc 140V 实机验证 `WsaZcAttachReqV2` GPU LUID 握手与对齐（`luid_matched=true`），NVIDIA/AMD 异构双卡机实机换卡热路径待有对应物理设备时复验；4) F4 已在真机 WHP 完成协议 v1.7 多指/触控笔/压感/倾角/橡皮擦与双窗零串触端到端实测，实体多点触控屏/数位笔硬件手势体验待接入物理触控设备时复验。 |
+
+### G6（WHP） — 2026-12-31 — 阻塞（缺对应物理硬件，按规范保留未完成 `[ ]`）
+
+- **只读硬件拓扑核查（[Windows 普通用户 Medium Integrity `S-1-16-8192`]）：** 新增只读物理硬件前置探测脚本 `tools/probe-whp-g6-hardware.ps1`（启用 `Per-Monitor V2` DPI 感知与 `Pack=1` `DWM_TIMING_INFO`，不调用 `SetDisplayConfig` 改动宿主显示设置），实测输出至 `%LOCALAPPDATA%\WsaWhp\logs\g6\g6-hardware-audit.json`：
+  - **GPU 适配器**：仅检测到 1 张集成显卡 `Intel(R) Arc(TM) 140V GPU (16GB)`（`PCI\VEN_8086&DEV_64A0`，驱动 `32.0.101.8991`），无 NVIDIA（`VEN_10DE`）/ AMD（`VEN_1002`）独显或双卡 → `nvidia_amd_or_dual_gpu_hot_rebind=BLOCKED_MISSING_HARDWARE`；
+  - **显示器与 DWM 刷新率**：仅连接 1 块活动显示器 `\\.\DISPLAY1`（`2880×1800`，`192 DPI / 200%`，`currentRefreshHz=60` / `maxRefreshHz=120`，`DwmGetCompositionTimingInfo` `dwmComposeHz=60`；接外接 `DELL S3225QC` 时亦处于 Windows 11 DRR 60 Hz 态）→ `fixed_non_drr_120hz_dwm_lock=BLOCKED_MISSING_HARDWARE_OR_DRR_ACTIVE`、`multi_monitor_mixed_dpi_drag=BLOCKED_MISSING_HARDWARE`；
+  - **物理触控/数位笔数字化仪**：`SM_DIGITIZER=0`、`SM_MAXIMUMTOUCHES=0`、`GetPointerDevices=0` → `physical_multitouch_pen_digitizer=BLOCKED_MISSING_HARDWARE`；
+  - **结论**：`g6OverallStatus=BLOCKED_MISSING_PHYSICAL_HARDWARE`，严格遵守 [AGENTS.md](../AGENTS.md)“缺环境就记为阻塞，不得标成通过”，[实施计划](implementation.md) 中 G6 保留 `[ ]` 未勾选状态，待具备对应物理设备时继续复验。
+- **独立 Review 闭环记录：** 经用户本次指定的独立 Review 模型核查 `tools/probe-whp-g6-hardware.ps1` 只读合规性、独立实机复跑并通过 DXGI / PnP / DisplayConfig / RawInput HID 交叉核对全部 4 项物理硬件边界与文档阻塞记录，给出明确 **`VERDICT: PASS`**（本项无因锁屏/灭屏跳过的 Review 子项）。
+- **证据位置（不提交仓库）：** `%LOCALAPPDATA%\WsaWhp\logs\g6\g6-hardware-audit.json`。
 
 ### G5（WHP） — 2026-12-31 — 通过
 
