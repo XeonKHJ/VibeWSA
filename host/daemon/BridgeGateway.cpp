@@ -4,6 +4,7 @@
 #include "NetworkMonitor.h"
 #include "SharedFolderSync.h"
 #include "../core/DaemonRpc.h"
+#include "../core/PackagePaths.h"
 #include "../core/TextUtil.h"
 
 #include <winrt/Windows.Foundation.Collections.h>
@@ -379,6 +380,29 @@ JsonObject BridgeGateway::HandleStatus()
         L"idleReclaimed", JsonValue::CreateBooleanValue(m_memGov.IsIdleReclaimed()));
     obj.SetNamedValue(L"zeroCopyPipe", JsonValue::CreateStringValue(m_vm.ZeroCopyPipe()));
     obj.SetNamedValue(L"vmControlPipe", JsonValue::CreateStringValue(m_vm.VmControlPipe()));
+    const bool isPackaged = wsa::pkg::IsRunningPackaged();
+    obj.SetNamedValue(L"packaged", JsonValue::CreateBooleanValue(isPackaged));
+    if (isPackaged)
+    {
+        obj.SetNamedValue(
+            L"packageFullName",
+            JsonValue::CreateStringValue(winrt::hstring(wsa::pkg::CurrentPackageFullName())));
+        obj.SetNamedValue(
+            L"installedLocation",
+            JsonValue::CreateStringValue(
+                winrt::hstring(wsa::pkg::PackagedInstalledLocation().wstring())));
+        obj.SetNamedValue(
+            L"localStateDir",
+            JsonValue::CreateStringValue(winrt::hstring(wsa::pkg::PackagedLocalFolder().wstring())));
+    }
+    obj.SetNamedValue(
+        L"osImgPath",
+        JsonValue::CreateStringValue(winrt::hstring(m_vm.ActiveOsImgPath().wstring())));
+    obj.SetNamedValue(
+        L"osReadOnly", JsonValue::CreateBooleanValue(m_vm.IsOsMountedReadOnly()));
+    obj.SetNamedValue(
+        L"userdataImgPath",
+        JsonValue::CreateStringValue(winrt::hstring(m_vm.ActiveUserdataImgPath().wstring())));
     obj.SetNamedValue(
         L"audioEnabled", JsonValue::CreateBooleanValue(m_vm.Config().enableAudio));
     obj.SetNamedValue(

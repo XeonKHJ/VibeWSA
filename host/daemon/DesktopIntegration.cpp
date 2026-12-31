@@ -1,5 +1,6 @@
 #include "DesktopIntegration.h"
 #include "../core/DaemonRpc.h"
+#include "../core/PackagePaths.h"
 #include "../core/TextUtil.h"
 
 #include <objbase.h>
@@ -156,16 +157,22 @@ std::filesystem::path DesktopIntegration::DefaultStartMenuShortcutsDir()
 
 std::filesystem::path DesktopIntegration::DefaultIconCacheDir()
 {
-    const auto localAppData = GetEnvVarW(L"LOCALAPPDATA");
-    if (!localAppData.empty())
+    const auto defIcons = wsa::pkg::DefaultIconCacheDir();
+    if (!defIcons.empty())
     {
-        return std::filesystem::path(localAppData) / L"WsaWhp" / L"icons";
+        return defIcons;
     }
     return std::filesystem::temp_directory_path() / L"WsaIcons";
 }
 
 std::filesystem::path DesktopIntegration::DefaultCtlExePath(const std::filesystem::path& siblingHint)
 {
+    if (wsa::pkg::IsRunningPackaged())
+    {
+        // Prefer %LOCALAPPDATA%\Microsoft\WindowsApps\wsa-ctl.exe (AppExecutionAlias) so Start Menu
+        // .lnk shortcuts survive MSIX version upgrades without pointing to an old version folder.
+        return wsa::pkg::ResolveStableExePath(L"wsa-ctl.exe");
+    }
     wchar_t selfPath[MAX_PATH]{};
     ::GetModuleFileNameW(nullptr, selfPath, static_cast<DWORD>(std::size(selfPath)));
     const auto selfDir = std::filesystem::path(selfPath).parent_path();
@@ -308,6 +315,32 @@ void DesktopIntegration::WorkerLoop()
 
 void DesktopIntegration::EnsureSubsystemAumidShortcut() const
 {
+    const bool isDefaultPipe = (m_options.daemonPipePath == DaemonRpcClient::DefaultPipePath());
+    if (wsa::pkg::IsRunningPackaged())
+    {
+        // Inside an MSIX package, AppxManifest.xml already provides the official Start Menu tile
+        // and packaged AUMID. Only create an isolated launcher shortcut when running on an isolated test pipe.
+        if (!isDefaultPipe && !m_options.shortcutsDir.empty())
+        {
+            std::error_code ec;
+            std::filesystem::create_directories(m_options.shortcutsDir, ec);
+            const auto iconSource = std::filesystem::is_regular_file(m_options.windowHostExePath)
+                ? m_options.windowHostExePath
+                : m_options.ctlExePath;
+            const std::wstring customArgs =
+                L"--daemon-pipe " + QuoteCmdArg(m_options.daemonPipePath) + L" launcher";
+            CreateShellShortcut(
+                m_options.shortcutsDir / L"WSA Android Launcher.lnk",
+                m_options.ctlExePath,
+                customArgs,
+                m_options.ctlExePath.parent_path(),
+                iconSource,
+                L"Open WSA Android App Launcher (Isolated Pipe)",
+                L"");
+        }
+        return;
+    }
+
     // Windows 10 1903+ / Windows 11 official HKCU AUMID registration for unpackaged Toast senders
     const std::wstring aumidRegKey =
         L"Software\\Classes\\AppUserModelId\\" + std::wstring(kSubsystemAumid);
@@ -321,7 +354,6 @@ void DesktopIntegration::EnsureSubsystemAumidShortcut() const
     std::error_code ec;
     std::filesystem::create_directories(realStartMenuDir, ec);
     const auto hostLnk = realStartMenuDir / L"WSA Android Launcher.lnk";
-    const bool isDefaultPipe = (m_options.daemonPipePath == DaemonRpcClient::DefaultPipePath());
     const auto iconSource = std::filesystem::is_regular_file(m_options.windowHostExePath)
         ? m_options.windowHostExePath
         : m_options.ctlExePath;
@@ -367,6 +399,22 @@ void DesktopIntegration::EnsureSubsystemAumidShortcut() const
 JsonObject DesktopIntegration::RegisterAssociations()
 {
     JsonObject resp;
+    if (wsa::pkg::IsRunningPackaged()
+        && m_options.daemonPipePath == DaemonRpcClient::DefaultPipePath())
+    {
+        // AppxManifest.xml natively owns .apk FileTypeAssociation and wsa-toast: Protocol in MSIX mode
+        // so Remove-AppxPackage leaves zero orphaned HKCU\Software\Classes keys upon uninstall.
+        {
+            std::lock_guard lk(m_shortcutMutex);
+            m_associationsRegistered = true;
+        }
+        resp.SetNamedValue(L"ok", JsonValue::CreateBooleanValue(true));
+        resp.SetNamedValue(L"packagedManifestManaged", JsonValue::CreateBooleanValue(true));
+        resp.SetNamedValue(L"apkProgId", JsonValue::CreateStringValue(L"MSIX.FileTypeAssociation.apk"));
+        resp.SetNamedValue(L"toastProtocol", JsonValue::CreateStringValue(kToastScheme));
+        return resp;
+    }
+
     const std::wstring ctlQuoted = QuoteCmdArg(m_options.ctlExePath.wstring());
     std::wstring pipeOpt;
     if (m_options.daemonPipePath != DaemonRpcClient::DefaultPipePath())
@@ -922,7 +970,19 @@ bool DesktopIntegration::CreateShellShortcut(
     {
         return false;
     }
-    shellLink->SetPath(targetExe.c_str());
+    HRESULT hrPath = shellLink->SetPath(targetExe.c_str());
+    if (FAILED(hrPath))
+    {
+        const std::wstring fallbackEnv =
+            L"%LOCALAPPDATA%\\Microsoft\\WindowsApps\\" + targetExe.filename().wstring();
+        hrPath = shellLink->SetPath(fallbackEnv.c_str());
+        if (FAILED(hrPath))
+        {
+            std::cerr << "shortcut SetPath failed hr=0x" << std::hex
+                      << static_cast<uint32_t>(hrPath) << std::dec << " target="
+                      << ToUtf8(targetExe.wstring()) << '\n';
+        }
+    }
     shellLink->SetArguments(arguments.c_str());
     if (!workingDir.empty())
     {
@@ -955,7 +1015,14 @@ bool DesktopIntegration::CreateShellShortcut(
     {
         return false;
     }
-    return SUCCEEDED(persist->Save(lnkPath.c_str(), TRUE));
+    const HRESULT hrSave = persist->Save(lnkPath.c_str(), TRUE);
+    if (FAILED(hrSave))
+    {
+        std::cerr << "shortcut Save failed hr=0x" << std::hex << static_cast<uint32_t>(hrSave)
+                  << std::dec << " path=" << ToUtf8(lnkPath.wstring()) << '\n';
+        return false;
+    }
+    return true;
 }
 
 std::wstring DesktopIntegration::SanitizeShortcutStem(
@@ -1289,8 +1356,15 @@ JsonObject DesktopIntegration::SyncNotificationsNow()
                         {
                             try
                             {
-                                ToastNotificationManager::CreateToastNotifier(kSubsystemAumid)
-                                    .Show(toast);
+                                if (wsa::pkg::IsRunningPackaged())
+                                {
+                                    ToastNotificationManager::CreateToastNotifier().Show(toast);
+                                }
+                                else
+                                {
+                                    ToastNotificationManager::CreateToastNotifier(kSubsystemAumid)
+                                        .Show(toast);
+                                }
                                 rec.toastPosted = true;
                                 rec.toastError.clear();
                                 break;
@@ -1342,8 +1416,15 @@ JsonObject DesktopIntegration::SyncNotificationsNow()
                 {
                     try
                     {
-                        ToastNotificationManager::History().Remove(
-                            tagHex, groupHex, kSubsystemAumid);
+                        if (wsa::pkg::IsRunningPackaged())
+                        {
+                            ToastNotificationManager::History().Remove(tagHex, groupHex);
+                        }
+                        else
+                        {
+                            ToastNotificationManager::History().Remove(
+                                tagHex, groupHex, kSubsystemAumid);
+                        }
                         rec.toastPosted = true;
                     }
                     catch (...)

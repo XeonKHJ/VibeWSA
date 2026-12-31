@@ -1,9 +1,11 @@
 #include "VmSupervisor.h"
 #include "../core/TextUtil.h"
+#include "../core/WhpPreflight.h"
 
 #include <objbase.h>
 #include <psapi.h>
 #include <tlhelp32.h>
+#include <winioctl.h>
 
 #include <algorithm>
 #include <fstream>
@@ -59,6 +61,189 @@ HANDLE SendConsoleShutdown(const std::wstring& consolePipe)
     }
     // Keep handle open until crosvm exits so v_console_input does not see BrokenPipe!
     return h;
+}
+
+struct ImageManifestFlags
+{
+    bool osReadOnly = false;
+    bool isUserRelease = false;
+};
+
+ImageManifestFlags ReadImageManifestFlags(const std::filesystem::path& imageDir)
+{
+    ImageManifestFlags flags;
+    std::ifstream in(imageDir / L"manifest.txt");
+    if (!in)
+    {
+        return flags;
+    }
+    std::string line;
+    while (std::getline(in, line))
+    {
+        if (!line.empty() && line.back() == '\r')
+        {
+            line.pop_back();
+        }
+        if (line == "os_readonly=1")
+        {
+            flags.osReadOnly = true;
+        }
+        else if (line == "build_type=user")
+        {
+            flags.isUserRelease = true;
+        }
+    }
+    return flags;
+}
+
+void InitializeSparseUserdataIfMissing(
+    const std::filesystem::path& srcImg, const std::filesystem::path& dstImg)
+{
+    if (std::filesystem::is_regular_file(dstImg))
+    {
+        return;
+    }
+    if (!std::filesystem::is_regular_file(srcImg))
+    {
+        throw std::runtime_error("missing template userdata.img: " + srcImg.string());
+    }
+    std::filesystem::create_directories(dstImg.parent_path());
+    const auto tmpDst = dstImg.wstring() + L".init_tmp";
+    ::DeleteFileW(tmpDst.c_str());
+
+    HANDLE hIn = ::CreateFileW(
+        srcImg.c_str(),
+        GENERIC_READ,
+        FILE_SHARE_READ,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_SEQUENTIAL_SCAN,
+        nullptr);
+    if (hIn == INVALID_HANDLE_VALUE)
+    {
+        throw std::runtime_error(
+            "cannot open template userdata.img for reading (err="
+            + std::to_string(::GetLastError()) + "): " + srcImg.string());
+    }
+
+    LARGE_INTEGER totalSize{};
+    if (!::GetFileSizeEx(hIn, &totalSize))
+    {
+        ::CloseHandle(hIn);
+        throw std::runtime_error("GetFileSizeEx failed on template userdata.img");
+    }
+
+    HANDLE hOut = ::CreateFileW(
+        tmpDst.c_str(),
+        GENERIC_READ | GENERIC_WRITE,
+        0,
+        nullptr,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (hOut == INVALID_HANDLE_VALUE)
+    {
+        const DWORD err = ::GetLastError();
+        ::CloseHandle(hIn);
+        throw std::runtime_error(
+            "cannot create writable userdata.img in diskDir (err=" + std::to_string(err)
+            + "): " + dstImg.string());
+    }
+
+    DWORD bytesRet = 0;
+    ::DeviceIoControl(hOut, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &bytesRet, nullptr);
+
+    if (!::SetFilePointerEx(hOut, totalSize, nullptr, FILE_BEGIN) || !::SetEndOfFile(hOut))
+    {
+        const DWORD err = ::GetLastError();
+        ::CloseHandle(hOut);
+        ::CloseHandle(hIn);
+        ::DeleteFileW(tmpDst.c_str());
+        throw std::runtime_error(
+            "failed sizing sparse userdata.img (err=" + std::to_string(err) + ")");
+    }
+
+    constexpr DWORD kChunk = 1024 * 1024;
+    std::vector<uint8_t> buf(kChunk);
+    LARGE_INTEGER offset{};
+    while (offset.QuadPart < totalSize.QuadPart)
+    {
+        DWORD got = 0;
+        if (!::ReadFile(hIn, buf.data(), kChunk, &got, nullptr))
+        {
+            const DWORD err = ::GetLastError();
+            ::CloseHandle(hOut);
+            ::CloseHandle(hIn);
+            ::DeleteFileW(tmpDst.c_str());
+            throw std::runtime_error(
+                "failed reading template userdata.img (err=" + std::to_string(err) + ")");
+        }
+        if (got == 0)
+        {
+            break;
+        }
+        bool anyNonZero = false;
+        const uint64_t* words = reinterpret_cast<const uint64_t*>(buf.data());
+        const size_t wordCount = got / sizeof(uint64_t);
+        for (size_t i = 0; i < wordCount; ++i)
+        {
+            if (words[i] != 0)
+            {
+                anyNonZero = true;
+                break;
+            }
+        }
+        if (!anyNonZero)
+        {
+            for (size_t i = wordCount * sizeof(uint64_t); i < got; ++i)
+            {
+                if (buf[i] != 0)
+                {
+                    anyNonZero = true;
+                    break;
+                }
+            }
+        }
+        if (anyNonZero)
+        {
+            ::SetFilePointerEx(hOut, offset, nullptr, FILE_BEGIN);
+            DWORD written = 0;
+            if (!::WriteFile(hOut, buf.data(), got, &written, nullptr) || written != got)
+            {
+                const DWORD err = ::GetLastError();
+                ::CloseHandle(hOut);
+                ::CloseHandle(hIn);
+                ::DeleteFileW(tmpDst.c_str());
+                throw std::runtime_error(
+                    "failed writing sparse userdata.img chunk (err=" + std::to_string(err) + ")");
+            }
+        }
+        offset.QuadPart += got;
+    }
+
+    if (offset.QuadPart != totalSize.QuadPart)
+    {
+        ::CloseHandle(hOut);
+        ::CloseHandle(hIn);
+        ::DeleteFileW(tmpDst.c_str());
+        throw std::runtime_error(
+            "unexpected EOF initializing sparse userdata.img (copied "
+            + std::to_string(offset.QuadPart) + " of " + std::to_string(totalSize.QuadPart)
+            + " bytes)");
+    }
+
+    ::FlushFileBuffers(hOut);
+    ::CloseHandle(hOut);
+    ::CloseHandle(hIn);
+
+    if (!::MoveFileExW(tmpDst.c_str(), dstImg.c_str(), MOVEFILE_REPLACE_EXISTING))
+    {
+        const DWORD err = ::GetLastError();
+        ::DeleteFileW(tmpDst.c_str());
+        throw std::runtime_error(
+            "failed finalizing sparse userdata.img (err=" + std::to_string(err) + ")");
+    }
+    std::cout << "daemon_userdata_initialized path=" << dstImg.string() << '\n';
 }
 }  // namespace
 
@@ -160,6 +345,18 @@ std::wstring VmSupervisor::ProxyVsockPipe() const
     return L"\\\\.\\pipe\\" + Widen(m_hostGuid) + L"\\vsock-22357";
 }
 
+std::filesystem::path VmSupervisor::ActiveOsImgPath() const
+{
+    std::lock_guard lk(m_mutex);
+    return m_activeOsImg;
+}
+
+std::filesystem::path VmSupervisor::ActiveUserdataImgPath() const
+{
+    std::lock_guard lk(m_mutex);
+    return m_activeUserdataImg;
+}
+
 bool VmSupervisor::IsRunning() const noexcept
 {
     std::lock_guard lk(m_mutex);
@@ -185,13 +382,50 @@ void VmSupervisor::Start()
         m_proc = nullptr;
     }
 
+    const auto whpStatus = wsa::whp::CheckHypervisorPlatform(false);
+    if (!whpStatus.hypervisorPresent)
+    {
+        throw std::runtime_error("WHP preflight failed: " + whpStatus.detail);
+    }
+
     std::filesystem::create_directories(m_config.logDir);
+    if (!m_config.diskDir.empty())
+    {
+        std::filesystem::create_directories(m_config.diskDir);
+    }
+
+    const auto manifestFlags = ReadImageManifestFlags(m_config.imageDir);
+    m_isReleaseUserBuild = manifestFlags.isUserRelease;
+
     const auto crosvmExe = m_config.runtimeDir / L"crosvm.exe";
     const auto kernelPath = m_config.imageDir / L"kernel";
     const auto initrdPath = m_config.imageDir / L"initrd.img";
-    const auto osImg = m_config.diskDir / L"os.img";
-    const auto dataImg = m_config.diskDir / L"userdata.img";
     const auto cmdlinePath = m_config.imageDir / L"kernel-cmdline.txt";
+
+    // When os_readonly=1 (G5+ layout), os.img contains ONLY immutable EROFS partitions and is
+    // mounted 100% read-only (ro=true) directly from imageDir (e.g. WindowsApps) with zero copy!
+    // For legacy os_readonly=0 packages (where /metadata resides inside os.img), NEVER force ro=true.
+    std::filesystem::path osImg;
+    bool mountOsReadOnly = false;
+    if (manifestFlags.osReadOnly)
+    {
+        osImg = m_config.imageDir / L"os.img";
+        mountOsReadOnly = true;
+    }
+    else
+    {
+        const auto diskOsImg = m_config.diskDir / L"os.img";
+        osImg = std::filesystem::is_regular_file(diskOsImg)
+            ? diskOsImg
+            : (m_config.imageDir / L"os.img");
+        mountOsReadOnly = false;
+    }
+
+    const auto dataImg = m_config.diskDir / L"userdata.img";
+    if (!std::filesystem::is_regular_file(dataImg) && m_config.diskDir != m_config.imageDir)
+    {
+        InitializeSparseUserdataIfMissing(m_config.imageDir / L"userdata.img", dataImg);
+    }
 
     for (const auto& req : {crosvmExe, kernelPath, initrdPath, osImg, dataImg, cmdlinePath})
     {
@@ -200,6 +434,13 @@ void VmSupervisor::Start()
             throw std::runtime_error("missing required WHP file: " + req.string());
         }
     }
+
+    m_activeOsImg = osImg;
+    m_activeUserdataImg = dataImg;
+    m_osReadOnly.store(mountOsReadOnly, std::memory_order_release);
+    std::cout << "daemon_vm_disks os_img=" << osImg.string()
+              << " os_ro=" << (mountOsReadOnly ? "true" : "false")
+              << " userdata_img=" << dataImg.string() << '\n';
 
     if (!m_job)
     {
@@ -224,7 +465,8 @@ void VmSupervisor::Start()
     {
         cmd << L" --params " << QuoteArg(tok);
     }
-    cmd << L" --block " << QuoteArg(L"path=" + osImg.wstring() + L",pci-address=00:01.0")
+    const std::wstring osRoOpt = mountOsReadOnly ? L",ro=true,sparse=false" : L"";
+    cmd << L" --block " << QuoteArg(L"path=" + osImg.wstring() + osRoOpt + L",pci-address=00:01.0")
         << L" --block " << QuoteArg(L"path=" + dataImg.wstring() + L",pci-address=00:02.0")
         << L" --host-guid " << Widen(m_hostGuid)
         << L" --vsock cid=3";
@@ -368,14 +610,34 @@ int VmSupervisor::Stop(std::chrono::seconds timeout)
         ::GetExitCodeProcess(procToWait, &exitCode) && exitCode == STILL_ACTIVE;
     if (stillAlive)
     {
-        // Prefer graceful guest S5 shutdown via hvc1 console (keeping pipe open until VM exits so
-        // crosvm's v_console_input never hits BrokenPipe), falling back to `crosvm stop` and Job termination.
+        // Prefer graceful guest S5 shutdown:
+        // 1) On userdebug with console pipe, send `su 0 sync; su 0 setprop sys.powerctl shutdown`.
+        // 2) Otherwise (including release user builds with no debug shell), send ACPI powerbtn first
+        //    so Linux flushes & unmounts F2FS /data and ext4 /metadata cleanly, then fall back to `crosvm stop`.
         HANDLE consoleHandle = INVALID_HANDLE_VALUE;
         bool signaled = false;
-        if (m_config.enableConsolePipe)
+        if (m_config.enableConsolePipe && !m_isReleaseUserBuild)
         {
             consoleHandle = SendConsoleShutdown(m_consolePipe);
-            signaled = (consoleHandle != INVALID_HANDLE_VALUE);
+            if (consoleHandle != INVALID_HANDLE_VALUE)
+            {
+                if (::WaitForSingleObject(procToWait, 5000) == WAIT_OBJECT_0)
+                {
+                    signaled = true;
+                }
+            }
+        }
+        if (!signaled)
+        {
+            std::string pwrOut;
+            if (RunCrosvmSubcommand(
+                    L"powerbtn " + QuoteArg(VmControlPipe()), pwrOut, std::chrono::seconds(5)) == 0)
+            {
+                if (::WaitForSingleObject(procToWait, 8000) == WAIT_OBJECT_0)
+                {
+                    signaled = true;
+                }
+            }
         }
         if (!signaled)
         {

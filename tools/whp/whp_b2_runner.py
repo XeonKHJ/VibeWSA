@@ -223,6 +223,16 @@ def push_file_via_hvc1(session: "WhpGuestSession", local_path: Path, remote_path
         raise RuntimeError(f"SHA-256 mismatch transferring {local_path.name}: expected {expected_sha}, got {out}")
 
 
+def is_image_os_readonly(image_dir: Path) -> bool:
+    manifest_file = image_dir / "manifest.txt"
+    if not manifest_file.is_file():
+        return False
+    for ln in manifest_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        if ln.strip() == "os_readonly=1":
+            return True
+    return False
+
+
 class WhpGuestSession:
     def __init__(
         self,
@@ -276,8 +286,12 @@ class WhpGuestSession:
             if self.enable_zerocopy
             else "displays=[[mode=windowed[720,1280],hidden=true,dpi=[320,320],refresh-rate=60]]"
         )
+        if is_image_os_readonly(self.image_dir) or not (self.disk_dir / "os.img").is_file():
+            os_block_arg = f"path={self.image_dir / 'os.img'},ro=true,sparse=false,pci-address=00:01.0"
+        else:
+            os_block_arg = f"path={self.disk_dir / 'os.img'},pci-address=00:01.0"
         args.extend([
-            "--block", f"path={self.disk_dir / 'os.img'},pci-address=00:01.0",
+            "--block", os_block_arg,
             "--block", f"path={self.disk_dir / 'userdata.img'},pci-address=00:02.0",
             "--host-guid", self.host_guid,
             "--vsock", "cid=3",
@@ -426,14 +440,15 @@ class WhpGuestSession:
         if self._stderr_f:
             self._stderr_f.close()
         # Wait briefly for Windows block-worker handles on os.img / userdata.img to release.
-        os_img = self.disk_dir / "os.img"
-        if os_img.is_file():
-            for _ in range(40):
-                try:
-                    with os_img.open("r+b"):
-                        break
-                except OSError:
-                    time.sleep(0.15)
+        for disk_name in ("userdata.img", "os.img"):
+            disk_file = self.disk_dir / disk_name
+            if disk_file.is_file():
+                for _ in range(40):
+                    try:
+                        with disk_file.open("r+b"):
+                            break
+                    except OSError:
+                        time.sleep(0.15)
         return rc
 
 
@@ -463,10 +478,11 @@ def main() -> int:
     if not args.skip_sha_verify:
         verify_sha256sums(image_dir)
 
-    # Work on sparse disk copies so golden packaged images stay immutable & SHA-256 clean.
+    # Work on sparse userdata copy; when os_readonly=1, os.img stays 100% read-only in image_dir!
     work_disk_dir = log_dir / "work-disks"
     work_disk_dir.mkdir(parents=True, exist_ok=True)
-    for disk_name in ("os.img", "userdata.img"):
+    disks_to_copy = ("userdata.img",) if is_image_os_readonly(image_dir) else ("os.img", "userdata.img")
+    for disk_name in disks_to_copy:
         src_disk = image_dir / disk_name
         dst_disk = work_disk_dir / disk_name
         if dst_disk.exists():

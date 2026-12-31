@@ -1253,6 +1253,52 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-g3b.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-g4.ps1 `
   -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\g4" `
   -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\g4"
+
+# G5（基于最新 user 发行态只读 os.img）D1/E1 发行回归与 MSIX 打包/签名/侧载/原地升级保数据/卸载零残留全流程验收
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-d1.ps1 `
+  -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\d1" `
+  -ReplacementImageDir "$env:LOCALAPPDATA\WsaWhp\images\d1-release" `
+  -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\g5-d1-release"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-e1.ps1 `
+  -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\d1" `
+  -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\g5-e1-release" `
+  -NoConsole
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-g5.ps1
+```
+
+### 15.5 本地/侧载 MSIX 打包、签名、安装、原地升级与卸载（G5，100% 只读 `os.img`）
+
+1. **[WSL]** 按第 4.10 节构建并审计 `aosp_whp_x86_64-cp4a-user`（`audit-whp-release.sh` 8/8 PASS），由 `tools/package-whp-aosp.sh` 导出 `os_readonly=1` 的纯发行镜像包至 `%LOCALAPPDATA%\WsaWhp\images\d1-release`（0 ADB、0 测试 APK；`os.img` 仅含 8 个只读 EROFS 分区，`metadata`/`misc`/`frp` 并入独立稀疏 `userdata.img`）。
+2. **[Windows 管理员，仅首次信任本地签名公钥]** 生成仓库外自签名证书（`%LOCALAPPDATA%\WsaWhp\certs\`，严禁落盘于 Git 仓库）并将公钥 `.cer` 导入本机 `LocalMachine\TrustedPeople`：
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\msix\new-wsa-dev-cert.ps1 -TrustLocalMachine
+```
+
+3. **[Windows 普通用户 Medium Integrity]** 打包并签名 MSIX 安装包、侧载安装（或新版本原地覆盖升级并保留 `%LOCALAPPDATA%\Packages\<PFN>\LocalState\disks\userdata.img`），使用完可干净卸载：
+
+```powershell
+# 打包并 Authenticode SHA-256 签名（输出至 %LOCALAPPDATA%\WsaWhp\msix\WsaWhp_<Version>_x64.msix）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\msix\build-wsa-msix.ps1 `
+  -Version 1.10.0.0 `
+  -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\d1-release"
+
+# 普通用户权限侧载安装或原地升级（自动停机并无损保留 LocalState 用户数据与开始菜单稳定别名快捷方式）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\msix\install-wsa-msix.ps1 `
+  -MsixPath "$env:LOCALAPPDATA\WsaWhp\msix\WsaWhp_1.10.0.0_x64.msix"
+
+# 安装后可直接通过开始菜单 “WSA Android Subsystem” 或任意终端 AppExecutionAlias 操作（0 ADB）：
+wsa-ctl.exe preflight
+wsa-ctl.exe launcher
+wsa-ctl.exe launch com.android.settings --wait-frame
+wsa-ctl.exe install-apk "C:\path\to\app.apk"
+
+# 模拟 WHP 未开启引导界面（无需改动宿主 Hyper-V 配置）：
+wsa-ctl.exe preflight --simulate-whp-missing
+wsa-window-host.exe --simulate-whp-missing
+
+# 彻底卸载并清理 LocalState 与开始菜单快捷方式：
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\msix\uninstall-wsa-msix.ps1
 ```
 
 日常启动常驻守护进程与操作剪贴板/共享目录/原生音频（0 ADB）：

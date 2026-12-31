@@ -13,6 +13,12 @@ struct CliOptions
     std::wstring daemonPipePath;
     std::wstring uiPipePath;
     bool launcherMode = false;
+    bool packagedEntryMode = false;
+    bool simulateWhpMissing = false;
+    std::filesystem::path whpGuideScreenshotPath;
+    uint32_t autoCloseMs = 0;
+    std::filesystem::path activateApkPath;
+    std::string activateToastUri;
     std::filesystem::path apkPath;
     std::filesystem::path screenshotPath;
     std::filesystem::path secondScreenshotPath;

@@ -17,6 +17,8 @@
 #include "../core/DaemonRpc.h"
 #include "../core/DisplayControl.h"
 #include "../core/GeometryTxEngine.h"
+#include "../core/PackagePaths.h"
+#include "../core/WhpPreflight.h"
 #include "../core/ZeroCopyCore.h"
 
 struct QueuedControlAction
@@ -158,6 +160,8 @@ private:
     winrt::Windows::Data::Json::JsonObject HandleDaemonFocusWindow(
         const winrt::Windows::Data::Json::JsonObject& req);
     void OpenLauncherWindow();
+    void StartPackagedEntryMode();
+    void OpenWhpSetupGuideWindow(const wsa::whp::PreflightResult& preflight);
     void UpdateLauncherModeUi(std::string mode, std::wstring statusNote = L"");
     void SyncLauncherModeFromDaemonAsync();
     void CheckExitIfDaemonIdle();

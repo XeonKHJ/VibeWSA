@@ -63,6 +63,9 @@ public:
     std::wstring ProxyVsockPipe() const;
     std::wstring ConsolePipe() const { return m_consolePipe; }
     const VmConfig& Config() const noexcept { return m_config; }
+    std::filesystem::path ActiveOsImgPath() const;
+    std::filesystem::path ActiveUserdataImgPath() const;
+    bool IsOsMountedReadOnly() const noexcept { return m_osReadOnly.load(std::memory_order_acquire); }
 
     std::vector<DWORD> ListCrosvmTreePids() const;
     RamSnapshot QueryCrosvmRam() const;
@@ -81,6 +84,10 @@ private:
     mutable std::mutex m_mutex;
     HANDLE m_job = nullptr;
     HANDLE m_proc = nullptr;
+    std::filesystem::path m_activeOsImg;
+    std::filesystem::path m_activeUserdataImg;
+    std::atomic<bool> m_osReadOnly{false};
+    bool m_isReleaseUserBuild = false;
     std::atomic<uint32_t> m_crosvmPid{0};
     std::atomic<bool> m_running{false};
 

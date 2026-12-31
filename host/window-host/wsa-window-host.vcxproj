@@ -63,7 +63,7 @@
     <Link>
       <SubSystem>Console</SubSystem>
       <EntryPointSymbol>wmainCRTStartup</EntryPointSymbol>
-      <AdditionalDependencies>d3d11.lib;dxgi.lib;dwmapi.lib;psapi.lib;bcrypt.lib;ole32.lib;oleaut32.lib;windowscodecs.lib;shcore.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>d3d11.lib;dxgi.lib;dwmapi.lib;psapi.lib;bcrypt.lib;ole32.lib;oleaut32.lib;windowscodecs.lib;shcore.lib;shell32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
@@ -104,6 +104,12 @@
     <ClCompile Include="..\core\DaemonRpc.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
+    <ClCompile Include="..\core\PackagePaths.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\core\WhpPreflight.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="..\core\ZeroCopyCore.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
@@ -118,6 +124,8 @@
     <ClInclude Include="..\core\BridgeProtocol.h" />
     <ClInclude Include="..\core\DisplayControl.h" />
     <ClInclude Include="..\core\GeometryTxEngine.h" />
+    <ClInclude Include="..\core\PackagePaths.h" />
+    <ClInclude Include="..\core\WhpPreflight.h" />
     <ClInclude Include="..\core\ZeroCopyCore.h" />
     <ClInclude Include="..\tests\AcceptanceSuite.h" />
   </ItemGroup>

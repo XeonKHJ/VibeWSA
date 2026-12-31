@@ -37,6 +37,39 @@ JsonObject MakeUiErr(const std::string& msg)
     obj.SetNamedValue(L"error", JsonValue::CreateStringValue(winrt::to_hstring(msg)));
     return obj;
 }
+
+void ResizeWindowClientDips(Window const& win, int dipsW, int dipsH) noexcept
+{
+    auto appWin = win.AppWindow();
+    if (!appWin)
+    {
+        return;
+    }
+    HWND hwnd = nullptr;
+    if (auto native = win.try_as<::IWindowNative>())
+    {
+        native->get_WindowHandle(&hwnd);
+    }
+    const UINT dpi = (hwnd && ::GetDpiForWindow(hwnd) > 0) ? ::GetDpiForWindow(hwnd) : 96u;
+    const double scale = static_cast<double>(dpi) / 96.0;
+    int pxW = std::max(320, static_cast<int>(std::lround(dipsW * scale)));
+    int pxH = std::max(180, static_cast<int>(std::lround(dipsH * scale)));
+
+    if (hwnd)
+    {
+        const HMONITOR mon = ::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (mon && ::GetMonitorInfoW(mon, &mi))
+        {
+            const int maxW = std::max(400, static_cast<int>((mi.rcWork.right - mi.rcWork.left) * 0.92));
+            const int maxH = std::max(300, static_cast<int>((mi.rcWork.bottom - mi.rcWork.top) * 0.88));
+            pxW = std::min(pxW, maxW);
+            pxH = std::min(pxH, maxH);
+        }
+    }
+    appWin.ResizeClient(SizeInt32{pxW, pxH});
+}
 }  // namespace
 
 WindowHostApp::WindowHostApp(CliOptions options, std::atomic<int>* exitCodeOut)
@@ -69,6 +102,13 @@ void WindowHostApp::OnLaunched(LaunchActivatedEventArgs const&)
                   << " hr=0x" << std::hex << static_cast<uint32_t>(e.Exception().value)
                   << std::dec << '\n';
     });
+
+    if (m_options.packagedEntryMode)
+    {
+        m_uiDispatcher = DispatcherQueue::GetForCurrentThread();
+        StartPackagedEntryMode();
+        return;
+    }
 
     m_hub = std::make_unique<ZeroCopyHub>(m_options.zeroCopyPipePath);
     m_hub->Start();
@@ -799,7 +839,7 @@ void WindowHostApp::OpenLauncherWindow()
 
     auto win = Window();
     win.Title(L"WSA Android App Launcher (WHP Zero-Copy)");
-    win.AppWindow().Resize(SizeInt32{560, 700});
+    ResizeWindowClientDips(win, 620, 720);
 
     Grid root;
     root.Background(SolidColorBrush(Windows::UI::ColorHelper::FromArgb(255, 24, 24, 24)));
@@ -1250,6 +1290,552 @@ void WindowHostApp::OpenLauncherWindow()
     m_launcherOpen.store(true, std::memory_order_release);
     win.Activate();
     populateApps();
+}
+
+namespace
+{
+bool SaveBgraPixelsToPng(
+    const std::filesystem::path& outPath, uint32_t width, uint32_t height, const uint8_t* bgra)
+{
+    if (width == 0 || height == 0 || !bgra)
+    {
+        return false;
+    }
+    std::error_code ec;
+    if (outPath.has_parent_path())
+    {
+        std::filesystem::create_directories(outPath.parent_path(), ec);
+    }
+    winrt::com_ptr<IWICImagingFactory> factory;
+    if (FAILED(::CoCreateInstance(
+            CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(factory.put()))))
+    {
+        return false;
+    }
+    winrt::com_ptr<IWICStream> stream;
+    if (FAILED(factory->CreateStream(stream.put()))
+        || FAILED(stream->InitializeFromFilename(outPath.c_str(), GENERIC_WRITE)))
+    {
+        return false;
+    }
+    winrt::com_ptr<IWICBitmapEncoder> encoder;
+    if (FAILED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, encoder.put()))
+        || FAILED(encoder->Initialize(stream.get(), WICBitmapEncoderNoCache)))
+    {
+        return false;
+    }
+    winrt::com_ptr<IWICBitmapFrameEncode> frame;
+    if (FAILED(encoder->CreateNewFrame(frame.put(), nullptr)) || FAILED(frame->Initialize(nullptr)))
+    {
+        return false;
+    }
+    if (FAILED(frame->SetSize(width, height)))
+    {
+        return false;
+    }
+    WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
+    if (FAILED(frame->SetPixelFormat(&fmt)))
+    {
+        return false;
+    }
+    const UINT stride = width * 4u;
+    const UINT total = stride * height;
+    if (FAILED(frame->WritePixels(height, stride, total, const_cast<BYTE*>(bgra)))
+        || FAILED(frame->Commit()) || FAILED(encoder->Commit()))
+    {
+        return false;
+    }
+    return true;
+}
+
+bool CopyUnicodeTextToClipboard(const std::wstring& text) noexcept
+{
+    if (!::OpenClipboard(nullptr))
+    {
+        return false;
+    }
+    ::EmptyClipboard();
+    const size_t cb = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL hMem = ::GlobalAlloc(GMEM_MOVEABLE, cb);
+    if (!hMem)
+    {
+        ::CloseClipboard();
+        return false;
+    }
+    void* ptr = ::GlobalLock(hMem);
+    if (ptr)
+    {
+        std::memcpy(ptr, text.c_str(), cb);
+        ::GlobalUnlock(hMem);
+    }
+    const HANDLE hSet = ::SetClipboardData(CF_UNICODETEXT, hMem);
+    if (!hSet)
+    {
+        ::GlobalFree(hMem);
+    }
+    ::CloseClipboard();
+    return hSet != nullptr;
+}
+
+winrt::fire_and_forget CaptureXamlElementPngAsync(
+    Microsoft::UI::Xaml::UIElement element,
+    std::filesystem::path shotPath,
+    std::shared_ptr<std::promise<void>> done)
+{
+    try
+    {
+        Microsoft::UI::Xaml::Media::Imaging::RenderTargetBitmap rtb;
+        co_await rtb.RenderAsync(element);
+        const auto pixBuf = co_await rtb.GetPixelsAsync();
+        const uint32_t w = static_cast<uint32_t>(rtb.PixelWidth());
+        const uint32_t h = static_cast<uint32_t>(rtb.PixelHeight());
+        if (SaveBgraPixelsToPng(shotPath, w, h, pixBuf.data()))
+        {
+            std::cout << "whp_guide_screenshot_saved=" << shotPath.string() << " size=" << w << "x"
+                      << h << '\n';
+            std::cout.flush();
+        }
+        else
+        {
+            std::cerr << "whp_guide_screenshot_save_failed w=" << w << " h=" << h << '\n';
+        }
+    }
+    catch (const winrt::hresult_error& e)
+    {
+        std::cerr << "whp_guide_screenshot_error hr=0x" << std::hex
+                  << static_cast<uint32_t>(e.code()) << '\n';
+    }
+    catch (...)
+    {
+    }
+    done->set_value();
+}
+}  // namespace
+
+void WindowHostApp::OpenWhpSetupGuideWindow(const wsa::whp::PreflightResult& preflight)
+{
+    using namespace Microsoft::UI::Xaml;
+    using namespace Microsoft::UI::Xaml::Controls;
+    using namespace Microsoft::UI::Xaml::Media;
+    using namespace Microsoft::UI::Xaml::Media::Imaging;
+
+    Window win;
+    win.Title(L"WSA — 需要开启 Windows 虚拟机监控程序平台 (WHP)");
+    ResizeWindowClientDips(win, 760, 470);
+
+    Border root;
+    root.RequestedTheme(ElementTheme::Dark);
+    root.Background(SolidColorBrush(Windows::UI::ColorHelper::FromArgb(255, 17, 24, 39)));
+    root.Padding(Thickness{28, 24, 28, 24});
+
+    StackPanel stack;
+    stack.Spacing(14);
+
+    TextBlock heading;
+    heading.Text(L"未检测到 Windows 虚拟机监控程序平台 (HypervisorPlatform)");
+    heading.FontSize(22);
+    heading.FontWeight(Windows::UI::Text::FontWeight{600});
+    heading.Foreground(SolidColorBrush(Windows::UI::ColorHelper::FromArgb(255, 248, 113, 113)));
+    heading.TextWrapping(TextWrapping::Wrap);
+    stack.Children().Append(heading);
+
+    TextBlock desc;
+    desc.Text(
+        L"WSA 依赖 Windows 11 原生用户态虚拟化接口（WinHvPlatform.dll / Windows Hypervisor Platform）"
+        L"以普通用户权限运行 Android 17 子系统。当前系统尚未启用该组件或 BIOS/UEFI 虚拟化未开启。\n\n"
+        L"请按以下任一方式开启后重启电脑：");
+    desc.FontSize(14);
+    desc.Foreground(SolidColorBrush(Windows::UI::ColorHelper::FromArgb(255, 229, 231, 235)));
+    desc.TextWrapping(TextWrapping::Wrap);
+    stack.Children().Append(desc);
+
+    TextBlock step1;
+    step1.Text(
+        L"方式 1（图形界面）：点击下方“打开 Windows 可选功能”，勾选“Windows 虚拟机监控程序平台”"
+        L"（Windows Hypervisor Platform），点击确定并重启 Windows。");
+    step1.FontSize(13.5);
+    step1.Foreground(SolidColorBrush(Windows::UI::ColorHelper::FromArgb(255, 191, 219, 254)));
+    step1.TextWrapping(TextWrapping::Wrap);
+    stack.Children().Append(step1);
+
+    TextBlock step2;
+    step2.Text(L"方式 2（管理员 PowerShell 命令）：");
+    step2.FontSize(13.5);
+    step2.Foreground(SolidColorBrush(Windows::UI::ColorHelper::FromArgb(255, 191, 219, 254)));
+    stack.Children().Append(step2);
+
+    TextBox cmdBox;
+    cmdBox.IsReadOnly(true);
+    cmdBox.Text(winrt::hstring(preflight.enablePowerShellCommand));
+    cmdBox.FontFamily(FontFamily(L"Consolas"));
+    cmdBox.FontSize(13.5);
+    stack.Children().Append(cmdBox);
+
+    std::wostringstream diag;
+    diag << L"诊断详情: " << Widen(preflight.detail) << L" (hr=0x" << std::hex << preflight.hresult
+         << L")";
+    TextBlock statusText;
+    statusText.Text(diag.str());
+    statusText.FontSize(12.5);
+    statusText.Foreground(SolidColorBrush(Windows::UI::ColorHelper::FromArgb(255, 156, 163, 175)));
+    statusText.TextWrapping(TextWrapping::Wrap);
+    stack.Children().Append(statusText);
+
+    StackPanel btnRow;
+    btnRow.Orientation(Orientation::Horizontal);
+    btnRow.Spacing(12);
+    btnRow.Margin(Thickness{0, 8, 0, 0});
+
+    Button openFeatBtn;
+    openFeatBtn.Content(box_value(L"打开 Windows 可选功能 (OptionalFeatures.exe)"));
+    openFeatBtn.Padding(Thickness{16, 9, 16, 9});
+    openFeatBtn.Click([statusText](IInspectable const&, RoutedEventArgs const&) {
+        if (wsa::whp::OpenWindowsOptionalFeaturesDialog())
+        {
+            statusText.Text(
+                L"已打开 Windows 可选功能窗口：请勾选“Windows 虚拟机监控程序平台”，确定后重启电脑。");
+        }
+        else
+        {
+            statusText.Text(L"未能自动拉起 OptionalFeatures.exe，请手动在开始菜单搜索“启用或关闭 Windows 功能”。");
+        }
+    });
+    btnRow.Children().Append(openFeatBtn);
+
+    const std::wstring psCmd = preflight.enablePowerShellCommand;
+    Button copyCmdBtn;
+    copyCmdBtn.Content(box_value(L"复制开启命令"));
+    copyCmdBtn.Padding(Thickness{16, 9, 16, 9});
+    copyCmdBtn.Click([statusText, psCmd](IInspectable const&, RoutedEventArgs const&) {
+        if (CopyUnicodeTextToClipboard(psCmd))
+        {
+            statusText.Text(L"已复制 PowerShell 命令到剪贴板，请在管理员 PowerShell 中粘贴执行并重启。");
+        }
+    });
+    btnRow.Children().Append(copyCmdBtn);
+
+    Button exitBtn;
+    exitBtn.Content(box_value(L"退出"));
+    exitBtn.Padding(Thickness{18, 9, 18, 9});
+    exitBtn.Click([win](IInspectable const&, RoutedEventArgs const&) mutable { win.Close(); });
+    btnRow.Children().Append(exitBtn);
+
+    stack.Children().Append(btnRow);
+    ScrollViewer scroller;
+    scroller.VerticalScrollBarVisibility(ScrollBarVisibility::Auto);
+    scroller.HorizontalScrollBarVisibility(ScrollBarVisibility::Disabled);
+    scroller.Content(stack);
+    root.Child(scroller);
+    win.Content(root);
+
+    const int guideExitCode = m_options.whpGuideScreenshotPath.empty() ? 3 : 0;
+    if (m_exitCodeOut)
+    {
+        m_exitCodeOut->store(guideExitCode, std::memory_order_release);
+    }
+
+    win.Closed([this, guideExitCode](IInspectable const&, WindowEventArgs const&) {
+        if (m_exitCodeOut)
+        {
+            m_exitCodeOut->store(guideExitCode, std::memory_order_release);
+        }
+        std::cout << "whp_preflight_guide_closed exit_code=" << guideExitCode << '\n';
+        std::cout.flush();
+        Application::Current().Exit();
+    });
+
+    m_launcherWindow = win;
+    win.Activate();
+    std::cout << "whp_preflight_guide_shown hypervisor_present=false simulated="
+              << (preflight.simulatedMissing ? "true" : "false") << '\n';
+
+    if (!m_options.whpGuideScreenshotPath.empty() || m_options.autoCloseMs > 0)
+    {
+        const auto shotPath = m_options.whpGuideScreenshotPath;
+        const uint32_t closeMs = m_options.autoCloseMs;
+        std::thread([this, root, win, shotPath, closeMs]() mutable {
+            std::this_thread::sleep_for(std::chrono::milliseconds(700));
+            if (!shotPath.empty() && m_uiDispatcher)
+            {
+                auto done = std::make_shared<std::promise<void>>();
+                auto fut = done->get_future();
+                if (m_uiDispatcher.TryEnqueue([root, shotPath, done]() {
+                        CaptureXamlElementPngAsync(root, shotPath, done);
+                    }))
+                {
+                    fut.wait_for(std::chrono::seconds(10));
+                }
+            }
+            if (closeMs > 0)
+            {
+                if (closeMs > 700)
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(closeMs - 700));
+                }
+                if (m_uiDispatcher)
+                {
+                    m_uiDispatcher.TryEnqueue([win]() mutable {
+                        try
+                        {
+                            win.Close();
+                        }
+                        catch (...)
+                        {
+                        }
+                    });
+                }
+            }
+        }).detach();
+    }
+}
+
+void WindowHostApp::StartPackagedEntryMode()
+{
+    using namespace Microsoft::UI::Xaml;
+    using namespace Microsoft::UI::Xaml::Controls;
+    using namespace Microsoft::UI::Xaml::Media;
+
+    // Inspect packaged WinRT activation event args (.apk FileTypeAssociation or wsa-toast: Protocol)
+    if (m_options.activateApkPath.empty() && m_options.activateToastUri.empty()
+        && wsa::pkg::IsRunningPackaged())
+    {
+        try
+        {
+            const auto actArgs = Windows::ApplicationModel::AppInstance::GetActivatedEventArgs();
+            if (actArgs)
+            {
+                const auto kind = actArgs.Kind();
+                if (kind == Windows::ApplicationModel::Activation::ActivationKind::File)
+                {
+                    if (auto fileArgs =
+                            actArgs.try_as<Windows::ApplicationModel::Activation::IFileActivatedEventArgs>())
+                    {
+                        const auto files = fileArgs.Files();
+                        if (files && files.Size() > 0)
+                        {
+                            if (auto sf = files.GetAt(0).try_as<Windows::Storage::IStorageItem>())
+                            {
+                                m_options.activateApkPath = std::filesystem::path(sf.Path().c_str());
+                            }
+                        }
+                    }
+                }
+                else if (kind == Windows::ApplicationModel::Activation::ActivationKind::Protocol)
+                {
+                    if (auto protoArgs = actArgs.try_as<
+                                         Windows::ApplicationModel::Activation::IProtocolActivatedEventArgs>())
+                    {
+                        if (auto uri = protoArgs.Uri())
+                        {
+                            m_options.activateToastUri = ToUtf8(uri.RawUri().c_str());
+                        }
+                    }
+                }
+            }
+        }
+        catch (...)
+        {
+        }
+    }
+
+    const auto preflight = wsa::whp::CheckHypervisorPlatform(m_options.simulateWhpMissing);
+    if (!preflight.hypervisorPresent)
+    {
+        OpenWhpSetupGuideWindow(preflight);
+        return;
+    }
+
+    // WHP is enabled: show responsive bootstrapper window while ensuring wsa-daemon is ready,
+    // then dispatch launcher / install-apk / toast-activate cleanly via sibling wsa-ctl.exe!
+    Window bootWin;
+    bootWin.Title(L"WSA Android Subsystem");
+    ResizeWindowClientDips(bootWin, 520, 210);
+
+    Border root;
+    root.RequestedTheme(ElementTheme::Dark);
+    root.Background(SolidColorBrush(Windows::UI::ColorHelper::FromArgb(255, 17, 24, 39)));
+    root.Padding(Thickness{24, 24, 24, 24});
+
+    StackPanel stack;
+    stack.Spacing(14);
+    stack.VerticalAlignment(VerticalAlignment::Center);
+
+    StackPanel row;
+    row.Orientation(Orientation::Horizontal);
+    row.Spacing(14);
+    ProgressRing ring;
+    ring.IsActive(true);
+    ring.Width(28);
+    ring.Height(28);
+    row.Children().Append(ring);
+
+    TextBlock titleText;
+    if (!m_options.activateApkPath.empty())
+    {
+        titleText.Text(L"正在启动 WSA 并安装 APK: " + m_options.activateApkPath.filename().wstring());
+    }
+    else if (!m_options.activateToastUri.empty())
+    {
+        titleText.Text(L"正在打开 Android 通知对应应用窗口...");
+    }
+    else
+    {
+        titleText.Text(L"正在启动 WSA Android 子系统...");
+    }
+    titleText.FontSize(16);
+    titleText.FontWeight(Windows::UI::Text::FontWeight{600});
+    titleText.Foreground(SolidColorBrush(Windows::UI::ColorHelper::FromArgb(255, 243, 244, 246)));
+    titleText.VerticalAlignment(VerticalAlignment::Center);
+    titleText.TextWrapping(TextWrapping::Wrap);
+    row.Children().Append(titleText);
+    stack.Children().Append(row);
+
+    TextBlock detailText;
+    detailText.Text(L"首次冷启动 Android 17 虚拟机约需 15–25 秒，常驻后二次打开应用仅需 < 1 秒。");
+    detailText.FontSize(12.5);
+    detailText.Foreground(SolidColorBrush(Windows::UI::ColorHelper::FromArgb(255, 156, 163, 175)));
+    detailText.TextWrapping(TextWrapping::Wrap);
+    stack.Children().Append(detailText);
+
+    root.Child(stack);
+    bootWin.Content(root);
+    bootWin.Closed([this](IInspectable const&, WindowEventArgs const&) {
+        Application::Current().Exit();
+    });
+    m_launcherWindow = bootWin;
+    bootWin.Activate();
+
+    const auto apkPath = m_options.activateApkPath;
+    const auto toastUri = m_options.activateToastUri;
+    std::thread([this, bootWin, ring, titleText, detailText, apkPath, toastUri]() mutable {
+        std::filesystem::path ctlExe;
+        if (wsa::pkg::IsRunningPackaged())
+        {
+            const auto inst = wsa::pkg::PackagedInstalledLocation();
+            if (!inst.empty() && std::filesystem::is_regular_file(inst / L"wsa-ctl.exe"))
+            {
+                ctlExe = inst / L"wsa-ctl.exe";
+            }
+        }
+        if (ctlExe.empty())
+        {
+            wchar_t selfBuf[MAX_PATH * 2]{};
+            ::GetModuleFileNameW(nullptr, selfBuf, static_cast<DWORD>(std::size(selfBuf)));
+            const auto selfDir = std::filesystem::path(selfBuf).parent_path();
+            const std::array<std::filesystem::path, 2> cands = {
+                selfDir / L"wsa-ctl.exe",
+                selfDir / L".." / L".." / L".." / L".." / L"ctl" / L"bin" / L"Release" / L"x64"
+                    / L"wsa-ctl.exe",
+            };
+            for (const auto& c : cands)
+            {
+                if (std::filesystem::is_regular_file(c))
+                {
+                    ctlExe = c;
+                    break;
+                }
+            }
+        }
+
+        auto quoteWinArg = [](std::wstring_view s) -> std::wstring {
+            std::wstring out = L"\"";
+            size_t bsCount = 0;
+            for (wchar_t ch : s)
+            {
+                if (ch == L'\\')
+                {
+                    ++bsCount;
+                }
+                else if (ch == L'"')
+                {
+                    out.append(bsCount * 2 + 1, L'\\');
+                    out.push_back(L'"');
+                    bsCount = 0;
+                }
+                else
+                {
+                    out.append(bsCount, L'\\');
+                    bsCount = 0;
+                    out.push_back(ch);
+                }
+            }
+            out.append(bsCount * 2, L'\\');
+            out.push_back(L'"');
+            return out;
+        };
+
+        std::wstring cmdLine = quoteWinArg(ctlExe.wstring()) + L" ";
+        if (!apkPath.empty())
+        {
+            cmdLine += L"install-apk " + quoteWinArg(apkPath.wstring());
+        }
+        else if (!toastUri.empty())
+        {
+            cmdLine += L"toast-activate " + quoteWinArg(Widen(toastUri));
+        }
+        else
+        {
+            cmdLine += L"launcher";
+        }
+
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        DWORD exitCode = 1;
+        if (!ctlExe.empty()
+            && ::CreateProcessW(
+                ctlExe.c_str(),
+                cmdLine.data(),
+                nullptr,
+                nullptr,
+                FALSE,
+                CREATE_NO_WINDOW,
+                nullptr,
+                ctlExe.parent_path().c_str(),
+                &si,
+                &pi))
+        {
+            ::WaitForSingleObject(pi.hProcess, 240000);
+            ::GetExitCodeProcess(pi.hProcess, &exitCode);
+            ::CloseHandle(pi.hThread);
+            ::CloseHandle(pi.hProcess);
+        }
+
+        if (exitCode == 0)
+        {
+            if (m_exitCodeOut)
+            {
+                m_exitCodeOut->store(0, std::memory_order_release);
+            }
+            if (m_uiDispatcher)
+            {
+                m_uiDispatcher.TryEnqueue([bootWin]() mutable {
+                    try
+                    {
+                        bootWin.Close();
+                    }
+                    catch (...)
+                    {
+                    }
+                });
+            }
+        }
+        else
+        {
+            if (m_exitCodeOut)
+            {
+                m_exitCodeOut->store(static_cast<int>(exitCode), std::memory_order_release);
+            }
+            if (m_uiDispatcher)
+            {
+                m_uiDispatcher.TryEnqueue([ring, titleText, detailText, exitCode]() mutable {
+                    ring.IsActive(false);
+                    titleText.Text(L"WSA 启动失败 (rc=" + std::to_wstring(exitCode) + L")");
+                    detailText.Text(L"请检查 LocalState\\logs\\ 目录中的守护进程日志。");
+                });
+            }
+        }
+    }).detach();
 }
 
 void WindowHostApp::CheckExitIfDaemonIdle()

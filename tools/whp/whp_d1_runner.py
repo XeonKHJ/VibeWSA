@@ -13,7 +13,7 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from whp_b2_runner import WhpGuestSession, get_lan_gateway_url, verify_sha256sums  # noqa: E402
+from whp_b2_runner import WhpGuestSession, get_lan_gateway_url, is_image_os_readonly, verify_sha256sums  # noqa: E402
 from whp_c1_runner import prepare_sparse_disks  # noqa: E402
 from whp_c2_runner import parse_kv_line, verify_medium_integrity_and_no_adb  # noqa: E402
 
@@ -229,9 +229,13 @@ def main() -> int:
         raise SystemExit(f"D1 requires build_type=user, got {manifest.get('build_type')}")
     if (image_dir / "host-tools" / "adb.exe").exists():
         raise SystemExit("D1 release package unexpectedly contains host-tools/adb.exe!")
+    os_readonly = manifest.get("os_readonly") == "1"
     meta_offset = int(manifest.get("metadata_offset_bytes", "0"))
-    if meta_offset <= 0:
+    udata_meta_offset = int(manifest.get("userdata_metadata_offset_bytes", "0"))
+    if not os_readonly and meta_offset <= 0:
         raise SystemExit(f"Missing valid metadata_offset_bytes in manifest.txt: {manifest}")
+    if os_readonly and udata_meta_offset <= 0:
+        raise SystemExit(f"Missing valid userdata_metadata_offset_bytes in os_readonly=1 manifest.txt: {manifest}")
 
     network_url = args.network_url.strip() or get_lan_gateway_url()
     apk_dir = image_dir / "apks"
@@ -333,22 +337,40 @@ def main() -> int:
             boot1.clean_shutdown(timeout=15.0)
             raise
 
-        # --- OS-only partition replacement (partitions 1..8 replaced; metadata/misc/frp & userdata preserved!) ---
+        # --- OS-only image upgrade (100% read-only os.img switched directly to replacement_image_dir while
+        #     preserving userdata.img [userdata + metadata/misc/frp], or legacy partition 1..8 splice) ---
         time.sleep(2.0)
         if replacement_image_dir != image_dir and not args.skip_sha_verify:
             verify_sha256sums(replacement_image_dir)
         if (replacement_image_dir / "host-tools" / "adb.exe").exists():
             raise RuntimeError("Replacement release package unexpectedly contains host-tools/adb.exe!")
-        meta_before, meta_after = replace_os_partitions_preserving_metadata(
-            work_disk_dir / "os.img", replacement_image_dir / "os.img", meta_offset
-        )
-        results["replacement_image_dir"] = str(replacement_image_dir)
-        results["metadata_sha256_preserved"] = f"{meta_before[:16]}=={meta_after[:16]}"
-        print(f"[D1] OS-only partition replacement OK from {replacement_image_dir.name}; metadata SHA-256 preserved ({meta_before[:16]}...)", flush=True)
+
+        boot2_image_dir = image_dir
+        if os_readonly:
+            verify_sha256sums(image_dir)  # Proves boot1 read-only os.img in image_dir was not modified by 1 bit!
+            boot2_image_dir = replacement_image_dir
+            results["os_readonly_mounted"] = "True"
+            results["replacement_image_dir"] = str(replacement_image_dir)
+            print(
+                f"[D1] Read-only os.img verified byte-identical after Boot 1; switching Boot 2 directly to "
+                f"read-only {replacement_image_dir / 'os.img'} while preserving userdata.img!",
+                flush=True,
+            )
+        else:
+            meta_before, meta_after = replace_os_partitions_preserving_metadata(
+                work_disk_dir / "os.img", replacement_image_dir / "os.img", meta_offset
+            )
+            results["replacement_image_dir"] = str(replacement_image_dir)
+            results["metadata_sha256_preserved"] = f"{meta_before[:16]}=={meta_after[:16]}"
+            print(
+                f"[D1] OS-only partition replacement OK from {replacement_image_dir.name}; "
+                f"metadata SHA-256 preserved ({meta_before[:16]}...)",
+                flush=True,
+            )
 
         # --- BOOT 2: Dex(--skip-install -> GREEN run=2 persisted!) + C3 dual-window on user build! ---
         boot2 = WhpGuestSession(
-            runtime_dir, image_dir, log_dir / "boot2", "D1-BOOT2",
+            runtime_dir, boot2_image_dir, log_dir / "boot2", "D1-BOOT2",
             disk_dir=work_disk_dir, enable_zerocopy=True, cpus=4, mem_mb=4096, no_console=True,
         )
         try:

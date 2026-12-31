@@ -46,7 +46,7 @@ if (-not $AlreadyMedium) {
         if ($ReplacementImageDir) { $psArgs += @("-ReplacementImageDir", $ReplacementImageDir) }
         if ($NetworkUrl) { $psArgs += @("-NetworkUrl", $NetworkUrl) }
         if ($SkipShaVerify) { $psArgs += "-SkipShaVerify" }
-        & python $RunAsMedium @psArgs
+        & python $RunAsMedium --timeout 600 @psArgs
         exit $LASTEXITCODE
     }
 }

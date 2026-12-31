@@ -43,7 +43,7 @@ if (-not $AlreadyMedium) {
         )
         if ($SkipShaVerify) { $psArgs += "-SkipShaVerify" }
         if ($NoConsole) { $psArgs += "-NoConsole" }
-        & python $RunAsMedium @psArgs
+        & python $RunAsMedium --timeout 720 @psArgs
         exit $LASTEXITCODE
     }
 }

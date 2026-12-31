@@ -8,8 +8,8 @@ usage: OUTPUT_DIRECTORY=/mnt/c/Users/<you>/AppData/Local/WsaWhp/images/b2 packag
 Packages aosp_whp_x86_64 into direct-boot WHP artifacts for crosvm:
   - kernel         (stock AOSP 17 GKI x86_64 kernel)
   - initrd.img     (vendor_ramdisk + generic ramdisk + #BOOTCONFIG trailer)
-  - os.img         (raw GPT disk: system/product/system_ext/vendor/dlkms/odm + metadata/misc/frp)
-  - userdata.img   (independent raw GPT disk: encrypted userdata)
+  - os.img         (100% read-only raw GPT disk: system/product/system_ext/vendor/dlkms/odm)
+  - userdata.img   (writable sparse raw GPT disk: encrypted userdata + metadata/misc/frp)
   - kernel-cmdline.txt, manifest.txt, SHA256SUMS
   - apks/          (probe APKs when included)
   - host-tools/    (adb.exe only for non-user builds)
@@ -197,7 +197,9 @@ partition_start() {
   sgdisk --info="$2" "$1" | sed -n 's/First sector: \([0-9]*\).*/\1/p'
 }
 
-truncate -s 2800M "$work_dir/os.img"
+# 2. Build 100% read-only os.img (2640 MiB raw GPT: partitions 1..8 EROFS)
+#    + writable persistent userdata.img (4280 MiB sparse GPT: userdata + metadata/misc/frp)
+truncate -s 2640M "$work_dir/os.img"
 sgdisk --zap-all \
   --new=1:2048:+1400M --typecode=1:8300 --change-name=1:system \
   --new=2:0:+360M --typecode=2:8300 --change-name=2:product \
@@ -207,9 +209,6 @@ sgdisk --zap-all \
   --new=6:0:+32M --typecode=6:8300 --change-name=6:odm \
   --new=7:0:+32M --typecode=7:8300 --change-name=7:odm_dlkm \
   --new=8:0:+64M --typecode=8:8300 --change-name=8:system_dlkm \
-  --new=9:0:+64M --typecode=9:8300 --change-name=9:metadata \
-  --new=10:0:+8M --typecode=10:8300 --change-name=10:misc \
-  --new=11:0:+8M --typecode=11:8300 --change-name=11:frp \
   "$work_dir/os.img" >/dev/null
 
 partition_images=(
@@ -237,6 +236,12 @@ build_image_bin="$out_root/host/linux-x86/bin/build_image"
 
 cp -a -- "$shared_sys_inter/system" "$work_dir/sys_root"
 cp -a -- "$prod_inter/product" "$work_dir/prod_root"
+
+staged_sys_build_type="$(sed -n 's/^ro.build.type=//p' "$work_dir/sys_root/system/build.prop" | head -n 1)"
+[[ "$staged_sys_build_type" == "$build_type" ]] || {
+  echo "Stale aosp_shared_system_image intermediate: ro.build.type=$staged_sys_build_type != $build_type" >&2
+  exit 1
+}
 
 has_imported_binfmt_rc=0
 manifest_json_arg=""
@@ -391,16 +396,20 @@ done
 
 truncate -s 64M "$work_dir/metadata.img"
 mkfs.ext4 -q -F -L metadata "$work_dir/metadata.img"
-meta_sector="$(partition_start "$work_dir/os.img" 9)"
-dd if="$work_dir/metadata.img" of="$work_dir/os.img" bs=1M seek=$((meta_sector / 2048)) conv=notrunc,sparse status=none
 
-truncate -s 4200M "$work_dir/userdata.img"
+truncate -s 4280M "$work_dir/userdata.img"
 sgdisk --zap-all \
   --new=1:2048:+4096M --typecode=1:8300 --change-name=1:userdata \
+  --new=2:0:+64M --typecode=2:8300 --change-name=2:metadata \
+  --new=3:0:+8M --typecode=3:8300 --change-name=3:misc \
+  --new=4:0:+8M --typecode=4:8300 --change-name=4:frp \
   "$work_dir/userdata.img" >/dev/null
 udata_sector="$(partition_start "$work_dir/userdata.img" 1)"
 unsparse_image "$product_out/userdata.img" "$work_dir/userdata.raw"
 dd if="$work_dir/userdata.raw" of="$work_dir/userdata.img" bs=1M seek=$((udata_sector / 2048)) conv=notrunc,sparse status=none
+
+meta_sector="$(partition_start "$work_dir/userdata.img" 2)"
+dd if="$work_dir/metadata.img" of="$work_dir/userdata.img" bs=1M seek=$((meta_sector / 2048)) conv=notrunc,sparse status=none
 
 # Copy outputs cleanly; use Windows fsutil sparse if destination is under /mnt/c
 copy_sparse_to_output() {
@@ -460,6 +469,14 @@ if [[ "$include_test_apks" == 1 ]]; then
   [[ -x "$java_bin" ]] || java_bin="$(command -v java || true)"
   plat_pem="$aosp_root/build/make/target/product/security/platform.x509.pem"
   plat_pk8="$aosp_root/build/make/target/product/security/platform.pk8"
+  if [[ -n "${WSA_RELEASE_CERTIFICATE:-}" ]]; then
+    rel_cert="$WSA_RELEASE_CERTIFICATE"
+    [[ "$rel_cert" == /* ]] || rel_cert="$aosp_root/$rel_cert"
+    if [[ -f "${rel_cert}.x509.pem" && -f "${rel_cert}.pk8" ]]; then
+      plat_pem="${rel_cert}.x509.pem"
+      plat_pk8="${rel_cert}.pk8"
+    fi
+  fi
   bench_jni_dir="$aosp_root/vendor/wsa/wsa-tests/bench/jni"
   clang_dir="$(ls -d "$aosp_root"/prebuilts/clang/host/linux-x86/clang-r* 2>/dev/null | sort -V | tail -n 1 || true)"
   bionic_arm64_lib="$aosp_root/prebuilts/runtime/mainline/runtime/sdk/android/arm64/lib"
@@ -573,9 +590,9 @@ PY
   fi
 fi
 
-meta_offset_bytes=$((meta_sector * 512))
-frp_sector="$(partition_start "$work_dir/os.img" 11)"
-frp_end_bytes=$(( (frp_sector + 8 * 2048) * 512 ))
+udata_meta_offset_bytes=$((meta_sector * 512))
+udata_frp_sector="$(partition_start "$work_dir/userdata.img" 4)"
+udata_frp_end_bytes=$(( (udata_frp_sector + 8 * 2048) * 512 ))
 fingerprint="$(sed -n 's/^ro.system.build.fingerprint=//p' "$product_out/system/build.prop")"
 
 cat > "$output_dir/manifest.txt" <<EOF
@@ -583,6 +600,7 @@ product=aosp_whp_x86_64
 build_type=$build_type
 fingerprint=$fingerprint
 built_utc=$(date -u +%FT%TZ)
+os_readonly=1
 arm64_translation=$enable_arm64
 arm64_translator_sha256=$arm64_bundle_sha256
 kernel_sha256=$(sha256sum "$work_dir/initrd.img" >/dev/null && sha256sum "$product_out/kernel" | cut -d' ' -f1)
@@ -591,8 +609,9 @@ system_sha256=$(sha256sum "$work_dir/system.img.raw" | cut -d' ' -f1)
 vendor_sha256=$(sha256sum "$work_dir/vendor.img.raw" | cut -d' ' -f1)
 os_img_sha256=$(sha256sum "$work_dir/os.img" | cut -d' ' -f1)
 userdata_img_sha256=$(sha256sum "$work_dir/userdata.img" | cut -d' ' -f1)
-metadata_offset_bytes=$meta_offset_bytes
-persistent_tail_end_bytes=$frp_end_bytes
+metadata_offset_bytes=0
+userdata_metadata_offset_bytes=$udata_meta_offset_bytes
+userdata_persistent_end_bytes=$udata_frp_end_bytes
 EOF
 
 {

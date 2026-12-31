@@ -7,6 +7,7 @@
 #include "TrayIcon.h"
 #include "VmSupervisor.h"
 #include "../core/DaemonRpc.h"
+#include "../core/PackagePaths.h"
 #include "../core/TextUtil.h"
 
 #include <shellapi.h>
@@ -159,6 +160,16 @@ std::filesystem::path DefaultLocalAppDataSubdir(const wchar_t* rel)
 
 std::filesystem::path DefaultWindowHostExe()
 {
+    if (wsa::pkg::IsRunningPackaged())
+    {
+        // Inside MSIX, launch sibling wsa-window-host.exe inside InstalledLocation directly so it
+        // inherits full MSIX package identity without bouncing through AppExecutionAlias reparse.
+        const auto inst = wsa::pkg::PackagedInstalledLocation();
+        if (!inst.empty() && std::filesystem::is_regular_file(inst / L"wsa-window-host.exe"))
+        {
+            return inst / L"wsa-window-host.exe";
+        }
+    }
     wchar_t selfPath[MAX_PATH]{};
     ::GetModuleFileNameW(nullptr, selfPath, static_cast<DWORD>(std::size(selfPath)));
     const auto selfDir = std::filesystem::path(selfPath).parent_path();
@@ -181,9 +192,10 @@ std::filesystem::path DefaultWindowHostExe()
 DaemonOptions ParseArgs(int argc, wchar_t** argv)
 {
     DaemonOptions opt;
-    opt.runtimeDir = DefaultLocalAppDataSubdir(L"runtime");
-    opt.imageDir = DefaultLocalAppDataSubdir(L"images\\c2");
-    opt.logDir = DefaultLocalAppDataSubdir(L"logs\\daemon");
+    opt.runtimeDir = wsa::pkg::DefaultRuntimeDir();
+    opt.imageDir = wsa::pkg::DefaultImageDir();
+    opt.diskDir = wsa::pkg::DefaultDiskDir();
+    opt.logDir = wsa::pkg::DefaultLogDir();
     opt.sharedDir = SharedFolderSync::DefaultHostSharedDir();
     opt.windowHostExe = DefaultWindowHostExe();
 
@@ -360,7 +372,7 @@ int wmain(int argc, wchar_t** argv)
 
         const bool isDefaultDaemonPipe = (opt.daemonPipe == DaemonRpcClient::DefaultPipePath());
         const auto modeStateFile = isDefaultDaemonPipe
-            ? (DefaultLocalAppDataSubdir(L"") / L"window_mode.txt")
+            ? (wsa::pkg::DefaultStateDir() / L"window_mode.txt")
             : (opt.logDir / L"window_mode.txt");
         gateway.SetWindowModeConfig(opt.windowMode, modeStateFile, opt.explicitWindowMode);
         DesktopIntegration::Options deskOpt;
@@ -370,7 +382,7 @@ int wmain(int argc, wchar_t** argv)
         deskOpt.iconCacheDir = (!opt.iconCacheDir.empty())
             ? opt.iconCacheDir
             : (isDefaultDaemonPipe && opt.startMenuDir.empty()
-                   ? std::filesystem::path{}
+                   ? wsa::pkg::DefaultIconCacheDir()
                    : (opt.logDir / L"icons"));
         deskOpt.windowHostExePath = opt.windowHostExe;
         deskOpt.daemonPipePath = opt.daemonPipe;

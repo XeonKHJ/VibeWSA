@@ -9,9 +9,12 @@ host/**/obj/
 
 # Releasable or machine-specific binary artifacts
 *.apk
+*.appx
+*.cer
 *.deb
 *.img
 *.iso
+*.msix
 *.vhd
 *.vhdx
 *.jks

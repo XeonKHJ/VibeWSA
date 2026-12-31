@@ -15,12 +15,13 @@ import time
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from whp_b2_runner import WhpGuestSession, verify_sha256sums  # noqa: E402
+from whp_b2_runner import WhpGuestSession, is_image_os_readonly, verify_sha256sums  # noqa: E402
 
 
 def prepare_sparse_disks(image_dir: Path, work_disk_dir: Path) -> None:
     work_disk_dir.mkdir(parents=True, exist_ok=True)
-    for disk_name in ("os.img", "userdata.img"):
+    disks_to_copy = ("userdata.img",) if is_image_os_readonly(image_dir) else ("os.img", "userdata.img")
+    for disk_name in disks_to_copy:
         src_disk = image_dir / disk_name
         dst_disk = work_disk_dir / disk_name
         if dst_disk.exists():

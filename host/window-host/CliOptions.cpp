@@ -1,5 +1,6 @@
 #include "pch.h"
 #include "CliOptions.h"
+#include "../core/PackagePaths.h"
 #include "../core/TextUtil.h"
 
 namespace
@@ -75,6 +76,22 @@ CliOptions ParseCliOptions(int argc, wchar_t** argv)
         else if (option == L"--launcher")
         {
             result.launcherMode = true;
+        }
+        else if (option == L"--packaged-entry")
+        {
+            result.packagedEntryMode = true;
+        }
+        else if (option == L"--simulate-whp-missing")
+        {
+            result.simulateWhpMissing = true;
+        }
+        else if (option == L"--whp-guide-screenshot")
+        {
+            result.whpGuideScreenshotPath = ConsumeValue(index, argc, argv, option);
+        }
+        else if (option == L"--auto-close-ms")
+        {
+            result.autoCloseMs = ParseUInt(option, ConsumeValue(index, argc, argv, option), 50);
         }
         else if (option == L"--apk")
         {
@@ -218,9 +235,47 @@ CliOptions ParseCliOptions(int argc, wchar_t** argv)
             PrintUsage();
             throw std::runtime_error("help");
         }
+        else if (option == L"-ToastActivated" || option == L"-Embedding"
+                 || option.rfind(L"-ServerName:", 0) == 0
+                 || option.rfind(L"/ServerName:", 0) == 0)
+        {
+            result.packagedEntryMode = true;
+        }
+        else if (!option.empty() && option[0] != L'-')
+        {
+            // Support direct file (.apk) or URI (wsa-toast://...) activation arguments from Windows Explorer / Shell
+            std::wstring lower(option);
+            std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
+            if (lower.rfind(L"wsa-toast:", 0) == 0)
+            {
+                result.packagedEntryMode = true;
+                result.activateToastUri = Narrow(option);
+            }
+            else if (lower.size() >= 4 && lower.substr(lower.size() - 4) == L".apk")
+            {
+                result.packagedEntryMode = true;
+                result.activateApkPath = std::filesystem::path(option);
+            }
+            else
+            {
+                throw std::invalid_argument("unknown positional argument " + Narrow(option));
+            }
+        }
         else
         {
             throw std::invalid_argument("unknown argument " + Narrow(option));
+        }
+    }
+
+    // Default Start Menu / MSIX entry when invoked with no pipe/guid flags inside an MSIX package,
+    // or when explicitly testing WHP preflight UI via --simulate-whp-missing / --packaged-entry.
+    if (!result.IsDaemonAttached() && hostGuid.empty() && result.controlPipePath.empty())
+    {
+        if (result.packagedEntryMode || result.simulateWhpMissing
+            || (argc == 1 && wsa::pkg::IsRunningPackaged()))
+        {
+            result.packagedEntryMode = true;
+            return result;
         }
     }
 

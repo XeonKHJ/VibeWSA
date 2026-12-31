@@ -1,5 +1,7 @@
 #include "../core/DaemonRpc.h"
+#include "../core/PackagePaths.h"
 #include "../core/TextUtil.h"
+#include "../core/WhpPreflight.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -75,6 +77,7 @@ void PrintUsage()
         << "  notifications activate <key> [--package PKG]  focus/launch window & trigger notification PendingIntent\n"
         << "  notifications dismiss <key>       dismiss notification on both Windows and Android\n"
         << "  toast-activate <wsa-toast://...>  URI handler invoked when clicking a Windows 11 Toast\n"
+        << "  preflight [--simulate-whp-missing] [--open-optional-features]  check WHP HypervisorPlatform & package paths\n"
         << "  shutdown                   gracefully shut down Android VM and stop wsa-daemon\n";
 }
 
@@ -145,6 +148,14 @@ std::map<std::string, std::string> ParseUriQuery(std::string_view uri)
 
 std::filesystem::path FindSiblingDaemonExe()
 {
+    if (wsa::pkg::IsRunningPackaged())
+    {
+        const auto inst = wsa::pkg::PackagedInstalledLocation();
+        if (!inst.empty() && std::filesystem::is_regular_file(inst / L"wsa-daemon.exe"))
+        {
+            return inst / L"wsa-daemon.exe";
+        }
+    }
     wchar_t selfPath[MAX_PATH]{};
     ::GetModuleFileNameW(nullptr, selfPath, static_cast<DWORD>(std::size(selfPath)));
     const auto selfDir = std::filesystem::path(selfPath).parent_path();
@@ -197,13 +208,19 @@ void EnsureDaemonRunningIfDefaultPipe(const std::wstring& pipePath)
         return;
     }
 
+    const auto whp = wsa::whp::CheckHypervisorPlatform(false);
+    if (!whp.hypervisorPresent)
+    {
+        throw std::runtime_error("WHP preflight failed: " + whp.detail);
+    }
+
     const auto daemonExe = FindSiblingDaemonExe();
     if (daemonExe.empty())
     {
         return;
     }
 
-    std::wstring cmdLine = L"\"" + daemonExe.wstring() + L"\" --tray --console-pipe";
+    std::wstring cmdLine = L"\"" + daemonExe.wstring() + L"\" --tray";
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
@@ -287,7 +304,89 @@ int wmain(int argc, wchar_t** argv)
         std::chrono::seconds timeout(30);
         bool allowAutoStart = false;
 
-        if (cmd == "status")
+        if (cmd == "preflight")
+        {
+            bool simMissing = false;
+            bool openFeatures = false;
+            while (idx < argc)
+            {
+                const std::wstring_view opt = argv[idx++];
+                if (opt == L"--simulate-whp-missing")
+                {
+                    simMissing = true;
+                }
+                else if (opt == L"--open-optional-features")
+                {
+                    openFeatures = true;
+                }
+                else
+                {
+                    std::cerr << "unknown preflight option: " << Narrow(opt) << '\n';
+                    return 2;
+                }
+            }
+            const auto pf = wsa::whp::CheckHypervisorPlatform(simMissing);
+            bool openedDialog = false;
+            if (openFeatures)
+            {
+                openedDialog = wsa::whp::OpenWindowsOptionalFeaturesDialog();
+            }
+            const bool packaged = wsa::pkg::IsRunningPackaged();
+            std::ostringstream hexHr;
+            hexHr << "0x" << std::hex << pf.hresult;
+
+            JsonObject out;
+            out.SetNamedValue(L"ok", JsonValue::CreateBooleanValue(pf.hypervisorPresent));
+            out.SetNamedValue(
+                L"hypervisorPresent", JsonValue::CreateBooleanValue(pf.hypervisorPresent));
+            out.SetNamedValue(L"dllLoaded", JsonValue::CreateBooleanValue(pf.dllLoaded));
+            out.SetNamedValue(
+                L"simulatedMissing", JsonValue::CreateBooleanValue(pf.simulatedMissing));
+            out.SetNamedValue(
+                L"hresult", JsonValue::CreateStringValue(winrt::to_hstring(hexHr.str())));
+            out.SetNamedValue(
+                L"detail", JsonValue::CreateStringValue(winrt::to_hstring(pf.detail)));
+            out.SetNamedValue(
+                L"enableCommand",
+                JsonValue::CreateStringValue(winrt::hstring(pf.enablePowerShellCommand)));
+            out.SetNamedValue(
+                L"optionalFeaturesOpened", JsonValue::CreateBooleanValue(openedDialog));
+            out.SetNamedValue(L"packaged", JsonValue::CreateBooleanValue(packaged));
+            out.SetNamedValue(
+                L"defaultRuntimeDir",
+                JsonValue::CreateStringValue(
+                    winrt::hstring(wsa::pkg::DefaultRuntimeDir().wstring())));
+            out.SetNamedValue(
+                L"defaultImageDir",
+                JsonValue::CreateStringValue(
+                    winrt::hstring(wsa::pkg::DefaultImageDir().wstring())));
+            out.SetNamedValue(
+                L"defaultDiskDir",
+                JsonValue::CreateStringValue(
+                    winrt::hstring(wsa::pkg::DefaultDiskDir().wstring())));
+            out.SetNamedValue(
+                L"defaultLogDir",
+                JsonValue::CreateStringValue(
+                    winrt::hstring(wsa::pkg::DefaultLogDir().wstring())));
+            if (packaged)
+            {
+                out.SetNamedValue(
+                    L"packageFullName",
+                    JsonValue::CreateStringValue(
+                        winrt::hstring(wsa::pkg::CurrentPackageFullName())));
+                out.SetNamedValue(
+                    L"installedLocation",
+                    JsonValue::CreateStringValue(
+                        winrt::hstring(wsa::pkg::PackagedInstalledLocation().wstring())));
+                out.SetNamedValue(
+                    L"localStateDir",
+                    JsonValue::CreateStringValue(
+                        winrt::hstring(wsa::pkg::PackagedLocalFolder().wstring())));
+            }
+            std::cout << ToUtf8(out.Stringify().c_str()) << '\n';
+            return pf.hypervisorPresent ? 0 : 3;
+        }
+        else if (cmd == "status")
         {
             req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"status"));
         }
@@ -1091,6 +1190,11 @@ int wmain(int argc, wchar_t** argv)
         }
 
         DaemonRpcClient client(pipePath);
+        if (!allowAutoStart && cmd == "shutdown" && !client.Ping(std::chrono::milliseconds(1500)))
+        {
+            std::cerr << "wsa-ctl error: wsa-daemon is not running on pipe " << Narrow(pipePath) << '\n';
+            return 1;
+        }
         const auto resp = client.Call(req, timeout);
         std::cout << ToUtf8(resp.Stringify().c_str()) << '\n';
         return resp.GetNamedBoolean(L"ok", false) ? 0 : 1;
