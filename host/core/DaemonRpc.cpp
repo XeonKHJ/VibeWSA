@@ -162,6 +162,10 @@ void DaemonRpcServer::Stop()
 {
     if (!m_stop.exchange(true, std::memory_order_acq_rel))
     {
+        if (m_acceptThread.joinable())
+        {
+            ::CancelSynchronousIo(m_acceptThread.native_handle());
+        }
         HANDLE wake = ::CreateFileW(
             m_pipePath.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
         if (wake != INVALID_HANDLE_VALUE)
@@ -171,6 +175,7 @@ void DaemonRpcServer::Stop()
     }
     if (m_acceptThread.joinable())
     {
+        ::CancelSynchronousIo(m_acceptThread.native_handle());
         m_acceptThread.join();
     }
 }

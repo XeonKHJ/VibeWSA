@@ -287,7 +287,10 @@ final class BridgeSession implements Runnable {
                     .put("largeScreenOpt", SystemProperties.getBoolean(
                             "persist.settings.large_screen_opt.enabled", false))
                     .put("windowExtensionsEnabled", SystemProperties.getBoolean(
-                            "persist.wm.extensions.enabled", false)));
+                            "persist.wm.extensions.enabled", false))
+                    .put("supportedAbis", String.join(",", Build.SUPPORTED_ABIS))
+                    .put("nativeBridge", SystemProperties.get(
+                            "ro.dalvik.vm.native.bridge", "0")));
         } catch (JSONException e) {
             throw new IllegalStateException(e);
         }

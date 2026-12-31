@@ -10,6 +10,13 @@ on early-init
 on early-init && property:ro.boot.enable_bootanimation=0
     setprop debug.sf.nobootanimation 1
 
+on early-init && property:ro.vendor.wsa.arm64_binfmt_rc=1
+    mount binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
+
+on property:ro.vendor.wsa.arm64_binfmt_rc=1 && property:ro.dalvik.vm.native.bridge=libndk_translation.so && property:ro.dalvik.vm.isa.arm64=x86_64
+    copy /system/etc/binfmt_misc/arm64_exe /proc/sys/fs/binfmt_misc/register
+    copy /system/etc/binfmt_misc/arm64_dyn /proc/sys/fs/binfmt_misc/register
+
 on post-early-init
     wait_for_prop init.svc.modprobe_zram "stopped"
 

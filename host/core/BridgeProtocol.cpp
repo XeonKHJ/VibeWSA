@@ -459,6 +459,13 @@ std::string ControlClient::Hello(uint32_t requiredMinor, std::string_view client
                   << "bridge_window_extensions="
                   << (m_guestWindowExtensionsEnabled ? "true" : "false") << '\n';
     }
+    if (response.HasKey(L"supportedAbis"))
+    {
+        m_guestSupportedAbis = ToUtf8(response.GetNamedString(L"supportedAbis", L"").c_str());
+        m_guestNativeBridge = ToUtf8(response.GetNamedString(L"nativeBridge", L"0").c_str());
+        std::cout << "bridge_supported_abis=" << m_guestSupportedAbis << '\n'
+                  << "bridge_native_bridge=" << m_guestNativeBridge << '\n';
+    }
     return m_sessionId;
 }
 

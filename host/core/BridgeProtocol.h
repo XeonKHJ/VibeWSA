@@ -250,6 +250,8 @@ public:
     const std::string& GuestCharacteristics() const noexcept { return m_guestCharacteristics; }
     bool GuestLargeScreenOpt() const noexcept { return m_guestLargeScreenOpt; }
     bool GuestWindowExtensionsEnabled() const noexcept { return m_guestWindowExtensionsEnabled; }
+    const std::string& GuestSupportedAbis() const noexcept { return m_guestSupportedAbis; }
+    const std::string& GuestNativeBridge() const noexcept { return m_guestNativeBridge; }
 
 private:
     std::mutex m_requestMutex;
@@ -260,6 +262,8 @@ private:
     std::string m_guestCharacteristics;
     bool m_guestLargeScreenOpt = false;
     bool m_guestWindowExtensionsEnabled = false;
+    std::string m_guestSupportedAbis;
+    std::string m_guestNativeBridge;
 
     winrt::Windows::Data::Json::JsonObject Request(
         uint16_t type,

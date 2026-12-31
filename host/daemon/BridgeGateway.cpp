@@ -363,6 +363,15 @@ JsonObject BridgeGateway::HandleStatus()
                 L"guestWindowExtensionsEnabled",
                 JsonValue::CreateBooleanValue(m_control->GuestWindowExtensionsEnabled()));
         }
+        if (m_control && !m_control->GuestSupportedAbis().empty())
+        {
+            obj.SetNamedValue(
+                L"guestSupportedAbis",
+                JsonValue::CreateStringValue(winrt::to_hstring(m_control->GuestSupportedAbis())));
+            obj.SetNamedValue(
+                L"guestNativeBridge",
+                JsonValue::CreateStringValue(winrt::to_hstring(m_control->GuestNativeBridge())));
+        }
     }
     obj.SetNamedValue(
         L"activeWindows", JsonValue::CreateNumberValue(static_cast<double>(ActiveWindowCount())));
@@ -1130,6 +1139,44 @@ JsonObject BridgeGateway::HandleCtlInput(const JsonObject& req)
         up.SetNamedValue(L"y", JsonValue::CreateNumberValue(y));
         return sendPayload(up);
     }
+    if (op == "drag")
+    {
+        const double x1 = req.GetNamedNumber(L"x1", 0.0);
+        const double y1 = req.GetNamedNumber(L"y1", 0.0);
+        const double x2 = req.GetNamedNumber(L"x2", 0.0);
+        const double y2 = req.GetNamedNumber(L"y2", 0.0);
+        const uint32_t steps = std::clamp<uint32_t>(
+            static_cast<uint32_t>(req.GetNamedNumber(L"steps", 8.0)), 1u, 60u);
+
+        JsonObject down;
+        down.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"pointer"));
+        down.SetNamedValue(L"action", JsonValue::CreateStringValue(L"down"));
+        down.SetNamedValue(L"x", JsonValue::CreateNumberValue(x1));
+        down.SetNamedValue(L"y", JsonValue::CreateNumberValue(y1));
+        sendPayload(down);
+        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+
+        for (uint32_t i = 1; i <= steps; ++i)
+        {
+            const double t = static_cast<double>(i) / static_cast<double>(steps);
+            const double cx = x1 + (x2 - x1) * t;
+            const double cy = y1 + (y2 - y1) * t;
+            JsonObject mv;
+            mv.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"pointer"));
+            mv.SetNamedValue(L"action", JsonValue::CreateStringValue(L"move"));
+            mv.SetNamedValue(L"x", JsonValue::CreateNumberValue(cx));
+            mv.SetNamedValue(L"y", JsonValue::CreateNumberValue(cy));
+            sendPayload(mv);
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        }
+
+        JsonObject up;
+        up.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"pointer"));
+        up.SetNamedValue(L"action", JsonValue::CreateStringValue(L"up"));
+        up.SetNamedValue(L"x", JsonValue::CreateNumberValue(x2));
+        up.SetNamedValue(L"y", JsonValue::CreateNumberValue(y2));
+        return sendPayload(up);
+    }
     if (op == "text")
     {
         JsonObject p;
@@ -1182,9 +1229,9 @@ JsonObject BridgeGateway::HandleWinPrepareScanout(const JsonObject& req)
         if (m_lastScanoutRemovedAt.time_since_epoch().count() != 0)
         {
             const auto sinceRemove = std::chrono::steady_clock::now() - m_lastScanoutRemovedAt;
-            if (sinceRemove < std::chrono::milliseconds(350))
+            if (sinceRemove < std::chrono::milliseconds(700))
             {
-                std::this_thread::sleep_for(std::chrono::milliseconds(350) - sinceRemove);
+                std::this_thread::sleep_for(std::chrono::milliseconds(700) - sinceRemove);
             }
         }
         try

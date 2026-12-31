@@ -53,6 +53,7 @@ void PrintUsage()
         << "  screenshot <winId> <path>  capture live zero-copy GPU texture PNG of window\n"
         << "  resize <winId> <W> <H> [--density DPI]  dynamically resize window & hardware scanout\n"
         << "  tap <winId> <x> <y>        inject pointer tap into window (0 ADB)\n"
+        << "  drag <winId> <x1> <y1> <x2> <y2> [--steps N]  inject pointer drag into window (0 ADB)\n"
         << "  text <winId> <utf8Text>    commit UTF-8 / Chinese IME text into window (0 ADB)\n"
         << "  key <winId> <keyCode> [--ctrl] [--shift] [--alt]  inject key down+up into window\n"
         << "  scroll <winId> <x> <y> <vScroll> [hScroll]  inject wheel scroll into window\n"
@@ -624,6 +625,37 @@ int wmain(int argc, wchar_t** argv)
                 L"windowId", JsonValue::CreateNumberValue(std::stoul(Narrow(argv[idx++]))));
             req.SetNamedValue(L"x", JsonValue::CreateNumberValue(std::stod(Narrow(argv[idx++]))));
             req.SetNamedValue(L"y", JsonValue::CreateNumberValue(std::stod(Narrow(argv[idx++]))));
+        }
+        else if (cmd == "drag")
+        {
+            if (idx + 4 >= argc)
+            {
+                std::cerr << "drag requires <windowId> <x1> <y1> <x2> <y2> [--steps N]\n";
+                return 2;
+            }
+            req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"ctl_input"));
+            req.SetNamedValue(L"op", JsonValue::CreateStringValue(L"drag"));
+            req.SetNamedValue(
+                L"windowId", JsonValue::CreateNumberValue(std::stoul(Narrow(argv[idx++]))));
+            req.SetNamedValue(L"x1", JsonValue::CreateNumberValue(std::stod(Narrow(argv[idx++]))));
+            req.SetNamedValue(L"y1", JsonValue::CreateNumberValue(std::stod(Narrow(argv[idx++]))));
+            req.SetNamedValue(L"x2", JsonValue::CreateNumberValue(std::stod(Narrow(argv[idx++]))));
+            req.SetNamedValue(L"y2", JsonValue::CreateNumberValue(std::stod(Narrow(argv[idx++]))));
+            uint32_t steps = 8;
+            while (idx < argc)
+            {
+                const std::wstring_view opt = argv[idx++];
+                if (opt == L"--steps" && idx < argc)
+                {
+                    steps = std::clamp<uint32_t>(std::stoul(Narrow(argv[idx++])), 1u, 60u);
+                }
+                else
+                {
+                    std::cerr << "unknown drag option: " << Narrow(opt) << '\n';
+                    return 2;
+                }
+            }
+            req.SetNamedValue(L"steps", JsonValue::CreateNumberValue(steps));
         }
         else if (cmd == "text")
         {

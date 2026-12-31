@@ -1109,25 +1109,38 @@ void ZeroCopyHub::Start()
 
 void ZeroCopyHub::Stop()
 {
-    if (!m_stop.exchange(true, std::memory_order_acq_rel))
+    const bool firstStop = !m_stop.exchange(true, std::memory_order_acq_rel);
+    if (firstStop)
     {
         m_channelsCv.notify_all();
-        const HANDLE h = m_activePipe.exchange(INVALID_HANDLE_VALUE, std::memory_order_acq_rel);
-        if (h != INVALID_HANDLE_VALUE)
-        {
-            ::CancelIoEx(h, nullptr);
-            ::CloseHandle(h);
-        }
-        HANDLE wake = ::CreateFileW(
-            m_pipePath.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (wake != INVALID_HANDLE_VALUE)
-        {
-            ::CloseHandle(wake);
-        }
     }
     if (m_pipeThread.joinable())
     {
+        // Repeatedly cancel synchronous ConnectNamedPipe / ReadFile on m_pipeThread until join()
+        // returns so there is zero TOCTOU race between while(!m_stop) and NtReadFile.
+        const HANDLE hThread = m_pipeThread.native_handle();
+        std::atomic<bool> joined{false};
+        std::thread canceller([this, hThread, &joined] {
+            while (!joined.load(std::memory_order_acquire))
+            {
+                ::CancelSynchronousIo(hThread);
+                HANDLE wake = ::CreateFileW(
+                    m_pipePath.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+                if (wake != INVALID_HANDLE_VALUE)
+                {
+                    ::CloseHandle(wake);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+        });
         m_pipeThread.join();
+        joined.store(true, std::memory_order_release);
+        canceller.join();
+    }
+    const HANDLE leftover = m_activePipe.exchange(INVALID_HANDLE_VALUE, std::memory_order_acq_rel);
+    if (leftover != INVALID_HANDLE_VALUE)
+    {
+        ::CloseHandle(leftover);
     }
     std::unordered_map<uint32_t, std::shared_ptr<ZeroCopyWindowSurface>> toStop;
     {

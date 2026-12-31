@@ -1187,13 +1187,26 @@ lunch aosp_whp_x86_64-cp4a-userdebug
 m -j8 WsaBridge wsa_whp_overlay_settings androidx.window.extensions androidx.window.sidecar systemextimage productimage
 
 cd "$WSA_REPO"
+# 默认纯 x86_64 镜像（WSA_ENABLE_ARM64_TRANSLATION=0）：
 WSA_PACKAGE_OVERWRITE=1 \
 OUTPUT_DIRECTORY="/mnt/c/Users/<you>/AppData/Local/WsaWhp/images/c2" \
 AOSP_SOURCE_ROOT=~/aosp/src \
 bash tools/package-whp-aosp.sh
+
+# （可选，G4）从用户本地提供的匹配版本（sdk=37）官方 Android x86_64 系统镜像提取并校验 libndk_translation 至仓库外目录，打包启用 ARM64 转译的镜像：
+bash tools/import-arm64-translator.sh \
+  --input "/path/to/x86_64-37.2_r08-or-system.img" \
+  --output ~/aosp/arm64-translator \
+  --expected-sdk 37
+WSA_ENABLE_ARM64_TRANSLATION=1 \
+WSA_ARM64_TRANSLATOR_DIR=~/aosp/arm64-translator \
+WSA_PACKAGE_OVERWRITE=1 \
+OUTPUT_DIRECTORY="/mnt/c/Users/<you>/AppData/Local/WsaWhp/images/g4" \
+AOSP_SOURCE_ROOT=~/aosp/src \
+bash tools/package-whp-aosp.sh
 ```
 
-### 15.3 构建 Windows 原生宿主组件（`wsa-daemon`、`wsa-ctl`、`wsa-window-host`、`wsa-hostctl`）
+### 15.3 构建 Windows 原生宿主组件（`wsa-daemon`、`wsa-ctl`、`wsa-window-host`、`wsa-bench-host`、`wsa-hostctl`）
 
 **[Windows 普通用户 Developer PowerShell]**
 
@@ -1202,6 +1215,7 @@ dotnet build host\src\wsa-hostctl\wsa-hostctl.csproj -c Release
 msbuild host\daemon\wsa-daemon.vcxproj /p:Configuration=Release /p:Platform=x64 /m
 msbuild host\ctl\wsa-ctl.vcxproj /p:Configuration=Release /p:Platform=x64 /m
 msbuild host\window-host\wsa-window-host.vcxproj /t:Restore,Build /p:Configuration=Release /p:Platform=x64 /m
+msbuild host\bench\wsa-bench-host.vcxproj /p:Configuration=Release /p:Platform=x64 /m
 ```
 
 ### 15.4 运行 WHP Medium Integrity 实机验收与日常交互
@@ -1234,6 +1248,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-g3.ps1
 
 # G3b 原生平板大屏双栏（ActivityEmbedding、tablet,nosdcard 特征、动态拖拽折合/展开与平板/手机窗口模式切换）验收
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-g3b.ps1
+
+# G4 ARM64（arm64-v8a）二进制转译（NativeBridge + libndk_translation + GKI binfmt_misc）、纯 ARM64 交互应用与三方同源性能基准（Host Windows x64 / WSA x86_64 / WSA + arm64-v8a）验收
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-g4.ps1 `
+  -ImageDir "$env:LOCALAPPDATA\WsaWhp\images\g4" `
+  -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\g4"
 ```
 
 日常启动常驻守护进程与操作剪贴板/共享目录/原生音频（0 ADB）：

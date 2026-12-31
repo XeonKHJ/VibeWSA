@@ -69,6 +69,29 @@ PRODUCT_PRODUCT_PROPERTIES += \
     persist.wm.extensions.activity_embedding_guard_with_android_15=false \
     persist.settings.large_screen_opt.enabled=true
 
+ifeq ($(WSA_ENABLE_ARM64_TRANSLATION),1)
+PRODUCT_PRODUCT_PROPERTIES += \
+    ro.product.product.cpu.abilist=x86_64,arm64-v8a \
+    ro.product.product.cpu.abilist64=x86_64,arm64-v8a \
+    ro.product.product.cpu.abilist32= \
+    ro.product.cpu.abilist=x86_64,arm64-v8a \
+    ro.product.cpu.abilist64=x86_64,arm64-v8a \
+    ro.product.cpu.abilist32= \
+    ro.dalvik.vm.isa.arm64=x86_64 \
+    ro.dalvik.vm.native.bridge=libndk_translation.so \
+    ro.enable.native.bridge.exec=1 \
+    ro.berberis.flags=accurate-sigsegv
+else
+PRODUCT_PRODUCT_PROPERTIES += \
+    ro.product.product.cpu.abilist=x86_64 \
+    ro.product.product.cpu.abilist64=x86_64 \
+    ro.product.product.cpu.abilist32= \
+    ro.product.cpu.abilist=x86_64 \
+    ro.product.cpu.abilist64=x86_64 \
+    ro.product.cpu.abilist32= \
+    ro.dalvik.vm.native.bridge=0
+endif
+
 ifeq ($(TARGET_BUILD_VARIANT),user)
 PRODUCT_PRODUCT_PROPERTIES := $(filter-out \
     persist.adb.tcp.port=5555 \

@@ -183,6 +183,78 @@ JsonObject WindowHostApp::HandleDaemonUiRpc(const JsonObject& req)
         }
         resp.SetNamedValue(L"windowCount", JsonValue::CreateNumberValue(static_cast<double>(openCount)));
         resp.SetNamedValue(L"luidMatched", JsonValue::CreateBooleanValue(m_hub->LuidMatched()));
+        resp.SetNamedValue(L"vramMb", JsonValue::CreateNumberValue(m_hub->QueryLocalVramUsageMB()));
+        resp.SetNamedValue(L"adapter", JsonValue::CreateStringValue(winrt::to_hstring(m_hub->AdapterDescription())));
+        return resp;
+    }
+    if (cmd == "bench_begin")
+    {
+        const uint32_t winId = static_cast<uint32_t>(req.GetNamedNumber(L"windowId", 1));
+        std::shared_ptr<AndroidWindow> target;
+        {
+            std::lock_guard lk(m_windowsMutex);
+            for (const auto& w : m_windows)
+            {
+                if (w && w->windowId == winId)
+                {
+                    target = w;
+                    break;
+                }
+            }
+        }
+        if (!target)
+        {
+            return MakeUiErr("window not found: " + std::to_string(winId));
+        }
+        target->counters.BeginBenchmark();
+        auto resp = MakeUiOk();
+        resp.SetNamedValue(L"vramMb", JsonValue::CreateNumberValue(m_hub->QueryLocalVramUsageMB()));
+        resp.SetNamedValue(L"adapter", JsonValue::CreateStringValue(winrt::to_hstring(m_hub->AdapterDescription())));
+        resp.SetNamedValue(L"luidMatched", JsonValue::CreateBooleanValue(m_hub->LuidMatched()));
+        return resp;
+    }
+    if (cmd == "bench_collect")
+    {
+        const uint32_t winId = static_cast<uint32_t>(req.GetNamedNumber(L"windowId", 1));
+        const double durationSec = req.GetNamedNumber(L"durationSec", 4.0);
+        std::shared_ptr<AndroidWindow> target;
+        {
+            std::lock_guard lk(m_windowsMutex);
+            for (const auto& w : m_windows)
+            {
+                if (w && w->windowId == winId)
+                {
+                    target = w;
+                    break;
+                }
+            }
+        }
+        if (!target)
+        {
+            return MakeUiErr("window not found: " + std::to_string(winId));
+        }
+        target->counters.benchActive.store(false, std::memory_order_release);
+        const double fps = target->counters.ComputeBenchFps(durationSec);
+        const auto [p50Ms, p95Ms] = target->counters.ComputeLatencyP50P95();
+        auto resp = MakeUiOk();
+        resp.SetNamedValue(L"fps", JsonValue::CreateNumberValue(fps));
+        resp.SetNamedValue(L"p50Ms", JsonValue::CreateNumberValue(p50Ms));
+        resp.SetNamedValue(L"p95Ms", JsonValue::CreateNumberValue(p95Ms));
+        resp.SetNamedValue(
+            L"benchPresented",
+            JsonValue::CreateNumberValue(
+                static_cast<double>(target->counters.benchPresented.load(std::memory_order_acquire))));
+        resp.SetNamedValue(
+            L"benchDropped",
+            JsonValue::CreateNumberValue(
+                static_cast<double>(target->counters.benchDropped.load(std::memory_order_acquire))));
+        resp.SetNamedValue(
+            L"cpuCopyBytes",
+            JsonValue::CreateNumberValue(
+                static_cast<double>(target->counters.renderPathCpuCopyBytes.load(std::memory_order_acquire))));
+        resp.SetNamedValue(L"vramMb", JsonValue::CreateNumberValue(m_hub->QueryLocalVramUsageMB()));
+        resp.SetNamedValue(L"adapter", JsonValue::CreateStringValue(winrt::to_hstring(m_hub->AdapterDescription())));
+        resp.SetNamedValue(L"luidMatched", JsonValue::CreateBooleanValue(m_hub->LuidMatched()));
         return resp;
     }
     if (cmd == "open_window")
@@ -212,6 +284,16 @@ JsonObject WindowHostApp::HandleDaemonUiRpc(const JsonObject& req)
     if (cmd == "open_launcher")
     {
         RunOnUi([this] { OpenLauncherWindow(); });
+        return MakeUiOk();
+    }
+    if (cmd == "close_launcher")
+    {
+        RunOnUi([this] {
+            if (m_launcherWindow)
+            {
+                m_launcherWindow.Close();
+            }
+        });
         return MakeUiOk();
     }
     if (cmd == "quit")
@@ -2022,6 +2104,22 @@ void WindowHostApp::Finalize(int exitCode)
     {
         return;
     }
+    if (m_exitCodeOut)
+    {
+        m_exitCodeOut->store(exitCode, std::memory_order_release);
+    }
+    if (m_options.IsDaemonAttached())
+    {
+        // Start hard exit watchdog at the very beginning of Finalize so daemon-attached
+        // window-host is guaranteed to exit within 1.5s even if pipe or XAML teardown stalls.
+        std::thread([this, exitCode] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+            const int finalCode = m_exitCodeOut ? m_exitCodeOut->load(std::memory_order_acquire) : exitCode;
+            std::cout << "exit_code=" << finalCode << '\n';
+            std::cout.flush();
+            ::ExitProcess(static_cast<UINT>(finalCode));
+        }).detach();
+    }
     m_asyncControlCondition.notify_all();
     std::thread([this, exitCode]() mutable {
         if (m_uiRpcServer)
@@ -2045,35 +2143,53 @@ void WindowHostApp::Finalize(int exitCode)
                 exitCode = 1;
             }
         }
+        if (m_exitCodeOut)
+        {
+            m_exitCodeOut->store(exitCode, std::memory_order_release);
+        }
         if (m_hub)
         {
             m_hub->Stop();
         }
-        RunOnUi([this, exitCode, snapshot = std::move(snapshot)] {
-            for (const auto& w : snapshot)
+        bool printedExit = false;
+        if (m_uiDispatcher)
+        {
+            auto done = std::make_shared<std::promise<void>>();
+            auto fut = done->get_future();
+            if (m_uiDispatcher.TryEnqueue([this, exitCode, snapshot = std::move(snapshot), done]() {
+                    try
+                    {
+                        for (const auto& w : snapshot)
+                        {
+                            w->CloseFromUi();
+                        }
+                        if (m_launcherWindow)
+                        {
+                            m_launcherWindow.Close();
+                            m_launcherWindow = nullptr;
+                        }
+                        std::cout << "exit_code=" << exitCode << '\n';
+                        std::cout.flush();
+                        Application::Current().Exit();
+                    }
+                    catch (...)
+                    {
+                    }
+                    done->set_value();
+                }))
             {
-                w->CloseFromUi();
+                printedExit = (fut.wait_for(std::chrono::milliseconds(900)) == std::future_status::ready);
             }
-            if (m_launcherWindow)
-            {
-                m_launcherWindow.Close();
-                m_launcherWindow = nullptr;
-            }
-            if (m_exitCodeOut)
-            {
-                m_exitCodeOut->store(exitCode, std::memory_order_release);
-            }
+        }
+        if (!printedExit)
+        {
             std::cout << "exit_code=" << exitCode << '\n';
             std::cout.flush();
-            if (m_options.IsDaemonAttached())
-            {
-                std::thread([exitCode] {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-                    ::ExitProcess(static_cast<UINT>(exitCode));
-                }).detach();
-            }
-            Application::Current().Exit();
-        });
+        }
+        if (m_options.IsDaemonAttached())
+        {
+            ::ExitProcess(static_cast<UINT>(exitCode));
+        }
     }).detach();
 }
 

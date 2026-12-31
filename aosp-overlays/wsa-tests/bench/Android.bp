@@ -1,0 +1,87 @@
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_library_shared {
+    name: "libwsa_bench_jni",
+    native_bridge_supported: true,
+    srcs: ["jni/wsa_bench_jni.cpp"],
+    cflags: [
+        "-O3",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused-parameter",
+    ],
+    header_libs: [
+        "jni_headers",
+        "vulkan_headers",
+    ],
+    shared_libs: [
+        "liblog",
+        "libz",
+    ],
+    sdk_version: "current",
+    stl: "c++_static",
+}
+
+cc_binary {
+    name: "wsa_arm64_cli_exec",
+    stem: "libwsa_arm64_cli_exec.so",
+    native_bridge_supported: true,
+    srcs: ["jni/wsa_arm64_cli_exec.cpp"],
+    cflags: [
+        "-O3",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    sdk_version: "current",
+    stl: "c++_static",
+}
+
+ndk_translation_package {
+    name: "wsa_g4_arm64_native_artifacts",
+    native_bridge_supported: true,
+    native_bridge_deps: [
+        "libwsa_bench_jni",
+        "wsa_arm64_cli_exec",
+    ],
+    generate_build_files: false,
+}
+
+android_app {
+    name: "WsaBenchX86_64",
+    srcs: ["src_bench/**/*.java"],
+    manifest: "AndroidManifest_x86_64.xml",
+    jni_libs: ["libwsa_bench_jni"],
+    jni_uses_sdk_apis: true,
+    use_embedded_native_libs: true,
+    platform_apis: true,
+    certificate: "platform",
+    dex_preopt: {
+        enabled: false,
+    },
+}
+
+android_app {
+    name: "WsaBenchArm64Base",
+    srcs: ["src_bench/**/*.java"],
+    manifest: "AndroidManifest_arm64.xml",
+    platform_apis: true,
+    certificate: "platform",
+    dex_preopt: {
+        enabled: false,
+    },
+}
+
+android_app {
+    name: "WsaArm64ShowcaseBase",
+    srcs: ["src_showcase/**/*.java"],
+    manifest: "AndroidManifest_showcase.xml",
+    platform_apis: true,
+    certificate: "platform",
+    dex_preopt: {
+        enabled: false,
+    },
+}
