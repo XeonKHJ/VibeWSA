@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Two-pane Settings split threshold aligned with Material 3 Medium/Tablet sw600dp width,
+         allowing responsive two-pane <-> single-pane folding as Windows users drag-resize windows
+         even on 16:9 / 16:10 150%-200% DPI desktop monitors where landscape height is 450-560dp. -->
+    <integer name="config_activity_embed_split_min_cur_dp">600</integer>
+    <integer name="config_activity_embed_split_min_height_dp">400</integer>
+    <integer name="config_activity_embed_split_min_sw_dp">400</integer>
+
+    <!-- Hide telephony / EmergencyInfo-provider-dependent phone UI on telephony-less WHP tablet. -->
+    <bool name="config_show_emergency_settings">false</bool>
+    <bool name="config_show_emergency_gesture_settings">false</bool>
+    <bool name="config_show_emergency_info_in_device_info">false</bool>
+    <bool name="config_show_sim_info">false</bool>
+</resources>

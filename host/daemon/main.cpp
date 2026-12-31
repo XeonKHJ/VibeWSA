@@ -38,6 +38,8 @@ struct DaemonOptions
     uint32_t idleReclaimSeconds = 60;
     uint32_t minGuestHeadroomMb = 1280;
     uint32_t connectWaitSeconds = 180;
+    std::string windowMode = "tablet";
+    bool explicitWindowMode = false;
     bool enableAudio = true;
     bool enableAudioCapture = true;
     bool autoRegisterAssociations = true;
@@ -213,6 +215,19 @@ DaemonOptions ParseArgs(int argc, wchar_t** argv)
             opt.minGuestHeadroomMb = std::stoul(Narrow(needVal(i, a)));
         else if (a == L"--connect-wait-seconds")
             opt.connectWaitSeconds = std::stoul(Narrow(needVal(i, a)));
+        else if (a == L"--window-mode")
+        {
+            opt.windowMode = Narrow(needVal(i, a));
+            for (char& c : opt.windowMode)
+            {
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            }
+            if (opt.windowMode != "tablet" && opt.windowMode != "phone")
+            {
+                throw std::invalid_argument("--window-mode must be 'tablet' or 'phone'");
+            }
+            opt.explicitWindowMode = true;
+        }
         else if (a == L"--no-audio") opt.enableAudio = false;
         else if (a == L"--no-audio-capture") opt.enableAudioCapture = false;
         else if (a == L"--no-file-assoc") opt.autoRegisterAssociations = false;
@@ -234,6 +249,7 @@ DaemonOptions ParseArgs(int argc, wchar_t** argv)
                 << "  --cpus N --mem MiB           vCPU count (default 4) & guest RAM MiB (default 4096)\n"
                 << "  --idle-reclaim-seconds N     auto virtio-balloon reclaim idle delay (default 60, 0=off)\n"
                 << "  --min-headroom-mb MiB        minimum guest RAM headroom outside balloon (default 1280)\n"
+                << "  --window-mode tablet|phone   default window preset (default tablet: 2-pane landscape)\n"
                 << "  --no-audio                   use silent null virtio-snd backend instead of WASAPI\n"
                 << "  --no-audio-capture           disable host WASAPI microphone pass-through\n"
                 << "  --start-menu-dir PATH        Start Menu shortcuts folder (default %APPDATA%\\...\\WSA)\n"
@@ -343,6 +359,10 @@ int wmain(int argc, wchar_t** argv)
         gateway.SetSharedFolderSync(&sharedSync);
 
         const bool isDefaultDaemonPipe = (opt.daemonPipe == DaemonRpcClient::DefaultPipePath());
+        const auto modeStateFile = isDefaultDaemonPipe
+            ? (DefaultLocalAppDataSubdir(L"") / L"window_mode.txt")
+            : (opt.logDir / L"window_mode.txt");
+        gateway.SetWindowModeConfig(opt.windowMode, modeStateFile, opt.explicitWindowMode);
         DesktopIntegration::Options deskOpt;
         deskOpt.shortcutsDir = (!opt.startMenuDir.empty())
             ? opt.startMenuDir
@@ -436,6 +456,10 @@ int wmain(int argc, wchar_t** argv)
                     SW_SHOWNORMAL);
             };
             cbs.onReclaimMemory = [&memGov] { memGov.ReclaimIdle(0); };
+            cbs.onQueryWindowMode = [&gateway] { return gateway.GetWindowMode(); };
+            cbs.onSetWindowMode = [&gateway](std::string mode) {
+                gateway.SetWindowMode(mode, true);
+            };
             cbs.onShutdown = [] { RequestShutdown(); };
             tray = std::make_unique<TrayIcon>(std::move(cbs));
             tray->Start();

@@ -1,0 +1,13 @@
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+// Static product RRO for com.android.settings enabling responsive two-pane ActivityEmbedding
+// across desktop window sizes (two-pane at width >= 600dp & height >= 400dp; folds cleanly to
+// single-pane when dragged below 600dp width or launched in Phone mode).
+runtime_resource_overlay {
+    name: "wsa_whp_overlay_settings",
+    certificate: "platform",
+    product_specific: true,
+    sdk_version: "current",
+}

@@ -39,7 +39,7 @@ Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBrid
 
 | type | 名称 | 方向 | 负载 | 成功响应负载 |
 |---|---|---|---|---|
-| `0x0001` | `Hello` | 宿主→来宾 | `{"major":1,"minor":N,"client":"..."}` | `{"major":1,"minor":min(N,10),"server":"...","sessionId":"<16 hex>","maxJson":65536,"maxData":1048576,"sdk":37,"fingerprint":"...","buildType":"user\|userdebug","buildTags":"dev-keys\|release-keys\|test-keys","secure":true,"debuggable":false,"selinuxEnforced":true,"adbTcpPort":-1}` |
+| `0x0001` | `Hello` | 宿主→来宾 | `{"major":1,"minor":N,"client":"..."}` | `{"major":1,"minor":min(N,10),"server":"...","sessionId":"<16 hex>","maxJson":65536,"maxData":1048576,"sdk":37,"fingerprint":"...","buildType":"user\|userdebug","buildTags":"dev-keys\|release-keys\|test-keys","secure":true,"debuggable":false,"selinuxEnforced":true,"adbTcpPort":-1,"characteristics":"tablet,nosdcard","largeScreenOpt":true,"windowExtensionsEnabled":true}` |
 | `0x0002` | `Ping` | 宿主→来宾 | 空 | `{}` |
 | `0x0010` | `InstallBegin` | 宿主→来宾 | v1.0–v1.9：`{"packageName":"...","size":N,"sha256":"<64 hex>"}`；v1.10+：`packageName` 可省略或为 `""`（由来宾从 APK 清单自动解析） | `{}` |
 | `0x0011` | `InstallData` | 宿主→来宾 | APK 字节片段 | 无（出错时回 `Error`） |

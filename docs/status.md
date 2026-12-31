@@ -1,8 +1,8 @@
 # 交接记录
 
-**状态：WHP + `crosvm` + `virtio-gpu / gfxstream` 跨进程零拷贝 WinUI 3 全路线里程碑（A1–A3、PoC 1–4、B1–B2、C1–C3、D1、E1、F1–F5 及 v2 G1–G3，协议 v1.10 / `WsaBridge 0.10.0` + `virtio-snd` 原生 WASAPI 音频 + Windows 桌面集成）已全部通过实机验收与独立 Review 闭环（2026-12-31）；历史 Hyper-V Gen 2 A1–D1 里程碑归档于 `milestone/hyperv-gen2-d1-pass`。**
+**状态：WHP + `crosvm` + `virtio-gpu / gfxstream` 跨进程零拷贝 WinUI 3 全路线里程碑（A1–A3、PoC 1–4、B1–B2、C1–C3、D1、E1、F1–F5 及 v2 G1–G3b，协议 v1.10 / `WsaBridge 0.10.0` + `virtio-snd` 原生 WASAPI 音频 + Windows 桌面集成 + 原生平板大屏双栏模式）已全部通过实机验收与独立 Review 闭环（2026-12-31）；历史 Hyper-V Gen 2 A1–D1 里程碑归档于 `milestone/hyperv-gen2-d1-pass`。**
 
-**下一项：G3b — 原生平板大屏模式（`ActivityEmbedding` 平行视界双栏、`tablet` 特征与平板/手机窗口模式切换，见 [实施计划](implementation.md#g-v2-桌面互通生态扩展与-msix-打包发行规划中)）。**
+**下一项：G4 — ARM64（`arm64-v8a`）二进制转译集成与三方性能基准（Host / WSA x86_64 / WSA+ARM64，见 [实施计划](implementation.md#g-v2-桌面互通生态扩展与-msix-打包发行规划中)）。**
 
 | 项目 | 当前记录 |
 |---|---|
@@ -14,8 +14,25 @@
 | WHP 运行时（G3） | `%LOCALAPPDATA%\WsaWhp\runtime\`：`crosvm.exe`（`9,470,464 B`，SHA-256 `339078648cefc7cca5edafa280f22deb1efa462132fadb2ed1355dd7c1eff2e4`，含 `whp-host.patch` `get_edid(scanout_id)` 修复、`whp-audio-wasapi.patch`、`whp-balloon-perf.patch` 与 `whp-net-dynamic.patch`）、`gfxstream_backend.dll`（`5,815,296 B`，SHA-256 `8196b5acf79683e32be528d797353466dd35fd61d661ec7495b567de6b716b3a`，含 `WsaZcAttachReqV2` GPU LUID 握手与 UI 宿主重启管道即时重连）、`libslirp-0.dll`（`af8f2ed82fa4d3bd...`）、`r8Brain.dll`（`8b9ed42350d36cba...`） |
 | WHP PoC 1–4 实测 | **全部通过（2026-12-29，普通用户 Medium Integrity）**：冷启动 109.1 s / 暖启动 12.5–16.1 s、SELinux `Enforcing`、真实 Intel Arc 140V Vulkan 1.4 / ANGLE GLES 3.2（零 SwiftShader）、跨进程零拷贝 WinUI 3（60 Hz `60.09 fps / P50 0.36 ms`；120 Hz **`118.51 fps / P50 0.33 ms / P95 0.46 ms`**，零 H.264、零 CPU 拷贝、零 TDR）、`libslirp` HTTP 200/301、非管理员 `AF_VSOCK` / `virtio-console` Named Pipe |
 | 历史 Gen 2 基线 | Git 标签 `milestone/hyperv-gen2-d1-pass`（`a6848e2`）：Gen 2 H.264 C2 `30.9 fps / P95 27.194 ms`，C3 双窗 `29.1–31.0 fps / P95 10.6–45.5 ms`，D1 `user` 无 ADB PASS |
-| 验收进度（WHP 路线） | **A1、A2、WHP PoC 1–4、A3、B1、B2、C1、C2、C3、D1、E1、F1、F2、F3、F4、F5、G1、G2、G3 全部通过** |
+| 验收进度（WHP 路线） | **A1、A2、WHP PoC 1–4、A3、B1、B2、C1、C2、C3、D1、E1、F1、F2、F3、F4、F5、G1、G2、G3、G3b 全部通过** |
 | 已知未验证边界 | 1) 活动显示器 `DELL S3225QC`（`3840×2160`、最大 `120 Hz`）开启了 Windows 11 DRR（动态刷新率），空闲测量时 `DwmGetCompositionTimingInfo` 报告 `60.00 Hz`（脚本未调用 `SetDisplayConfig` 强改刷新率），因此 120 Hz 实测仍为来宾 120 Hz VSync 到宿主 Flip-Discard 全速零拷贝吞吐（`119.690–120.004 fps`），固定非 DRR 物理 120 Hz DWM 锁相与真实跨多 DPI 显示器拖动保持“未验证”；2) D1 使用仓库外自有校验密钥生成 `dev-keys` raw 构建，正式对外发布须替换为受保护外部密钥签名产生 `release-keys`；3) F2 已在 Intel Arc 140V 实机验证 `WsaZcAttachReqV2` GPU LUID 握手与对齐（`luid_matched=true`），NVIDIA/AMD 异构双卡机实机换卡热路径待有对应物理设备时复验；4) F4 已在真机 WHP 完成协议 v1.7 多指/触控笔/压感/倾角/橡皮擦与双窗零串触端到端实测，实体多点触控屏/数位笔硬件手势体验待接入物理触控设备时复验。 |
+
+### G3b（WHP） — 2026-12-31 — 通过
+
+- **实现与构建：**
+  - **来宾 AOSP 原生平板大屏扩展、`tablet,nosdcard` 特征与双栏 `Settings` 加固（[WSL]）：** 在 `aosp-overlays/wsa_whp_x86_64/aosp_whp_x86_64.mk` 继承 `$(SRC_TARGET_DIR)/product/large_screen_common.mk`、显式打包 `androidx.window.extensions` 与 `androidx.window.sidecar`（含 `/system_ext/etc/permissions/androidx.window.{extensions,sidecar}.xml` `<library>` 声明）、配置 `PRODUCT_CHARACTERISTICS := tablet,nosdcard` 及 `persist.wm.extensions.enabled=true` / `persist.wm.extensions.activity_embedding_guard_with_android_15=false` / `persist.settings.large_screen_opt.enabled=true`；新建平台签名静态产品 RRO `aosp-overlays/wsa_whp_x86_64/overlay/settings/`（`wsa_whp_overlay_settings`，将双栏折合阈值对齐至 `600dp` 宽 / `400dp` 高以适配桌面任意比例拖拽，并在无电话模块平板配置下关闭 `config_show_emergency_settings`、`config_show_emergency_gesture_settings`、`config_show_emergency_info_in_device_info` 与 `config_show_sim_info`）；在 `BridgeApplication.java` 确保开机即时置位 `DEVICE_PROVISIONED=1` / `USER_SETUP_COMPLETE=1` 并在 `BridgeSession.java`（及 [docs/protocol.md](protocol.md)）的 `Hello` 响应补充 `characteristics`、`largeScreenOpt`、`windowExtensionsEnabled`；在 `tools/apply-aosp-runtime-patches.sh` 为 `BluetoothUtils`、`SavedBluetoothDeviceUpdater`、`BluetoothDeviceUpdater`、`BluetoothDevicesSlice`、`DiscoverableFooterPreferenceController`、`PreviouslyConnectedDevicePreferenceController` 与 `SavedDeviceGroupController` 补齐无蓝牙空适配器保护；`verify-aosp-tree.sh` **7/7 PASS**（177 个修改文件字节级可复现），构建并打包至 `%LOCALAPPDATA%\WsaWhp\images\c2`（`os_img_sha256=7c782321c30e99dc6de25f2713d057804e26a0145588b47dd78601c51efe839e`）；
+  - **Windows 宿主平板 / 手机窗口模式预设与实时切换（[Windows 原生]）：** 在 `wsa-daemon`（`--window-mode tablet|phone`，默认 `tablet` `1120×760dp` 横屏双栏，非默认测试管道自动将 `window_mode.txt` 隔离于 `--log-dir`）、`wsa-ctl`（`window-mode [status|tablet|phone] [--apply-open]`、`launch --mode tablet|phone`，并对全部未知/残缺 CLI 参数严格返回退出码 `2`）、系统托盘菜单与 WinUI 3 应用启动器（实时推送同步 `Mode: Tablet (2-Pane)` ↔ `Mode: Phone (Portrait)` 按钮、单飞防重入、每窗口 `geometryMutex` 串行化，以及最小化窗口通过 `GetWindowPlacement`/`SetWindowPlacement` 更新 `rcNormalPosition` 确保还原不回弹旧尺寸）完整打通双模式切换。
+- **独立 Review 闭环记录（两轮代码合规 + 模拟真实人类实机操作审查）：**
+  - 提交用户本次指定的独立 Review 模型开展代码/安全审计与独立 WHP 实机交互测试（Medium Integrity `0x2000`、0 ADB）：第 1 轮在实机交互中捕获双栏 `Settings` 点击左栏第 2 项 `Connected devices` 触发 `BluetoothUtils.isAudioSharingSupported()` 空指针崩溃、最小化窗口执行模式切换后 `SW_RESTORE` 回弹旧尺寸、启动器打开状态下外部 CLI/托盘切模式未实时刷新 `Mode:` 按钮文本与快速双击竞态、`wsa-ctl` 非法参数未报错即拉起窗口，以及验收脚本 `finally` 未删除 `work-disks` 临时盘共 5 项问题（并在后续全顶层分类遍历自检中一并清除无电话模块 `Safety & emergency` 异常）；逐项修复并重跑回归后，第 2 轮复审完成代码合规核查与实机全套真人操作（无 `--console-pipe`/`--prevent-standby` 常规用户启动、9 组畸形 CLI 拦截、双栏 `Settings` 含 `Connected devices`/`About tablet` 全分类点击+滚轮+中英文搜索+返回、3 窗口并发含最大化+最小化窗口实时切模式与 `SW_RESTORE` 零回弹、UIA 点击启动器 `Mode:` 按钮与外部 CLI 实时联动及快速双击压测、重启守护进程持久化校验与零残留退出），给出明确 **`VERDICT: PASS`**（本项无因锁屏/灭屏跳过的 Review 子项）。
+- **实际命令与结果（全部为 Windows 普通用户 Medium Integrity `S-1-16-8192`、0 个 `adb.exe`，结束后 0 残留进程）：**
+  - **G3b 专项验收**：`powershell -ExecutionPolicy Bypass -File tools\probe-whp-g3b.ps1` → **`WHP G3b ACCEPTANCE PASSED`（`result=PASS`）**：
+    - `boot_seconds=22.84`、`protocol=1.10`、`guestCharacteristics=tablet,nosdcard`、`androidx.window.extensions` 与 `androidx.window.sidecar` 系统库及 `org.wsa.whp.overlay.settings` RRO 均激活；
+    - 默认 `wsa-ctl launch com.android.settings --wait-frame` 在非默认硬件屏 `displayId=2` 以 `2240×1520 @ 320dpi`（精确 `1120×760dp`、`sw=760dp`）直开原生双栏 `ActivityEmbedding`（`split_x=814`、`This tablet`），左栏顶层全分类点击（含 `Connected devices`）右栏就地更新（`right_pane_changed_ratio=0.4243`、`all_categories_zero_crash=true`）；
+    - 动态拉窄至 `880px`（`440dp < 600dp`）自动折叠为单栏带返回键，拉宽至 `2160px`（`1080dp >= 600dp`）自动重新展开双栏（`split_x=785`）；
+    - 在线切换 `window-mode phone --apply-open`（`824×1616`、`412dp` 单栏竖屏，含最小化窗口还原无回弹）、新开手机模式窗口、切回 `tablet --apply-open`（`2240×1520` 双栏）及单次 `--mode phone` 覆盖均通过；`selinux=Enforcing`、`avc_denials=0`、`daemon_exit_code=0`、0 残留进程；
+  - **C1 / C3 / G3 / F3 同构建回归**：`tools\probe-whp-c1.ps1` **26/26 PASS**、`tools\probe-whp-c3.ps1`（双窗零拷贝 + `LockedActivity` 锁竖屏回归）**PASS**、`tools\probe-whp-g3.ps1` **PASS**、`tools\probe-whp-f3.ps1` **PASS**。
+- **证据位置（不提交仓库）：** `%LOCALAPPDATA%\WsaWhp\logs\{g3b,g3b-c1-reg,g3b-c3-reg,g3b-g3-reg,g3b-f3-reg,g3b-human-review}\`。
+- **下一步：** G4 — ARM64（`arm64-v8a`）二进制转译集成（路线 1：`NativeBridge` + 外部导入 `libndk_translation`）与三方同源性能基准（Host Windows x64 vs WSA `x86_64` vs WSA+`arm64-v8a`）及独立 Review 闭环。
 
 ### G3（WHP） — 2026-12-31 — 通过
 

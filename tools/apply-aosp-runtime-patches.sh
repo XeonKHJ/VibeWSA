@@ -2399,3 +2399,162 @@ else:
     print("Settings HandsFreeProfileOutputPreferenceController null-Bluetooth guard patch is already applied")
 PY
 fi
+
+bt_utils_file="$aosp_root/frameworks/base/packages/SettingsLib/src/com/android/settingslib/bluetooth/BluetoothUtils.java"
+if [[ -f "$bt_utils_file" ]]; then
+python3 - "$bt_utils_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+orig = """    private static boolean isAudioSharingSupported() {
+        BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+        try {"""
+patched = """    private static boolean isAudioSharingSupported() {
+        BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+        if (adapter == null) {
+            return false;
+        }
+        try {"""
+if patched in text:
+    print("SettingsLib BluetoothUtils null-BluetoothAdapter guard patch is already applied")
+elif text.count(orig) == 1:
+    path.write_text(text.replace(orig, patched, 1))
+    print("applied SettingsLib BluetoothUtils null-BluetoothAdapter guard patch")
+else:
+    raise SystemExit("could not uniquely locate isAudioSharingSupported in BluetoothUtils.java")
+PY
+fi
+
+saved_bt_updater="$aosp_root/packages/apps/Settings/src/com/android/settings/bluetooth/SavedBluetoothDeviceUpdater.java"
+if [[ -f "$saved_bt_updater" ]]; then
+python3 - "$saved_bt_updater" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+orig = """    @Override
+    public void forceUpdate() {
+        if (mBluetoothAdapter.isEnabled()) {"""
+patched = """    @Override
+    public void forceUpdate() {
+        if (mBluetoothAdapter != null && mLocalManager != null && mBluetoothAdapter.isEnabled()) {"""
+if patched in text:
+    print("Settings SavedBluetoothDeviceUpdater null-BluetoothAdapter guard patch is already applied")
+elif text.count(orig) == 1:
+    path.write_text(text.replace(orig, patched, 1))
+    print("applied Settings SavedBluetoothDeviceUpdater null-BluetoothAdapter guard patch")
+else:
+    raise SystemExit("could not uniquely locate forceUpdate in SavedBluetoothDeviceUpdater.java")
+PY
+fi
+
+bt_dev_updater="$aosp_root/packages/apps/Settings/src/com/android/settings/bluetooth/BluetoothDeviceUpdater.java"
+if [[ -f "$bt_dev_updater" ]]; then
+python3 - "$bt_dev_updater" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+orig = """        if (BluetoothAdapter.getDefaultAdapter().isEnabled()) {"""
+patched = """        final BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+        if (adapter != null && adapter.isEnabled()) {"""
+if patched in text:
+    print("Settings BluetoothDeviceUpdater null-BluetoothAdapter guard patch is already applied")
+elif text.count(orig) == 1:
+    path.write_text(text.replace(orig, patched, 1))
+    print("applied Settings BluetoothDeviceUpdater null-BluetoothAdapter guard patch")
+else:
+    raise SystemExit("could not uniquely locate forceUpdate in BluetoothDeviceUpdater.java")
+PY
+fi
+
+bt_devices_slice="$aosp_root/packages/apps/Settings/src/com/android/settings/homepage/contextualcards/slices/BluetoothDevicesSlice.java"
+if [[ -f "$bt_devices_slice" ]]; then
+python3 - "$bt_devices_slice" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+orig = """        if (!BluetoothAdapter.getDefaultAdapter().isEnabled()) {"""
+patched = """        final BluetoothAdapter btAdapter = BluetoothAdapter.getDefaultAdapter();
+        if (btAdapter == null || !btAdapter.isEnabled()) {"""
+if patched in text:
+    print("Settings BluetoothDevicesSlice null-BluetoothAdapter guard patch is already applied")
+elif text.count(orig) == 1:
+    path.write_text(text.replace(orig, patched, 1))
+    print("applied Settings BluetoothDevicesSlice null-BluetoothAdapter guard patch")
+else:
+    raise SystemExit("could not uniquely locate getPairedBluetoothDevices in BluetoothDevicesSlice.java")
+PY
+fi
+
+disc_footer_ctrl="$aosp_root/packages/apps/Settings/src/com/android/settings/connecteddevice/DiscoverableFooterPreferenceController.java"
+if [[ -f "$disc_footer_ctrl" ]]; then
+python3 - "$disc_footer_ctrl" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+orig_start = """    @Override
+    public void onStart() {
+        if (mLocalManager == null) {
+            return;
+        }"""
+patched_start = """    @Override
+    public void onStart() {
+        if (mLocalManager == null || mBluetoothAdapter == null) {
+            return;
+        }"""
+orig_stop = """    @Override
+    public void onStop() {
+        if (mLocalManager == null) {
+            return;
+        }"""
+patched_stop = """    @Override
+    public void onStop() {
+        if (mLocalManager == null || mBluetoothAdapter == null) {
+            return;
+        }"""
+updated = text
+for label, orig, patched in (("onStart", orig_start, patched_start), ("onStop", orig_stop, patched_stop)):
+    if patched not in updated:
+        if updated.count(orig) != 1:
+            raise SystemExit(f"could not uniquely locate {label} in DiscoverableFooterPreferenceController.java")
+        updated = updated.replace(orig, patched, 1)
+if updated != text:
+    path.write_text(updated)
+    print("applied Settings DiscoverableFooterPreferenceController null-BluetoothAdapter guard patch")
+else:
+    print("Settings DiscoverableFooterPreferenceController null-BluetoothAdapter guard patch is already applied")
+PY
+fi
+
+for bt_mgr_ctrl in \
+    "$aosp_root/packages/apps/Settings/src/com/android/settings/connecteddevice/PreviouslyConnectedDevicePreferenceController.java" \
+    "$aosp_root/packages/apps/Settings/src/com/android/settings/connecteddevice/SavedDeviceGroupController.java"; do
+if [[ -f "$bt_mgr_ctrl" ]]; then
+python3 - "$bt_mgr_ctrl" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+orig = "        mBluetoothAdapter = context.getSystemService(BluetoothManager.class).getAdapter();"
+patched = """        final BluetoothManager btMgr = context.getSystemService(BluetoothManager.class);
+        mBluetoothAdapter = btMgr != null ? btMgr.getAdapter() : null;"""
+if patched in text:
+    print(f"Settings {path.name} null-BluetoothManager guard patch is already applied")
+elif text.count(orig) == 1:
+    path.write_text(text.replace(orig, patched, 1))
+    print(f"applied Settings {path.name} null-BluetoothManager guard patch")
+else:
+    raise SystemExit(f"could not uniquely locate getSystemService(BluetoothManager.class) in {path.name}")
+PY
+fi
+done

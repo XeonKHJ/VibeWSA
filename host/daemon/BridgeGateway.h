@@ -67,6 +67,14 @@ public:
     void SetSharedFolderSync(SharedFolderSync* sharedSync) noexcept { m_sharedSync = sharedSync; }
     void SetDesktopIntegration(DesktopIntegration* desktop) noexcept { m_desktop = desktop; }
 
+    /** Configures default Tablet / Phone window mode preset & persistent preference file. */
+    void SetWindowModeConfig(
+        std::string initialMode,
+        std::filesystem::path stateFile,
+        bool explicitOverride = false);
+    std::string GetWindowMode() const;
+    winrt::Windows::Data::Json::JsonObject SetWindowMode(std::string_view mode, bool applyOpen);
+
     /** Sends Protocol v1.8 SetNetworkConfig to WsaBridge under m_bridgeMutex. */
     winrt::Windows::Data::Json::JsonObject SetGuestNetworkConfig(
         const winrt::Windows::Data::Json::JsonObject& payload);
@@ -119,6 +127,10 @@ private:
     std::unordered_map<uint32_t, DaemonWindowRecord> m_windows;
     std::atomic<uint32_t> m_nextWindowId{1};
 
+    mutable std::mutex m_windowModeMutex;
+    std::string m_windowMode{"tablet"};
+    std::filesystem::path m_windowModeStateFile;
+
     std::mutex m_uiProcMutex;
     HANDLE m_uiProc = nullptr;
     DWORD m_uiPid = 0;
@@ -145,6 +157,8 @@ private:
     winrt::Windows::Data::Json::JsonObject HandleScreenshotWindow(
         const winrt::Windows::Data::Json::JsonObject& req);
     winrt::Windows::Data::Json::JsonObject HandleResizeWindow(
+        const winrt::Windows::Data::Json::JsonObject& req);
+    winrt::Windows::Data::Json::JsonObject HandleWindowMode(
         const winrt::Windows::Data::Json::JsonObject& req);
     winrt::Windows::Data::Json::JsonObject HandleCtlInput(
         const winrt::Windows::Data::Json::JsonObject& req);

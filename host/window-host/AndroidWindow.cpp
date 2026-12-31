@@ -184,6 +184,12 @@ void AndroidWindow::Initialize(std::optional<PointInt32> initialPosition)
         }
     }
     baseAndroidDpi = config.densityDpi;
+    if (config.useModePreset)
+    {
+        const auto preset = ComputeModePresetPixels(config.windowMode, config.densityDpi);
+        config.width = preset.width;
+        config.height = preset.height;
+    }
 
     ResizeClient(config.width, config.height);
     if (initialPosition.has_value())
@@ -500,15 +506,131 @@ void AndroidWindow::RequestGeometry()
     }).detach();
 }
 
+HostOutputSize AndroidWindow::ComputeModePresetPixels(
+    std::string_view mode, uint32_t targetAndroidDpi) const
+{
+    const uint32_t dpi = std::clamp<uint32_t>(targetAndroidDpi, 120u, 640u);
+    // Tablet preset: 1120dp x 760dp (sw = 760dp >= 600dp -> opens directly in 2-pane landscape).
+    // Phone preset:  412dp x 840dp  (sw = 412dp < 600dp  -> compact single-pane portrait).
+    const double dpW = (mode == "phone") ? 412.0 : 1120.0;
+    const double dpH = (mode == "phone") ? 840.0 : 760.0;
+    uint32_t pxW = static_cast<uint32_t>(std::lround(dpW * static_cast<double>(dpi) / 160.0));
+    uint32_t pxH = static_cast<uint32_t>(std::lround(dpH * static_cast<double>(dpi) / 160.0));
+
+    const auto mon = hwnd
+        ? ::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        : ::MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (mon && ::GetMonitorInfoW(mon, &mi))
+    {
+        int32_t frameW = cachedBorderWidth;
+        int32_t frameH = cachedBorderHeight;
+        if (appWindow && hwnd && !::IsIconic(hwnd) && !::IsZoomed(hwnd)
+            && appWindow.Presenter().Kind() == AppWindowPresenterKind::Overlapped)
+        {
+            const auto outer = appWindow.Size();
+            const auto client = appWindow.ClientSize();
+            if (client.Width >= 64 && client.Height >= 64
+                && outer.Width >= client.Width && outer.Height >= client.Height)
+            {
+                frameW = outer.Width - client.Width;
+                frameH = outer.Height - client.Height;
+                cachedBorderWidth = frameW;
+                cachedBorderHeight = frameH;
+            }
+        }
+        if (frameW <= 0 || frameH <= 0)
+        {
+            RECT rc{0, 0, 0, 0};
+            const DWORD style = hwnd
+                ? (static_cast<DWORD>(::GetWindowLongW(hwnd, GWL_STYLE)) & ~(WS_MINIMIZE | WS_MAXIMIZE))
+                : WS_OVERLAPPEDWINDOW;
+            const DWORD exStyle = hwnd ? static_cast<DWORD>(::GetWindowLongW(hwnd, GWL_EXSTYLE)) : 0;
+            const UINT winDpi = (hwnd && ::GetDpiForWindow(hwnd) > 0)
+                ? ::GetDpiForWindow(hwnd)
+                : USER_DEFAULT_SCREEN_DPI;
+            if (::AdjustWindowRectExForDpi(&rc, style, FALSE, exStyle, winDpi))
+            {
+                frameW = std::max<int32_t>(0, rc.right - rc.left);
+                frameH = std::max<int32_t>(0, rc.bottom - rc.top);
+            }
+            else
+            {
+                frameW = 16;
+                frameH = 48;
+            }
+        }
+        const int32_t margin = 16;
+        const int32_t workW =
+            std::max<int32_t>(320, (mi.rcWork.right - mi.rcWork.left) - (frameW + margin));
+        const int32_t workH =
+            std::max<int32_t>(320, (mi.rcWork.bottom - mi.rcWork.top) - (frameH + margin));
+        pxW = std::min<uint32_t>(pxW, static_cast<uint32_t>(workW));
+        pxH = std::min<uint32_t>(pxH, static_cast<uint32_t>(workH));
+    }
+    const auto fitted = FitDisplaySize(static_cast<int32_t>(pxW), static_cast<int32_t>(pxH));
+    return HostOutputSize{fitted.width, fitted.height};
+}
+
 void AndroidWindow::ResizeClient(uint32_t targetWidth, uint32_t targetHeight)
 {
-    const auto outer = appWindow.Size();
-    const auto client = appWindow.ClientSize();
-    const int32_t borderWidth = std::max<int32_t>(0, outer.Width - client.Width);
-    const int32_t borderHeight = std::max<int32_t>(0, outer.Height - client.Height);
-    appWindow.Resize(SizeInt32{
-        static_cast<int32_t>(targetWidth) + borderWidth,
-        static_cast<int32_t>(targetHeight) + borderHeight});
+    int32_t borderWidth = cachedBorderWidth;
+    int32_t borderHeight = cachedBorderHeight;
+    const bool isMinimized = (hwnd && ::IsIconic(hwnd));
+    const bool isMaximized = (hwnd && ::IsZoomed(hwnd));
+
+    if (!isMinimized && !isMaximized && appWindow
+        && appWindow.Presenter().Kind() == AppWindowPresenterKind::Overlapped)
+    {
+        const auto outer = appWindow.Size();
+        const auto client = appWindow.ClientSize();
+        if (client.Width > 0 && client.Height > 0
+            && outer.Width >= client.Width && outer.Height >= client.Height)
+        {
+            borderWidth = outer.Width - client.Width;
+            borderHeight = outer.Height - client.Height;
+            cachedBorderWidth = borderWidth;
+            cachedBorderHeight = borderHeight;
+        }
+    }
+    if (borderWidth <= 0 && borderHeight <= 0)
+    {
+        RECT rc{0, 0, 0, 0};
+        const DWORD style = hwnd
+            ? (static_cast<DWORD>(::GetWindowLongW(hwnd, GWL_STYLE)) & ~(WS_MINIMIZE | WS_MAXIMIZE))
+            : WS_OVERLAPPEDWINDOW;
+        const DWORD exStyle = hwnd ? static_cast<DWORD>(::GetWindowLongW(hwnd, GWL_EXSTYLE)) : 0;
+        const UINT winDpi = (hwnd && ::GetDpiForWindow(hwnd) > 0)
+            ? ::GetDpiForWindow(hwnd)
+            : USER_DEFAULT_SCREEN_DPI;
+        if (::AdjustWindowRectExForDpi(&rc, style, FALSE, exStyle, winDpi))
+        {
+            borderWidth = std::max<int32_t>(0, rc.right - rc.left);
+            borderHeight = std::max<int32_t>(0, rc.bottom - rc.top);
+        }
+    }
+
+    const int32_t outerW = static_cast<int32_t>(targetWidth) + borderWidth;
+    const int32_t outerH = static_cast<int32_t>(targetHeight) + borderHeight;
+    haveSavedOuterRect = false;
+
+    if (isMinimized && hwnd)
+    {
+        // Update Win32 restored normal placement while keeping the window politely minimized
+        // so restoring from taskbar (SW_RESTORE) opens at the exact new preset dimensions.
+        WINDOWPLACEMENT wp{};
+        wp.length = sizeof(wp);
+        if (::GetWindowPlacement(hwnd, &wp))
+        {
+            wp.rcNormalPosition.right = wp.rcNormalPosition.left + outerW;
+            wp.rcNormalPosition.bottom = wp.rcNormalPosition.top + outerH;
+            ::SetWindowPlacement(hwnd, &wp);
+        }
+        return;
+    }
+
+    appWindow.Resize(SizeInt32{outerW, outerH});
 }
 
 void AndroidWindow::SaveOuterRect()

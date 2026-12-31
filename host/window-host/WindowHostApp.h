@@ -113,7 +113,12 @@ private:
     std::unique_ptr<DaemonRpcServer> m_uiRpcServer;
     std::atomic<uint32_t> m_daemonMinor{10};
     std::atomic<bool> m_launcherOpen{false};
+    std::atomic<bool> m_modeSwitchInFlight{false};
     winrt::Microsoft::UI::Xaml::Window m_launcherWindow{nullptr};
+    winrt::Microsoft::UI::Xaml::Controls::Button m_launcherModeBtn{nullptr};
+    winrt::Microsoft::UI::Xaml::Controls::TextBlock m_launcherStatusText{nullptr};
+    mutable std::mutex m_launcherModeMutex;
+    std::string m_cachedWindowMode{"tablet"};
     mutable std::mutex m_windowsMutex;
     std::string m_sessionId;
 
@@ -148,9 +153,13 @@ private:
         const winrt::Windows::Data::Json::JsonObject& req);
     winrt::Windows::Data::Json::JsonObject HandleDaemonResizeWindow(
         const winrt::Windows::Data::Json::JsonObject& req);
+    winrt::Windows::Data::Json::JsonObject HandleDaemonApplyWindowMode(
+        const winrt::Windows::Data::Json::JsonObject& req);
     winrt::Windows::Data::Json::JsonObject HandleDaemonFocusWindow(
         const winrt::Windows::Data::Json::JsonObject& req);
     void OpenLauncherWindow();
+    void UpdateLauncherModeUi(std::string mode, std::wstring statusNote = L"");
+    void SyncLauncherModeFromDaemonAsync();
     void CheckExitIfDaemonIdle();
 };
 

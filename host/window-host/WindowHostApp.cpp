@@ -201,6 +201,10 @@ JsonObject WindowHostApp::HandleDaemonUiRpc(const JsonObject& req)
     {
         return HandleDaemonResizeWindow(req);
     }
+    if (cmd == "apply_window_mode")
+    {
+        return HandleDaemonApplyWindowMode(req);
+    }
     if (cmd == "focus_window")
     {
         return HandleDaemonFocusWindow(req);
@@ -231,6 +235,8 @@ JsonObject WindowHostApp::HandleDaemonOpenWindow(const JsonObject& req)
     cfg.height = static_cast<uint32_t>(req.GetNamedNumber(L"height", 1080));
     cfg.autoDensity = req.GetNamedBoolean(L"autoDensity", false);
     cfg.autoFps = req.GetNamedBoolean(L"autoFps", false);
+    cfg.useModePreset = req.GetNamedBoolean(L"useModePreset", false);
+    cfg.windowMode = ToUtf8(req.GetNamedString(L"windowMode", L"tablet").c_str());
     cfg.densityDpi = static_cast<uint32_t>(req.GetNamedNumber(L"densityDpi", 320));
     cfg.fps = static_cast<uint32_t>(req.GetNamedNumber(L"fps", 60));
     if (req.HasKey(L"screenshotPath"))
@@ -387,6 +393,9 @@ JsonObject WindowHostApp::HandleDaemonOpenWindow(const JsonObject& req)
     resp.SetNamedValue(L"displayId", JsonValue::CreateNumberValue(static_cast<double>(win->displayId.load())));
     resp.SetNamedValue(L"width", JsonValue::CreateNumberValue(win->width.load()));
     resp.SetNamedValue(L"height", JsonValue::CreateNumberValue(win->height.load()));
+    resp.SetNamedValue(L"densityDpi", JsonValue::CreateNumberValue(win->densityDpi.load()));
+    resp.SetNamedValue(
+        L"windowMode", JsonValue::CreateStringValue(winrt::to_hstring(win->config.windowMode)));
     resp.SetNamedValue(L"firstFrame", JsonValue::CreateBooleanValue(firstFrameOk));
     resp.SetNamedValue(L"luidMatched", JsonValue::CreateBooleanValue(m_hub->LuidMatched()));
     resp.SetNamedValue(
@@ -532,6 +541,73 @@ JsonObject WindowHostApp::HandleDaemonResizeWindow(const JsonObject& req)
     return resp;
 }
 
+JsonObject WindowHostApp::HandleDaemonApplyWindowMode(const JsonObject& req)
+{
+    std::string mode = ToUtf8(req.GetNamedString(L"windowMode", L"tablet").c_str());
+    for (char& c : mode)
+    {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    if (mode != "tablet" && mode != "phone")
+    {
+        return MakeUiErr("windowMode must be 'tablet' or 'phone'");
+    }
+    const bool applyOpen = req.GetNamedBoolean(L"applyOpen", true);
+    UpdateLauncherModeUi(mode);
+
+    uint32_t applied = 0;
+    if (applyOpen)
+    {
+        std::vector<std::shared_ptr<AndroidWindow>> openWins;
+        {
+            std::lock_guard lk(m_windowsMutex);
+            openWins = m_windows;
+        }
+        for (const auto& w : openWins)
+        {
+            if (!w || w->closed.load(std::memory_order_acquire)
+                || !w->remoteOpen.load(std::memory_order_acquire))
+            {
+                continue;
+            }
+            w->config.windowMode = mode;
+            const uint32_t dpi = w->densityDpi.load(std::memory_order_acquire);
+            HostOutputSize preset{};
+            RunOnUi([&w, &preset, &mode, dpi] {
+                if (w->appWindow)
+                {
+                    const bool isMin = (w->hwnd && ::IsIconic(w->hwnd));
+                    if (!isMin && w->appWindow.Presenter().Kind() != AppWindowPresenterKind::Overlapped)
+                    {
+                        w->appWindow.SetPresenter(AppWindowPresenterKind::Overlapped);
+                    }
+                    if (!isMin)
+                    {
+                        if (const auto presenter = w->appWindow.Presenter().try_as<OverlappedPresenter>())
+                        {
+                            if (presenter.State() == OverlappedPresenterState::Maximized)
+                            {
+                                presenter.Restore();
+                            }
+                        }
+                    }
+                }
+                preset = w->ComputeModePresetPixels(mode, dpi > 0 ? dpi : w->config.densityDpi);
+                w->ResizeClient(preset.width, preset.height);
+            });
+            if (preset.width >= 64 && preset.height >= 64
+                && ApplyGeometry(*w, preset.width, preset.height, dpi))
+            {
+                ++applied;
+            }
+        }
+    }
+    auto resp = MakeUiOk();
+    resp.SetNamedValue(L"windowMode", JsonValue::CreateStringValue(winrt::to_hstring(mode)));
+    resp.SetNamedValue(L"appliedWindows", JsonValue::CreateNumberValue(applied));
+    return resp;
+}
+
 JsonObject WindowHostApp::HandleDaemonFocusWindow(const JsonObject& req)
 {
     const uint32_t winId = static_cast<uint32_t>(req.GetNamedNumber(L"windowId", 0));
@@ -578,17 +654,70 @@ JsonObject WindowHostApp::HandleDaemonFocusWindow(const JsonObject& req)
     return resp;
 }
 
+void WindowHostApp::UpdateLauncherModeUi(std::string mode, std::wstring statusNote)
+{
+    const std::string norm = (mode == "phone") ? "phone" : "tablet";
+    {
+        std::lock_guard lk(m_launcherModeMutex);
+        m_cachedWindowMode = norm;
+    }
+    const std::wstring lbl =
+        (norm == "phone") ? L"Mode: Phone (Portrait)" : L"Mode: Tablet (2-Pane)";
+    if (m_uiDispatcher)
+    {
+        m_uiDispatcher.TryEnqueue([this, lbl, statusNote] {
+            if (m_launcherOpen.load(std::memory_order_acquire) && m_launcherModeBtn)
+            {
+                m_launcherModeBtn.Content(box_value(lbl));
+            }
+            if (!statusNote.empty() && m_launcherOpen.load(std::memory_order_acquire)
+                && m_launcherStatusText)
+            {
+                m_launcherStatusText.Text(statusNote);
+            }
+        });
+    }
+}
+
+void WindowHostApp::SyncLauncherModeFromDaemonAsync()
+{
+    if (!m_daemonClient)
+    {
+        return;
+    }
+    std::thread([this] {
+        winrt::init_apartment(apartment_type::multi_threaded);
+        try
+        {
+            JsonObject req;
+            req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"window_mode"));
+            req.SetNamedValue(L"op", JsonValue::CreateStringValue(L"status"));
+            const auto resp = m_daemonClient->Call(req, std::chrono::seconds(10));
+            if (resp.GetNamedBoolean(L"ok", false))
+            {
+                UpdateLauncherModeUi(
+                    ToUtf8(resp.GetNamedString(L"windowMode", L"tablet").c_str()));
+            }
+        }
+        catch (...)
+        {
+        }
+        winrt::uninit_apartment();
+    }).detach();
+}
+
 void WindowHostApp::OpenLauncherWindow()
 {
     if (m_launcherOpen.load(std::memory_order_acquire) && m_launcherWindow)
     {
+        SyncLauncherModeFromDaemonAsync();
         m_launcherWindow.Activate();
         return;
     }
 
     auto win = Window();
     win.Title(L"WSA Android App Launcher (WHP Zero-Copy)");
-    win.AppWindow().Resize(SizeInt32{480, 680});
+    win.AppWindow().Resize(SizeInt32{560, 700});
 
     Grid root;
     root.Background(SolidColorBrush(Windows::UI::ColorHelper::FromArgb(255, 24, 24, 24)));
@@ -614,9 +743,12 @@ void WindowHostApp::OpenLauncherWindow()
     reclaimBtn.Content(box_value(L"Reclaim RAM"));
     Button sharedBtn;
     sharedBtn.Content(box_value(L"Open Shared Folder"));
+    Button modeBtn;
+    modeBtn.Content(box_value(L"Mode: Tablet (2-Pane)"));
     toolbar.Children().Append(refreshBtn);
     toolbar.Children().Append(reclaimBtn);
     toolbar.Children().Append(sharedBtn);
+    toolbar.Children().Append(modeBtn);
     layout.Children().Append(toolbar);
 
     TextBlock statusText;
@@ -876,6 +1008,76 @@ void WindowHostApp::OpenLauncherWindow()
         }).detach();
     });
 
+    m_launcherModeBtn = modeBtn;
+    m_launcherStatusText = statusText;
+    SyncLauncherModeFromDaemonAsync();
+
+    modeBtn.Click([this, modeBtn, statusText](IInspectable const&, RoutedEventArgs const&) {
+        if (m_modeSwitchInFlight.exchange(true, std::memory_order_acq_rel))
+        {
+            return;
+        }
+        modeBtn.IsEnabled(false);
+        std::string curMode;
+        {
+            std::lock_guard lk(m_launcherModeMutex);
+            curMode = m_cachedWindowMode;
+        }
+        const std::string nextMode = (curMode == "tablet") ? "phone" : "tablet";
+        statusText.Text(
+            nextMode == "tablet"
+                ? L"Switching to Tablet Mode (2-Pane Landscape)..."
+                : L"Switching to Phone Mode (Compact Portrait)...");
+        std::thread([this, modeBtn, statusText, nextMode] {
+            winrt::init_apartment(apartment_type::multi_threaded);
+            try
+            {
+                JsonObject req;
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"window_mode"));
+                req.SetNamedValue(L"op", JsonValue::CreateStringValue(L"set"));
+                req.SetNamedValue(
+                    L"mode", JsonValue::CreateStringValue(winrt::to_hstring(nextMode)));
+                req.SetNamedValue(L"applyOpen", JsonValue::CreateBooleanValue(true));
+                const auto resp = m_daemonClient->Call(req, std::chrono::seconds(45));
+                if (resp.GetNamedBoolean(L"ok", false))
+                {
+                    const uint32_t appliedWins = static_cast<uint32_t>(
+                        resp.GetNamedNumber(L"appliedWindows", 0));
+                    const std::wstring note =
+                        (nextMode == "tablet"
+                             ? L"Window Mode: Tablet (1120x760dp 2-Pane)"
+                             : L"Window Mode: Phone (412x840dp Portrait)")
+                        + (appliedWins > 0
+                               ? (L" - resized " + std::to_wstring(appliedWins) + L" open window(s)")
+                               : L"");
+                    UpdateLauncherModeUi(nextMode, note);
+                }
+                else
+                {
+                    const std::wstring err = resp.GetNamedString(L"error", L"switch failed").c_str();
+                    m_uiDispatcher.TryEnqueue([statusText, err] {
+                        statusText.Text(L"Mode switch failed: " + err);
+                    });
+                }
+            }
+            catch (const std::exception& e)
+            {
+                const auto msg = Widen(e.what());
+                m_uiDispatcher.TryEnqueue([statusText, msg] {
+                    statusText.Text(L"Mode switch error: " + msg);
+                });
+            }
+            m_uiDispatcher.TryEnqueue([this, modeBtn] {
+                if (m_launcherOpen.load(std::memory_order_acquire) && modeBtn)
+                {
+                    modeBtn.IsEnabled(true);
+                }
+                m_modeSwitchInFlight.store(false, std::memory_order_release);
+            });
+            winrt::uninit_apartment();
+        }).detach();
+    });
+
     root.DragOver([](IInspectable const&, DragEventArgs const& e) {
         if (e.DataView().Contains(StandardDataFormats::StorageItems()))
         {
@@ -941,6 +1143,12 @@ void WindowHostApp::OpenLauncherWindow()
         });
     });
 
+    win.Activated([this](IInspectable const&, WindowActivatedEventArgs const& args) {
+        if (args.WindowActivationState() != WindowActivationState::Deactivated)
+        {
+            SyncLauncherModeFromDaemonAsync();
+        }
+    });
     win.Closed([this, weakWin = winrt::make_weak(win)](IInspectable const&, WindowEventArgs const&) {
         if (auto closedWin = weakWin.get())
         {
@@ -950,6 +1158,8 @@ void WindowHostApp::OpenLauncherWindow()
             }
         }
         m_launcherOpen.store(false, std::memory_order_release);
+        m_launcherModeBtn = nullptr;
+        m_launcherStatusText = nullptr;
         m_launcherWindow = nullptr;
         CheckExitIfDaemonIdle();
     });
@@ -1362,6 +1572,7 @@ void WindowHostApp::QueueGeometry(AndroidWindow& win)
 bool WindowHostApp::ApplyGeometry(
     AndroidWindow& win, uint32_t width, uint32_t height, uint32_t densityDpi)
 {
+    std::lock_guard geomLock(win.geometryMutex);
     if (!win.remoteOpen.load(std::memory_order_acquire)
         || win.closed.load(std::memory_order_acquire))
     {

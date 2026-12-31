@@ -449,6 +449,16 @@ std::string ControlClient::Hello(uint32_t requiredMinor, std::string_view client
                   << "bridge_adb_tcp_port="
                   << static_cast<int32_t>(response.GetNamedNumber(L"adbTcpPort")) << '\n';
     }
+    if (response.HasKey(L"characteristics"))
+    {
+        m_guestCharacteristics = ToUtf8(response.GetNamedString(L"characteristics", L"").c_str());
+        m_guestLargeScreenOpt = response.GetNamedBoolean(L"largeScreenOpt", false);
+        m_guestWindowExtensionsEnabled = response.GetNamedBoolean(L"windowExtensionsEnabled", false);
+        std::cout << "bridge_characteristics=" << m_guestCharacteristics << '\n'
+                  << "bridge_large_screen_opt=" << (m_guestLargeScreenOpt ? "true" : "false") << '\n'
+                  << "bridge_window_extensions="
+                  << (m_guestWindowExtensionsEnabled ? "true" : "false") << '\n';
+    }
     return m_sessionId;
 }
 

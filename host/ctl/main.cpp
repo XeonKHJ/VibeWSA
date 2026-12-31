@@ -40,12 +40,14 @@ void PrintUsage()
         << "  uninstall <package>        uninstall user Android app & remove Start Menu shortcut\n"
         << "  launch <package> [opts]    open Android app window on persistent VM\n"
         << "    --activity NAME          optional Activity class\n"
-        << "    --width N --height N     window pixels (default 720x1080)\n"
+        << "    --mode tablet|phone      window preset (default: daemon windowMode = tablet 2-pane)\n"
+        << "    --width N --height N     explicit window pixels (overrides --mode preset)\n"
         << "    --density N|auto         Android density DPI (default auto)\n"
         << "    --fps N|auto             refresh rate Hz (default auto)\n"
         << "    --screenshot PATH        capture presented zero-copy frame PNG\n"
         << "    --wait-frame             wait for first zero-copy GPU frame before returning\n"
         << "    --extra KEY=VALUE        launch Intent string extra (repeatable)\n"
+        << "  window-mode [status|tablet|phone] [--apply-open]  query or switch Tablet/Phone preset\n"
         << "  launcher                   open native WinUI 3 Android App Launcher window\n"
         << "  close <windowId>           close Android window (VM stays alive)\n"
         << "  screenshot <winId> <path>  capture live zero-copy GPU texture PNG of window\n"
@@ -346,6 +348,11 @@ int wmain(int argc, wchar_t** argv)
                 {
                     launchAfter = true;
                 }
+                else
+                {
+                    std::cerr << "unknown install-apk option: " << Narrow(opt) << '\n';
+                    return 2;
+                }
             }
             req.SetNamedValue(L"launchAfter", JsonValue::CreateBooleanValue(launchAfter));
             req.SetNamedValue(L"waitForFrame", JsonValue::CreateBooleanValue(true));
@@ -354,9 +361,9 @@ int wmain(int argc, wchar_t** argv)
         }
         else if (cmd == "uninstall")
         {
-            if (idx >= argc)
+            if (idx >= argc || idx + 1 < argc)
             {
-                std::cerr << "uninstall requires <package>\n";
+                std::cerr << "uninstall requires exactly <package>\n";
                 return 2;
             }
             req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"uninstall"));
@@ -365,7 +372,7 @@ int wmain(int argc, wchar_t** argv)
         }
         else if (cmd == "launch")
         {
-            if (idx >= argc)
+            if (idx >= argc || argv[idx][0] == L'-')
             {
                 std::cerr << "launch requires <package>\n";
                 return 2;
@@ -374,69 +381,111 @@ int wmain(int argc, wchar_t** argv)
             req.SetNamedValue(L"packageName", JsonValue::CreateStringValue(argv[idx++]));
             JsonObject extras;
             bool hasExtras = false;
+            auto needOptVal = [&](std::wstring_view flag) -> std::wstring_view {
+                if (idx >= argc)
+                {
+                    throw std::invalid_argument("missing value for " + Narrow(flag));
+                }
+                return argv[idx++];
+            };
             while (idx < argc)
             {
                 const std::wstring_view opt = argv[idx++];
-                if (opt == L"--activity" && idx < argc)
+                if (opt == L"--activity")
                 {
-                    req.SetNamedValue(L"activity", JsonValue::CreateStringValue(argv[idx++]));
+                    req.SetNamedValue(L"activity", JsonValue::CreateStringValue(needOptVal(opt)));
                 }
-                else if (opt == L"--width" && idx < argc)
+                else if (opt == L"--mode")
+                {
+                    std::string m = Narrow(needOptVal(opt));
+                    for (char& c : m)
+                    {
+                        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                    }
+                    if (m != "tablet" && m != "phone")
+                    {
+                        std::cerr << "invalid --mode '" << m << "' (expected tablet or phone)\n";
+                        return 2;
+                    }
+                    req.SetNamedValue(L"windowMode", JsonValue::CreateStringValue(winrt::to_hstring(m)));
+                }
+                else if (opt == L"--width")
                 {
                     req.SetNamedValue(
-                        L"width", JsonValue::CreateNumberValue(std::stoul(Narrow(argv[idx++]))));
+                        L"width", JsonValue::CreateNumberValue(std::stoul(Narrow(needOptVal(opt)))));
                 }
-                else if (opt == L"--height" && idx < argc)
+                else if (opt == L"--height")
                 {
                     req.SetNamedValue(
-                        L"height", JsonValue::CreateNumberValue(std::stoul(Narrow(argv[idx++]))));
+                        L"height", JsonValue::CreateNumberValue(std::stoul(Narrow(needOptVal(opt)))));
                 }
-                else if (opt == L"--density" && idx < argc)
+                else if (opt == L"--density")
                 {
-                    const std::wstring_view val = argv[idx++];
-                    if (val == L"auto")
+                    std::string val = Narrow(needOptVal(opt));
+                    for (char& c : val)
+                    {
+                        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                    }
+                    if (val == "auto")
                     {
                         req.SetNamedValue(L"autoDensity", JsonValue::CreateBooleanValue(true));
                     }
                     else
                     {
                         req.SetNamedValue(
-                            L"densityDpi", JsonValue::CreateNumberValue(std::stoul(Narrow(val))));
+                            L"densityDpi", JsonValue::CreateNumberValue(std::stoul(val)));
                     }
                 }
-                else if (opt == L"--fps" && idx < argc)
+                else if (opt == L"--fps")
                 {
-                    const std::wstring_view val = argv[idx++];
-                    if (val == L"auto")
+                    std::string val = Narrow(needOptVal(opt));
+                    for (char& c : val)
+                    {
+                        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                    }
+                    if (val == "auto")
                     {
                         req.SetNamedValue(L"autoFps", JsonValue::CreateBooleanValue(true));
                     }
                     else
                     {
                         req.SetNamedValue(
-                            L"fps", JsonValue::CreateNumberValue(std::stoul(Narrow(val))));
+                            L"fps", JsonValue::CreateNumberValue(std::stoul(val)));
                     }
                 }
-                else if (opt == L"--screenshot" && idx < argc)
+                else if (opt == L"--screenshot")
                 {
-                    req.SetNamedValue(L"screenshotPath", JsonValue::CreateStringValue(argv[idx++]));
+                    req.SetNamedValue(
+                        L"screenshotPath", JsonValue::CreateStringValue(needOptVal(opt)));
                 }
                 else if (opt == L"--wait-frame")
                 {
                     req.SetNamedValue(L"waitForFrame", JsonValue::CreateBooleanValue(true));
                 }
-                else if (opt == L"--extra" && idx < argc)
+                else if (opt == L"--extra")
                 {
-                    const std::string kv = Narrow(argv[idx++]);
+                    const std::string kv = Narrow(needOptVal(opt));
                     const auto eq = kv.find('=');
-                    if (eq != std::string::npos && eq > 0)
+                    if (eq == std::string::npos || eq == 0)
                     {
-                        extras.SetNamedValue(
-                            winrt::to_hstring(kv.substr(0, eq)),
-                            JsonValue::CreateStringValue(winrt::to_hstring(kv.substr(eq + 1))));
-                        hasExtras = true;
+                        std::cerr << "--extra requires KEY=VALUE\n";
+                        return 2;
                     }
+                    extras.SetNamedValue(
+                        winrt::to_hstring(kv.substr(0, eq)),
+                        JsonValue::CreateStringValue(winrt::to_hstring(kv.substr(eq + 1))));
+                    hasExtras = true;
                 }
+                else
+                {
+                    std::cerr << "unknown launch option: " << Narrow(opt) << '\n';
+                    return 2;
+                }
+            }
+            if (req.HasKey(L"width") != req.HasKey(L"height"))
+            {
+                std::cerr << "launch requires both --width and --height when specifying explicit size\n";
+                return 2;
             }
             if (hasExtras)
             {
@@ -447,8 +496,66 @@ int wmain(int argc, wchar_t** argv)
         }
         else if (cmd == "launcher")
         {
+            if (idx < argc)
+            {
+                std::cerr << "launcher takes no extra arguments\n";
+                return 2;
+            }
             req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"launcher"));
             allowAutoStart = true;
+        }
+        else if (cmd == "window-mode")
+        {
+            req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"window_mode"));
+            std::string sub = "status";
+            if (idx < argc)
+            {
+                if (argv[idx][0] == L'-')
+                {
+                    std::cerr << "window-mode expects [status|tablet|phone] [--apply-open]\n";
+                    return 2;
+                }
+                sub = Narrow(argv[idx++]);
+                for (char& c : sub)
+                {
+                    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                }
+            }
+            if (sub == "status")
+            {
+                if (idx < argc)
+                {
+                    std::cerr << "window-mode status takes no extra options\n";
+                    return 2;
+                }
+                req.SetNamedValue(L"op", JsonValue::CreateStringValue(L"status"));
+            }
+            else if (sub == "tablet" || sub == "phone")
+            {
+                req.SetNamedValue(L"op", JsonValue::CreateStringValue(L"set"));
+                req.SetNamedValue(L"mode", JsonValue::CreateStringValue(winrt::to_hstring(sub)));
+                bool applyOpen = false;
+                while (idx < argc)
+                {
+                    const std::wstring_view opt = argv[idx++];
+                    if (opt == L"--apply-open")
+                    {
+                        applyOpen = true;
+                    }
+                    else
+                    {
+                        std::cerr << "unknown window-mode option: " << Narrow(opt) << '\n';
+                        return 2;
+                    }
+                }
+                req.SetNamedValue(L"applyOpen", JsonValue::CreateBooleanValue(applyOpen));
+                timeout = std::chrono::seconds(45);
+            }
+            else
+            {
+                std::cerr << "window-mode expects [status|tablet|phone] [--apply-open]\n";
+                return 2;
+            }
         }
         else if (cmd == "close")
         {
@@ -495,6 +602,11 @@ int wmain(int argc, wchar_t** argv)
                     req.SetNamedValue(
                         L"densityDpi",
                         JsonValue::CreateNumberValue(std::stoul(Narrow(argv[idx++]))));
+                }
+                else
+                {
+                    std::cerr << "unknown or incomplete resize option: " << Narrow(opt) << '\n';
+                    return 2;
                 }
             }
             timeout = std::chrono::seconds(40);
@@ -950,6 +1062,16 @@ int wmain(int argc, wchar_t** argv)
         const auto resp = client.Call(req, timeout);
         std::cout << ToUtf8(resp.Stringify().c_str()) << '\n';
         return resp.GetNamedBoolean(L"ok", false) ? 0 : 1;
+    }
+    catch (const std::invalid_argument& e)
+    {
+        std::cerr << "wsa-ctl argument error: " << e.what() << '\n';
+        return 2;
+    }
+    catch (const std::out_of_range& e)
+    {
+        std::cerr << "wsa-ctl argument out of range: " << e.what() << '\n';
+        return 2;
     }
     catch (const std::exception& e)
     {

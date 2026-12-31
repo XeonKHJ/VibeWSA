@@ -291,6 +291,7 @@ JsonObject BridgeGateway::HandleRpc(const JsonObject& req)
     if (cmd == "close_window") return HandleCloseWindow(req);
     if (cmd == "screenshot_window") return HandleScreenshotWindow(req);
     if (cmd == "resize_window") return HandleResizeWindow(req);
+    if (cmd == "window_mode") return HandleWindowMode(req);
     if (cmd == "ctl_input") return HandleCtlInput(req);
     if (cmd == "win_prepare_scanout") return HandleWinPrepareScanout(req);
     if (cmd == "win_open_app") return HandleWinOpenApp(req);
@@ -347,6 +348,22 @@ JsonObject BridgeGateway::HandleStatus()
     obj.SetNamedValue(L"hostGuid", JsonValue::CreateStringValue(winrt::to_hstring(m_vm.HostGuid())));
     obj.SetNamedValue(L"sessionId", JsonValue::CreateStringValue(winrt::to_hstring(SessionId())));
     obj.SetNamedValue(L"protocolMinor", JsonValue::CreateNumberValue(NegotiatedMinor()));
+    obj.SetNamedValue(L"windowMode", JsonValue::CreateStringValue(winrt::to_hstring(GetWindowMode())));
+    {
+        std::lock_guard lk(m_bridgeMutex);
+        if (m_control && !m_control->GuestCharacteristics().empty())
+        {
+            obj.SetNamedValue(
+                L"guestCharacteristics",
+                JsonValue::CreateStringValue(winrt::to_hstring(m_control->GuestCharacteristics())));
+            obj.SetNamedValue(
+                L"guestLargeScreenOpt",
+                JsonValue::CreateBooleanValue(m_control->GuestLargeScreenOpt()));
+            obj.SetNamedValue(
+                L"guestWindowExtensionsEnabled",
+                JsonValue::CreateBooleanValue(m_control->GuestWindowExtensionsEnabled()));
+        }
+    }
     obj.SetNamedValue(
         L"activeWindows", JsonValue::CreateNumberValue(static_cast<double>(ActiveWindowCount())));
     obj.SetNamedValue(
@@ -721,6 +738,25 @@ JsonObject BridgeGateway::HandleLaunch(const JsonObject& req)
     {
         return MakeErr("launch requires packageName");
     }
+    const bool hasWidth = req.HasKey(L"width");
+    const bool hasHeight = req.HasKey(L"height");
+    if (hasWidth != hasHeight)
+    {
+        return MakeErr("launch requires both width and height when specifying explicit dimensions");
+    }
+    std::string effectiveMode = GetWindowMode();
+    if (req.HasKey(L"windowMode"))
+    {
+        effectiveMode = ToUtf8(req.GetNamedString(L"windowMode", L"").c_str());
+        for (char& c : effectiveMode)
+        {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        if (effectiveMode != "tablet" && effectiveMode != "phone")
+        {
+            return MakeErr("invalid windowMode '" + effectiveMode + "' (expected tablet or phone)");
+        }
+    }
 
     // Always restore full VM RAM before opening an Android window
     m_memGov.DeflateForActivity();
@@ -788,6 +824,19 @@ JsonObject BridgeGateway::HandleLaunch(const JsonObject& req)
     JsonObject uiReq = JsonObject::Parse(req.Stringify());
     uiReq.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"open_window"));
     uiReq.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(winId));
+    uiReq.SetNamedValue(L"windowMode", JsonValue::CreateStringValue(winrt::to_hstring(effectiveMode)));
+    uiReq.SetNamedValue(L"useModePreset", JsonValue::CreateBooleanValue(!hasWidth && !hasHeight));
+    if (!hasWidth && !hasHeight)
+    {
+        if (!req.HasKey(L"densityDpi") && !req.HasKey(L"autoDensity"))
+        {
+            uiReq.SetNamedValue(L"autoDensity", JsonValue::CreateBooleanValue(true));
+        }
+        if (!req.HasKey(L"fps") && !req.HasKey(L"autoFps"))
+        {
+            uiReq.SetNamedValue(L"autoFps", JsonValue::CreateBooleanValue(true));
+        }
+    }
 
     for (int attempt = 0; attempt < 2; ++attempt)
     {
@@ -879,6 +928,158 @@ JsonObject BridgeGateway::HandleResizeWindow(const JsonObject& req)
     JsonObject uiReq = JsonObject::Parse(req.Stringify());
     uiReq.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"resize_window"));
     return uiClient.Call(uiReq, std::chrono::seconds(35));
+}
+
+void BridgeGateway::SetWindowModeConfig(
+    std::string initialMode, std::filesystem::path stateFile, bool explicitOverride)
+{
+    auto normalize = [](std::string s) -> std::string {
+        while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ' || s.back() == '\t'))
+        {
+            s.pop_back();
+        }
+        for (char& c : s)
+        {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        return (s == "phone") ? "phone" : "tablet";
+    };
+
+    std::lock_guard lk(m_windowModeMutex);
+    m_windowModeStateFile = std::move(stateFile);
+    if (explicitOverride)
+    {
+        m_windowMode = normalize(std::move(initialMode));
+        if (!m_windowModeStateFile.empty())
+        {
+            std::error_code ec;
+            if (m_windowModeStateFile.has_parent_path())
+            {
+                std::filesystem::create_directories(m_windowModeStateFile.parent_path(), ec);
+            }
+            std::ofstream out(m_windowModeStateFile, std::ios::binary | std::ios::trunc);
+            if (out)
+            {
+                out << m_windowMode << '\n';
+            }
+        }
+        return;
+    }
+
+    if (!m_windowModeStateFile.empty() && std::filesystem::is_regular_file(m_windowModeStateFile))
+    {
+        std::ifstream in(m_windowModeStateFile, std::ios::binary);
+        std::string saved;
+        if (in && std::getline(in, saved))
+        {
+            m_windowMode = normalize(std::move(saved));
+            return;
+        }
+    }
+    m_windowMode = normalize(std::move(initialMode));
+}
+
+std::string BridgeGateway::GetWindowMode() const
+{
+    std::lock_guard lk(m_windowModeMutex);
+    return m_windowMode;
+}
+
+JsonObject BridgeGateway::SetWindowMode(std::string_view mode, bool applyOpen)
+{
+    std::string norm(mode);
+    for (char& c : norm)
+    {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    if (norm != "tablet" && norm != "phone")
+    {
+        return MakeErr("windowMode must be 'tablet' or 'phone'");
+    }
+
+    std::string prevMode;
+    {
+        std::lock_guard lk(m_windowModeMutex);
+        prevMode = m_windowMode;
+        m_windowMode = norm;
+        if (!m_windowModeStateFile.empty())
+        {
+            std::error_code ec;
+            if (m_windowModeStateFile.has_parent_path())
+            {
+                std::filesystem::create_directories(m_windowModeStateFile.parent_path(), ec);
+            }
+            std::ofstream out(m_windowModeStateFile, std::ios::binary | std::ios::trunc);
+            if (out)
+            {
+                out << m_windowMode << '\n';
+            }
+        }
+    }
+
+    uint32_t appliedCount = 0;
+    bool uiAlive = false;
+    {
+        std::lock_guard lk(m_uiProcMutex);
+        uiAlive = IsWindowHostAliveLocked();
+    }
+    if (uiAlive)
+    {
+        try
+        {
+            // Always notify live wsa-window-host so an open App Launcher refreshes its Mode: button
+            // immediately even when applyOpen == false, and resizes open windows when applyOpen == true.
+            DaemonRpcClient uiClient(UiPipePath());
+            JsonObject uiReq;
+            uiReq.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"apply_window_mode"));
+            uiReq.SetNamedValue(L"windowMode", JsonValue::CreateStringValue(winrt::to_hstring(norm)));
+            uiReq.SetNamedValue(L"applyOpen", JsonValue::CreateBooleanValue(applyOpen));
+            const auto uiResp = uiClient.Call(
+                uiReq, applyOpen ? std::chrono::seconds(45) : std::chrono::seconds(5));
+            if (applyOpen && uiResp.GetNamedBoolean(L"ok", false))
+            {
+                appliedCount = static_cast<uint32_t>(uiResp.GetNamedNumber(L"appliedWindows", 0));
+            }
+        }
+        catch (...)
+        {
+        }
+    }
+
+    auto resp = MakeOk();
+    resp.SetNamedValue(L"windowMode", JsonValue::CreateStringValue(winrt::to_hstring(norm)));
+    resp.SetNamedValue(L"previousMode", JsonValue::CreateStringValue(winrt::to_hstring(prevMode)));
+    resp.SetNamedValue(L"applyOpen", JsonValue::CreateBooleanValue(applyOpen));
+    resp.SetNamedValue(L"appliedWindows", JsonValue::CreateNumberValue(appliedCount));
+    resp.SetNamedValue(
+        L"activeWindows", JsonValue::CreateNumberValue(static_cast<double>(ActiveWindowCount())));
+    return resp;
+}
+
+JsonObject BridgeGateway::HandleWindowMode(const JsonObject& req)
+{
+    const std::string op = ToUtf8(req.GetNamedString(L"op", L"status").c_str());
+    if (op == "set")
+    {
+        const std::string mode = ToUtf8(req.GetNamedString(L"mode", L"").c_str());
+        const bool applyOpen = req.GetNamedBoolean(L"applyOpen", false);
+        return SetWindowMode(mode, applyOpen);
+    }
+
+    auto resp = MakeOk();
+    resp.SetNamedValue(
+        L"windowMode", JsonValue::CreateStringValue(winrt::to_hstring(GetWindowMode())));
+    JsonObject tabDp;
+    tabDp.SetNamedValue(L"width", JsonValue::CreateNumberValue(1120));
+    tabDp.SetNamedValue(L"height", JsonValue::CreateNumberValue(760));
+    resp.SetNamedValue(L"tabletPresetDp", tabDp);
+    JsonObject phDp;
+    phDp.SetNamedValue(L"width", JsonValue::CreateNumberValue(412));
+    phDp.SetNamedValue(L"height", JsonValue::CreateNumberValue(840));
+    resp.SetNamedValue(L"phonePresetDp", phDp);
+    resp.SetNamedValue(
+        L"activeWindows", JsonValue::CreateNumberValue(static_cast<double>(ActiveWindowCount())));
+    return resp;
 }
 
 JsonObject BridgeGateway::HandleCtlInput(const JsonObject& req)

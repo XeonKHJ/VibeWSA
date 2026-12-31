@@ -247,6 +247,9 @@ public:
 
     const std::string& SessionId() const noexcept { return m_sessionId; }
     uint32_t NegotiatedMinor() const noexcept { return m_negotiatedMinor; }
+    const std::string& GuestCharacteristics() const noexcept { return m_guestCharacteristics; }
+    bool GuestLargeScreenOpt() const noexcept { return m_guestLargeScreenOpt; }
+    bool GuestWindowExtensionsEnabled() const noexcept { return m_guestWindowExtensionsEnabled; }
 
 private:
     std::mutex m_requestMutex;
@@ -254,6 +257,9 @@ private:
     uint32_t m_nextRequestId = 1;
     std::string m_sessionId;
     uint32_t m_negotiatedMinor = 0;
+    std::string m_guestCharacteristics;
+    bool m_guestLargeScreenOpt = false;
+    bool m_guestWindowExtensionsEnabled = false;
 
     winrt::Windows::Data::Json::JsonObject Request(
         uint16_t type,

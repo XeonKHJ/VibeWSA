@@ -282,7 +282,12 @@ final class BridgeSession implements Runnable {
                     .put("secure", SystemProperties.getBoolean("ro.secure", false))
                     .put("debuggable", Build.IS_DEBUGGABLE)
                     .put("selinuxEnforced", SELinux.isSELinuxEnforced())
-                    .put("adbTcpPort", SystemProperties.getInt("persist.adb.tcp.port", -1)));
+                    .put("adbTcpPort", SystemProperties.getInt("persist.adb.tcp.port", -1))
+                    .put("characteristics", SystemProperties.get("ro.build.characteristics", ""))
+                    .put("largeScreenOpt", SystemProperties.getBoolean(
+                            "persist.settings.large_screen_opt.enabled", false))
+                    .put("windowExtensionsEnabled", SystemProperties.getBoolean(
+                            "persist.wm.extensions.enabled", false)));
         } catch (JSONException e) {
             throw new IllegalStateException(e);
         }

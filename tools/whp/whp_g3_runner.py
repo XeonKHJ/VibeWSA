@@ -460,7 +460,11 @@ def main() -> int:
                 ctl_exe, daemon_pipe, "screenshot", str(win_id), str(log_dir / "g3-02-notif-permission-dialog.png")
             )
             top_dump = console.run_sh("su 0 dumpsys activity top")
-            allow_pt = g2.find_permission_allow_center(top_dump, 720, 1080)
+            allow_pt = g2.find_permission_allow_center(
+                top_dump,
+                int(lnk_launch_resp.get("width", 720)),
+                int(lnk_launch_resp.get("height", 1080)),
+            )
             if allow_pt is None:
                 raise RuntimeError(
                     f"Could not locate POST_NOTIFICATIONS allow button in dumpsys activity top:\n{top_dump[-2500:]}"
@@ -683,6 +687,7 @@ def main() -> int:
                 daemon_proc.kill()
         daemon_out.close()
         daemon_err.close()
+        shutil.rmtree(work_disks, ignore_errors=True)
 
     time.sleep(0.8)
     for exe_name in ("adb.exe", "crosvm.exe", "wsa-daemon.exe", "wsa-window-host.exe"):

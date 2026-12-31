@@ -12,6 +12,7 @@ TARGET_USES_CF_RILD := false
 LOCAL_USE_VENDOR_AUDIO_CONFIGURATION := true
 
 $(call inherit-product, device/google/cuttlefish/vsoc_x86_64_only/phone/aosp_cf.mk)
+$(call inherit-product, $(SRC_TARGET_DIR)/product/large_screen_common.mk)
 $(call inherit-product, hardware/interfaces/audio/aidl/default/audio_effects.mk)
 $(call soong_config_set_bool,cuttlefish_config,use_general_files,false)
 $(call soong_config_set_bool,cuttlefish_config,use_audio_policy,false)
@@ -24,6 +25,7 @@ PRODUCT_DEVICE := wsa_whp_x86_64
 PRODUCT_MANUFACTURER := WSA
 PRODUCT_BRAND := Android
 PRODUCT_MODEL := WSA WHP x86_64
+PRODUCT_CHARACTERISTICS := tablet,nosdcard
 
 PRODUCT_PACKAGES := $(filter-out \
     device_google_cuttlefish_shared_config_init_vendor_rc \
@@ -47,6 +49,9 @@ PRODUCT_PACKAGES += \
     wsa_whp_audio_policy_cfg \
     wsa_whp_primary_audio_policy_cfg \
     wsa_whp_overlay_frameworks_base_core \
+    wsa_whp_overlay_settings \
+    androidx.window.extensions \
+    androidx.window.sidecar \
     WsaBridge
 
 PRODUCT_COPY_FILES += \
@@ -59,7 +64,10 @@ PRODUCT_VENDOR_PROPERTIES += \
     ro.radio.noril=1
 
 PRODUCT_PRODUCT_PROPERTIES += \
-    ro.lockscreen.disable.default=true
+    ro.lockscreen.disable.default=true \
+    persist.wm.extensions.enabled=true \
+    persist.wm.extensions.activity_embedding_guard_with_android_15=false \
+    persist.settings.large_screen_opt.enabled=true
 
 ifeq ($(TARGET_BUILD_VARIANT),user)
 PRODUCT_PRODUCT_PROPERTIES := $(filter-out \

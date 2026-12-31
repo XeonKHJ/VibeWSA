@@ -28,6 +28,8 @@ public:
         std::function<void()> onOpenLauncher;
         std::function<void()> onOpenSharedFolder;
         std::function<void()> onReclaimMemory;
+        std::function<std::string()> onQueryWindowMode;
+        std::function<void(std::string)> onSetWindowMode;
         std::function<std::wstring()> onQueryTooltip;
         std::function<void()> onShutdown;
     };

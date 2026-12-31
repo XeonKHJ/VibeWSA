@@ -9,6 +9,8 @@ constexpr UINT kMenuLauncher = 1001;
 constexpr UINT kMenuReclaim = 1002;
 constexpr UINT kMenuShutdown = 1003;
 constexpr UINT kMenuSharedFolder = 1004;
+constexpr UINT kMenuModeTablet = 1005;
+constexpr UINT kMenuModePhone = 1006;
 }  // namespace
 
 TrayIcon::TrayIcon(Callbacks callbacks) : m_callbacks(std::move(callbacks)) {}
@@ -117,8 +119,23 @@ LRESULT CALLBACK TrayIcon::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             HMENU menu = ::CreatePopupMenu();
             if (menu)
             {
+                const std::string curMode = self->m_callbacks.onQueryWindowMode
+                    ? self->m_callbacks.onQueryWindowMode()
+                    : std::string("tablet");
                 ::AppendMenuW(menu, MF_STRING, kMenuLauncher, L"Open Android App Launcher...");
                 ::AppendMenuW(menu, MF_STRING, kMenuSharedFolder, L"Open Windows Shared Folder...");
+                ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                ::AppendMenuW(
+                    menu,
+                    MF_STRING | (curMode == "tablet" ? MF_CHECKED : 0),
+                    kMenuModeTablet,
+                    L"Window Mode: Tablet (2-Pane Landscape)");
+                ::AppendMenuW(
+                    menu,
+                    MF_STRING | (curMode == "phone" ? MF_CHECKED : 0),
+                    kMenuModePhone,
+                    L"Window Mode: Phone (Compact Portrait)");
+                ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
                 ::AppendMenuW(menu, MF_STRING, kMenuReclaim, L"Reclaim Idle Memory Now");
                 ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
                 ::AppendMenuW(menu, MF_STRING, kMenuShutdown, L"Shutdown Android Subsystem");
@@ -135,6 +152,14 @@ LRESULT CALLBACK TrayIcon::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                 else if (chosen == kMenuSharedFolder && self->m_callbacks.onOpenSharedFolder)
                 {
                     std::thread(self->m_callbacks.onOpenSharedFolder).detach();
+                }
+                else if (chosen == kMenuModeTablet && self->m_callbacks.onSetWindowMode)
+                {
+                    std::thread([cb = self->m_callbacks.onSetWindowMode] { cb("tablet"); }).detach();
+                }
+                else if (chosen == kMenuModePhone && self->m_callbacks.onSetWindowMode)
+                {
+                    std::thread([cb = self->m_callbacks.onSetWindowMode] { cb("phone"); }).detach();
                 }
                 else if (chosen == kMenuReclaim && self->m_callbacks.onReclaimMemory)
                 {

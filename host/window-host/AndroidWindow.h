@@ -26,6 +26,8 @@ struct WindowConfig
     uint32_t fps = 60;
     bool autoDensity = false;
     bool autoFps = false;
+    bool useModePreset = false;
+    std::string windowMode = "tablet";
     std::wstring title;
 };
 
@@ -65,6 +67,9 @@ struct AndroidWindow : std::enable_shared_from_this<AndroidWindow>
     HWND hwnd{};
 
     uint32_t baseAndroidDpi = 320;
+    mutable int32_t cachedBorderWidth = 0;
+    mutable int32_t cachedBorderHeight = 0;
+    std::mutex geometryMutex;
     winrt::Windows::Graphics::RectInt32 savedOuterRect{};
     bool haveSavedOuterRect{};
     bool imeComposing{};
@@ -108,6 +113,7 @@ struct AndroidWindow : std::enable_shared_from_this<AndroidWindow>
     void Initialize(std::optional<winrt::Windows::Graphics::PointInt32> initialPosition);
     void ConfigureEvents();
     void RequestGeometry();
+    HostOutputSize ComputeModePresetPixels(std::string_view mode, uint32_t targetAndroidDpi) const;
     void ResizeClient(uint32_t targetWidth, uint32_t targetHeight);
     void SaveOuterRect();
     void Maximize();

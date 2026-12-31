@@ -1183,8 +1183,8 @@ AOSP_SOURCE_ROOT=~/aosp/src bash tools/verify-aosp-tree.sh
 cd ~/aosp/src
 source build/envsetup.sh
 lunch aosp_whp_x86_64-cp4a-userdebug
-# 首次全量用 m -j8；仅更新 WsaBridge 时可增量：
-m -j8 WsaBridge systemextimage
+# 首次全量或切换 PRODUCT_CHARACTERISTICS 时用 m -j8；仅增量更新 WsaBridge/Settings RRO 时：
+m -j8 WsaBridge wsa_whp_overlay_settings androidx.window.extensions androidx.window.sidecar systemextimage productimage
 
 cd "$WSA_REPO"
 WSA_PACKAGE_OVERWRITE=1 \
@@ -1231,6 +1231,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-g2.ps1
 
 # G3 Windows 桌面深度集成（开始菜单 .lnk/.ico 同步、无包名 .apk 双击安装、Android 通知 -> Windows Toast 点击直达与卸载清理）验收
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-g3.ps1
+
+# G3b 原生平板大屏双栏（ActivityEmbedding、tablet,nosdcard 特征、动态拖拽折合/展开与平板/手机窗口模式切换）验收
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-g3b.ps1
 ```
 
 日常启动常驻守护进程与操作剪贴板/共享目录/原生音频（0 ADB）：
@@ -1239,8 +1242,12 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-g3.ps1
 # 后台启动 wsa-daemon（默认开启 virtio-snd WASAPI 音频回放与麦克风直通；可用 --no-audio 或 --no-audio-capture 关闭）
 Start-Process host\daemon\bin\Release\x64\wsa-daemon.exe -ArgumentList "--tray"
 
-# 打开原生应用启动器或直接拉起 Android 应用
+# 打开原生应用启动器或直接拉起 Android 应用（默认平板大屏双栏模式，可通过 window-mode 或 --mode tablet|phone 切换）
 host\ctl\bin\Release\x64\wsa-ctl.exe launcher
+host\ctl\bin\Release\x64\wsa-ctl.exe window-mode status
+host\ctl\bin\Release\x64\wsa-ctl.exe launch com.android.settings --wait-frame
+host\ctl\bin\Release\x64\wsa-ctl.exe window-mode phone --apply-open
+host\ctl\bin\Release\x64\wsa-ctl.exe window-mode tablet --apply-open
 host\ctl\bin\Release\x64\wsa-ctl.exe launch com.android.documentsui --width 960 --height 720 --density 200 --wait-frame
 
 # 安装任意本地 .apk（自动解析包名、同步开始菜单快捷方式与 .ico 图标，等价双击 .apk）及卸载清理
