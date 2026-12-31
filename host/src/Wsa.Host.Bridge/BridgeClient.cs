@@ -157,16 +157,21 @@ public sealed class BridgeClient : IDisposable
 
     public JsonObject ListApps() => Request(BridgeProtocol.ListApps, new JsonObject(), BridgeProtocol.RequestTimeout);
 
-    /// <summary>Streams an APK and waits for PackageInstaller's result.</summary>
-    public JsonObject Install(string apkPath, string packageName, string? sha256Override = null)
+    /// <summary>Streams an APK and waits for PackageInstaller's result (packageName may be empty on v1.10+).</summary>
+    public JsonObject Install(string apkPath, string packageName = "", string? sha256Override = null)
     {
         var bytes = File.ReadAllBytes(apkPath);
         var sha256 = sha256Override ?? Convert.ToHexStringLower(SHA256.HashData(bytes));
         var requestId = NextRequestId();
+        var beginObj = new JsonObject { ["size"] = bytes.LongLength, ["sha256"] = sha256 };
+        if (!string.IsNullOrEmpty(packageName))
+        {
+            beginObj["packageName"] = packageName;
+        }
         Exchange(
             BridgeProtocol.InstallBegin,
             requestId,
-            Json(new JsonObject { ["packageName"] = packageName, ["size"] = bytes.LongLength, ["sha256"] = sha256 }),
+            Json(beginObj),
             BridgeProtocol.RequestTimeout);
         for (var offset = 0; offset < bytes.Length; offset += BridgeProtocol.MaxData)
         {
@@ -176,6 +181,34 @@ public sealed class BridgeClient : IDisposable
 
         return Exchange(BridgeProtocol.InstallCommit, requestId, Json(new JsonObject()), BridgeProtocol.InstallCommitTimeout);
     }
+
+    public JsonObject UninstallApp(string packageName) =>
+        Request(
+            BridgeProtocol.UninstallApp,
+            new JsonObject { ["packageName"] = packageName },
+            TimeSpan.FromSeconds(60));
+
+    public byte[] GetAppIcon(string packageName, string? activity = null, int size = 128)
+    {
+        var payload = new JsonObject { ["packageName"] = packageName, ["size"] = size };
+        if (!string.IsNullOrEmpty(activity))
+        {
+            payload["activity"] = activity;
+        }
+        return ExchangeBinary(BridgeProtocol.GetAppIcon, NextRequestId(), Json(payload), BridgeProtocol.RequestTimeout);
+    }
+
+    public JsonObject GetNotifications(long afterSeq = 0) =>
+        Request(
+            BridgeProtocol.GetNotifications,
+            new JsonObject { ["afterSeq"] = afterSeq },
+            BridgeProtocol.RequestTimeout);
+
+    public JsonObject NotificationAction(string action, string key, int displayId = 0) =>
+        Request(
+            BridgeProtocol.NotificationAction,
+            new JsonObject { ["action"] = action, ["key"] = key, ["displayId"] = displayId },
+            BridgeProtocol.RequestTimeout);
 
     public JsonObject OpenApp(
         long windowId,
@@ -351,7 +384,10 @@ public sealed class BridgeClient : IDisposable
 
     public void Dispose() => transport.Dispose();
 
-    private JsonObject Exchange(ushort type, uint requestId, byte[] payload, TimeSpan timeout)
+    private JsonObject Exchange(ushort type, uint requestId, byte[] payload, TimeSpan timeout) =>
+        ParseJson(ExchangeBinary(type, requestId, payload, timeout));
+
+    private byte[] ExchangeBinary(ushort type, uint requestId, byte[] payload, TimeSpan timeout)
     {
         SendFrame(type, requestId, payload);
         var deadline = Stopwatch.StartNew();
@@ -385,7 +421,7 @@ public sealed class BridgeClient : IDisposable
                 throw new InvalidDataException($"unexpected response type 0x{frame.Type:x4} for request type 0x{type:x4}");
             }
 
-            return ParseJson(frame.Payload);
+            return frame.Payload;
         }
     }
 

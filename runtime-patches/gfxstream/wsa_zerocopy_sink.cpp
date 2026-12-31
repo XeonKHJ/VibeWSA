@@ -571,16 +571,30 @@ DisplayVk::PostResult WsaZeroCopySink::post(const DisplayVk::Post& postCmd) {
 
     std::lock_guard<std::mutex> lock(mMutex);
 
+    const bool hadExistingPipe = (mPipeHandle != nullptr && mPipeHandle != INVALID_HANDLE_VALUE);
     if (!ensureConnectedLocked()) {
         return DisplayVk::PostResult{true, completedFuture};
     }
 
-    DisplayChannel& ch = mChannels[displayId];
-    if (!ch.attached || ch.width != srcW || ch.height != srcH) {
-        if (!attachChannelLocked(ch, displayId, srcW, srcH)) {
-            return DisplayVk::PostResult{true, completedFuture};
+    DisplayChannel* chPtr = &mChannels[displayId];
+    if (!chPtr->attached || chPtr->width != srcW || chPtr->height != srcH) {
+        if (!attachChannelLocked(*chPtr, displayId, srcW, srcH)) {
+            if (!hadExistingPipe) {
+                return DisplayVk::PostResult{true, completedFuture};
+            }
+            // Stale pipe handle from a previously exited wsa-window-host.exe: reconnect immediately
+            // so single-frame static apps never drop their initial frame!
+            mLastConnectAttemptUs = 0;
+            if (!ensureConnectedLocked()) {
+                return DisplayVk::PostResult{true, completedFuture};
+            }
+            chPtr = &mChannels[displayId];
+            if (!attachChannelLocked(*chPtr, displayId, srcW, srcH)) {
+                return DisplayVk::PostResult{true, completedFuture};
+            }
         }
     }
+    DisplayChannel& ch = *chPtr;
 
     if (ch.suppressed || !ch.res) {
         return DisplayVk::PostResult{true, completedFuture};

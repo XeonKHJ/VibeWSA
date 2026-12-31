@@ -12,10 +12,18 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.ActivityInfo;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.content.pm.parsing.ApkLite;
+import android.content.pm.parsing.ApkLiteParseUtils;
+import android.content.pm.parsing.result.ParseResult;
+import android.content.pm.parsing.result.ParseTypeImpl;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.drawable.Drawable;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.RemoteException;
@@ -32,7 +40,11 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.FileDescriptor;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -58,6 +70,9 @@ import java.util.concurrent.TimeoutException;
 final class AppOperations {
     private static final String TAG = "WsaBridge";
     private static final String INSTALL_RESULT_ACTION = "org.wsa.bridge.INSTALL_RESULT.";
+    private static final String UNINSTALL_RESULT_ACTION = "org.wsa.bridge.UNINSTALL_RESULT.";
+    private final java.util.concurrent.atomic.AtomicInteger uninstallSeq =
+            new java.util.concurrent.atomic.AtomicInteger(1);
 
     private final Context context;
     private final Handler handler;
@@ -95,15 +110,29 @@ final class AppOperations {
         }
     }
 
+    /** Result of a committed APK install (Protocol v1.10 returns auto-detected packageName & label). */
+    static final class InstallResult {
+        final String packageName;
+        final long versionCode;
+        final String label;
+
+        InstallResult(String packageName, long versionCode, String label) {
+            this.packageName = packageName;
+            this.versionCode = versionCode;
+            this.label = label;
+        }
+    }
+
     /** An install that is receiving APK bytes from the host. */
     final class PendingInstall {
         final int requestId;
-        final String packageName;
+        private String packageName; // non-empty when caller specified it; "" when auto-detecting (v1.10+)
         private final long size;
         private final byte[] expectedSha256;
         private final MessageDigest digest;
-        private final int sessionId;
-        private final PackageInstaller.Session session;
+        private int sessionId = -1;
+        private PackageInstaller.Session session;
+        private File stagedTempApk;
         private OutputStream output;
         private long received;
         private BridgeError failure;
@@ -111,7 +140,7 @@ final class AppOperations {
         private PendingInstall(int requestId, String packageName, long size, byte[] expectedSha256)
                 throws BridgeError {
             this.requestId = requestId;
-            this.packageName = packageName;
+            this.packageName = packageName == null ? "" : packageName;
             this.size = size;
             this.expectedSha256 = expectedSha256;
             try {
@@ -119,10 +148,27 @@ final class AppOperations {
             } catch (NoSuchAlgorithmException e) {
                 throw new BridgeError("INTERNAL", "SHA-256 unavailable", false);
             }
+            if (this.packageName.isEmpty()) {
+                try {
+                    File cacheDir = context.getCacheDir();
+                    if (!cacheDir.exists() && !cacheDir.mkdirs()) {
+                        throw new IOException("cannot create cacheDir");
+                    }
+                    stagedTempApk = new File(cacheDir, "wsa_install_" + requestId + ".apk");
+                    output = new FileOutputStream(stagedTempApk, false);
+                } catch (IOException | RuntimeException e) {
+                    throw new BridgeError("INSTALL_FAILED", "cannot stage APK: " + e, false);
+                }
+            } else {
+                openInstallerSession(this.packageName);
+            }
+        }
+
+        private void openInstallerSession(String targetPkg) throws BridgeError {
             PackageInstaller installer = context.getPackageManager().getPackageInstaller();
             PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(
                     PackageInstaller.SessionParams.MODE_FULL_INSTALL);
-            params.setAppPackageName(packageName);
+            params.setAppPackageName(targetPkg);
             params.setSize(size);
             params.setInstallReason(PackageManager.INSTALL_REASON_USER);
             params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED);
@@ -154,7 +200,7 @@ final class AppOperations {
             received += data.length;
         }
 
-        long commit() throws BridgeError {
+        InstallResult commit() throws BridgeError {
             try {
                 if (failure != null) {
                     throw failure;
@@ -166,12 +212,49 @@ final class AppOperations {
                 if (!MessageDigest.isEqual(digest.digest(), expectedSha256)) {
                     throw new BridgeError("INSTALL_FAILED", "sha256 mismatch", false);
                 }
-                try {
-                    session.fsync(output);
-                    output.close();
-                    output = null;
-                } catch (IOException e) {
-                    throw new BridgeError("INSTALL_FAILED", "cannot finish APK: " + e, false);
+                if (stagedTempApk != null) {
+                    try {
+                        output.flush();
+                        output.close();
+                        output = null;
+                    } catch (IOException e) {
+                        throw new BridgeError("INSTALL_FAILED", "cannot flush staged APK: " + e, false);
+                    }
+                    ParseResult<ApkLite> parsed = ApkLiteParseUtils.parseApkLite(
+                            ParseTypeImpl.forDefaultParsing().reset(), stagedTempApk, 0);
+                    if (parsed.isError() || parsed.getResult() == null) {
+                        throw new BridgeError("INSTALL_FAILED",
+                                "invalid APK manifest: " + parsed.getErrorMessage(), false);
+                    }
+                    String parsedPkg = parsed.getResult().getPackageName();
+                    if (parsedPkg == null || parsedPkg.isEmpty()) {
+                        throw new BridgeError("INSTALL_FAILED", "APK manifest missing package name", false);
+                    }
+                    if (parsedPkg.equals(context.getPackageName())) {
+                        throw new BridgeError("INSTALL_FAILED", "refusing to replace the bridge itself", false);
+                    }
+                    this.packageName = parsedPkg;
+                    openInstallerSession(parsedPkg);
+                    try (InputStream in = new FileInputStream(stagedTempApk)) {
+                        byte[] buf = new byte[128 * 1024];
+                        int n;
+                        while ((n = in.read(buf)) > 0) {
+                            output.write(buf, 0, n);
+                        }
+                        session.fsync(output);
+                        output.close();
+                        output = null;
+                    } catch (IOException e) {
+                        throw new BridgeError("INSTALL_FAILED", "cannot write session APK: " + e, false);
+                    }
+                } else {
+                    try {
+                        session.fsync(output);
+                        output.close();
+                        output = null;
+                    } catch (IOException e) {
+                        throw new BridgeError("INSTALL_FAILED", "cannot finish APK: " + e, false);
+                    }
                 }
                 Intent result = commitAndWait();
                 int status = result.getIntExtra(PackageInstaller.EXTRA_STATUS,
@@ -181,8 +264,16 @@ final class AppOperations {
                             + result.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE), false);
                 }
                 try {
-                    PackageInfo info = context.getPackageManager().getPackageInfo(packageName, 0);
-                    return info.getLongVersionCode();
+                    PackageManager pm = context.getPackageManager();
+                    PackageInfo info = pm.getPackageInfo(packageName, 0);
+                    String label = packageName;
+                    if (info.applicationInfo != null) {
+                        CharSequence cs = pm.getApplicationLabel(info.applicationInfo);
+                        if (cs != null && cs.length() > 0) {
+                            label = cs.toString();
+                        }
+                    }
+                    return new InstallResult(packageName, info.getLongVersionCode(), label);
                 } catch (PackageManager.NameNotFoundException e) {
                     throw new BridgeError("INSTALL_FAILED", "installed package is not visible", false);
                 }
@@ -200,12 +291,20 @@ final class AppOperations {
                 }
                 output = null;
             }
-            try {
-                session.abandon();
-            } catch (RuntimeException ignored) {
-                // Already committed or abandoned.
+            if (session != null) {
+                try {
+                    session.abandon();
+                } catch (RuntimeException ignored) {
+                    // Already committed or abandoned.
+                }
+                session.close();
+                session = null;
             }
-            session.close();
+            if (stagedTempApk != null) {
+                //noinspection ResultOfMethodCallIgnored
+                stagedTempApk.delete();
+                stagedTempApk = null;
+            }
         }
 
         private Intent commitAndWait() throws BridgeError {
@@ -237,10 +336,114 @@ final class AppOperations {
 
     PendingInstall beginInstall(int requestId, String packageName, long size, byte[] sha256)
             throws BridgeError {
-        if (packageName.equals(context.getPackageName())) {
+        if (packageName != null && !packageName.isEmpty()
+                && packageName.equals(context.getPackageName())) {
             throw new BridgeError("INSTALL_FAILED", "refusing to replace the bridge itself", false);
         }
         return new PendingInstall(requestId, packageName, size, sha256);
+    }
+
+    JSONObject uninstallApp(String packageName) throws BridgeError {
+        if (packageName.equals(context.getPackageName())) {
+            throw new BridgeError("UNINSTALL_FAILED", "refusing to uninstall the bridge itself", false);
+        }
+        PackageManager pm = context.getPackageManager();
+        ApplicationInfo appInfo;
+        try {
+            appInfo = pm.getApplicationInfo(packageName, 0);
+        } catch (PackageManager.NameNotFoundException e) {
+            throw new BridgeError("PACKAGE_NOT_FOUND", "package not installed: " + packageName, false);
+        }
+        boolean isSystem = (appInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0
+                && (appInfo.flags & ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0;
+        if (isSystem) {
+            throw new BridgeError("UNINSTALL_FAILED",
+                    "refusing to uninstall built-in system package: " + packageName, false);
+        }
+
+        int seqId = uninstallSeq.getAndIncrement();
+        String action = UNINSTALL_RESULT_ACTION + seqId;
+        CompletableFuture<Intent> future = new CompletableFuture<>();
+        BroadcastReceiver receiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context ignored, Intent intent) {
+                future.complete(intent);
+            }
+        };
+        context.registerReceiver(receiver, new IntentFilter(action), null, handler,
+                Context.RECEIVER_NOT_EXPORTED);
+        try {
+            Intent callback = new Intent(action).setPackage(context.getPackageName());
+            PendingIntent pending = PendingIntent.getBroadcast(context, seqId, callback,
+                    PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+            pm.getPackageInstaller().uninstall(packageName, pending.getIntentSender());
+            Intent result = future.get(60_000, TimeUnit.MILLISECONDS);
+            int status = result.getIntExtra(PackageInstaller.EXTRA_STATUS,
+                    PackageInstaller.STATUS_FAILURE);
+            if (status != PackageInstaller.STATUS_SUCCESS) {
+                throw new BridgeError("UNINSTALL_FAILED", "PackageInstaller uninstall status "
+                        + status + ": " + result.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE),
+                        false);
+            }
+            return new JSONObject()
+                    .put("packageName", packageName)
+                    .put("uninstalled", true);
+        } catch (TimeoutException e) {
+            throw new BridgeError("UNINSTALL_FAILED", "uninstall timed out", false);
+        } catch (InterruptedException | ExecutionException | JSONException | RuntimeException e) {
+            throw new BridgeError("UNINSTALL_FAILED", "uninstall failed: " + e, false);
+        } finally {
+            context.unregisterReceiver(receiver);
+        }
+    }
+
+    byte[] getAppIconPng(JSONObject request) throws BridgeError {
+        String packageName = TaskController.packageName(request);
+        String activity = request.optString("activity", "").trim();
+        int size = request.optInt("size", 128);
+        if (size < 32 || size > 256) {
+            throw BridgeError.badRequest("icon size must be 32..256");
+        }
+        PackageManager pm = context.getPackageManager();
+        Drawable drawable = null;
+        if (!activity.isEmpty()) {
+            String cls = activity.startsWith(".") ? packageName + activity : activity;
+            try {
+                ActivityInfo ai = pm.getActivityInfo(new ComponentName(packageName, cls), 0);
+                drawable = ai.loadIcon(pm);
+            } catch (PackageManager.NameNotFoundException ignored) {
+            }
+        }
+        if (drawable == null) {
+            try {
+                drawable = pm.getApplicationIcon(packageName);
+            } catch (PackageManager.NameNotFoundException e) {
+                throw new BridgeError("PACKAGE_NOT_FOUND", "package not installed: " + packageName, false);
+            }
+        }
+        Bitmap bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(bmp);
+        drawable.setBounds(0, 0, size, size);
+        drawable.draw(canvas);
+        ByteArrayOutputStream out = new ByteArrayOutputStream(8192);
+        if (!bmp.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+            bmp.recycle();
+            throw new BridgeError("INTERNAL", "PNG compression failed", false);
+        }
+        bmp.recycle();
+        byte[] png = out.toByteArray();
+        if (png.length == 0 || png.length > Protocol.MAX_DATA) {
+            throw new BridgeError("INTERNAL", "encoded icon size invalid: " + png.length, false);
+        }
+        return png;
+    }
+
+    JSONObject getNotifications(JSONObject request) throws BridgeError {
+        return WsaNotificationListenerService.getNotifications(context, request);
+    }
+
+    JSONObject notificationAction(JSONObject request) throws BridgeError {
+        return WsaNotificationListenerService.handleAction(context, request);
     }
 
     LaunchResult launch(String packageName, String activity) throws BridgeError {
@@ -402,11 +605,24 @@ final class AppOperations {
             }
             CharSequence rawLabel = ri.loadLabel(pm);
             String label = rawLabel != null ? rawLabel.toString() : pkg;
+            long versionCode = 0L;
+            boolean isSystem = false;
+            try {
+                PackageInfo pi = pm.getPackageInfo(pkg, 0);
+                versionCode = pi.getLongVersionCode();
+                if (pi.applicationInfo != null) {
+                    isSystem = (pi.applicationInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0
+                            && (pi.applicationInfo.flags & ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0;
+                }
+            } catch (PackageManager.NameNotFoundException ignored) {
+            }
             try {
                 entries.add(new JSONObject()
                         .put("packageName", pkg)
                         .put("activity", act)
-                        .put("label", label));
+                        .put("label", label)
+                        .put("versionCode", versionCode)
+                        .put("isSystem", isSystem));
             } catch (JSONException ignored) {
                 // Skip malformed entry.
             }

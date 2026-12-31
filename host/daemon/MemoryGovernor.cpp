@@ -271,7 +271,7 @@ BalloonSnapshot MemoryGovernor::DeflateForActivity()
     {
         uint64_t lastActual = cur.balloonActualBytes;
         int stallCount = 0;
-        for (int poll = 0; poll < 50; ++poll)
+        for (int poll = 0; poll < 90; ++poll)
         {
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
             cur = QueryStats();
@@ -281,7 +281,7 @@ BalloonSnapshot MemoryGovernor::DeflateForActivity()
             }
             if (cur.balloonActualBytes >= lastActual)
             {
-                if (++stallCount >= 6)
+                if (++stallCount >= 24)
                 {
                     break;
                 }

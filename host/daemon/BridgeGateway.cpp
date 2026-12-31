@@ -1,5 +1,6 @@
 #include "BridgeGateway.h"
 #include "ClipboardSync.h"
+#include "DesktopIntegration.h"
 #include "NetworkMonitor.h"
 #include "SharedFolderSync.h"
 #include "../core/DaemonRpc.h"
@@ -284,6 +285,7 @@ JsonObject BridgeGateway::HandleRpc(const JsonObject& req)
     if (cmd == "deflate") return HandleDeflate();
     if (cmd == "list_apps") return HandleListApps();
     if (cmd == "install") return HandleInstall(req);
+    if (cmd == "uninstall") return HandleUninstall(req);
     if (cmd == "launch") return HandleLaunch(req);
     if (cmd == "launcher") return HandleOpenLauncher();
     if (cmd == "close_window") return HandleCloseWindow(req);
@@ -312,6 +314,14 @@ JsonObject BridgeGateway::HandleRpc(const JsonObject& req)
     if (cmd == "audio_status") return HandleAudioStatus();
     if (cmd == "audio_rebind") return HandleAudioRebind();
     if (cmd == "audio_set_mode") return HandleAudioSetMode(req);
+    if (cmd == "desktop_status") return HandleDesktopStatus();
+    if (cmd == "desktop_sync") return HandleDesktopSync(req);
+    if (cmd == "desktop_register") return HandleDesktopRegister();
+    if (cmd == "desktop_unregister") return HandleDesktopUnregister();
+    if (cmd == "notifications_status") return HandleNotificationsStatus();
+    if (cmd == "notifications_sync") return HandleNotificationsSync();
+    if (cmd == "notifications_activate") return HandleNotificationsActivate(req);
+    if (cmd == "notifications_dismiss") return HandleNotificationsDismiss(req);
     if (cmd == "shutdown")
     {
         auto resp = MakeOk();
@@ -354,6 +364,12 @@ JsonObject BridgeGateway::HandleStatus()
         obj.SetNamedValue(
             L"sharedHostRoot",
             JsonValue::CreateStringValue(winrt::hstring(m_sharedSync->HostRootDir().wstring())));
+    }
+    if (m_desktop)
+    {
+        obj.SetNamedValue(
+            L"shortcutsDir",
+            JsonValue::CreateStringValue(winrt::hstring(m_desktop->ShortcutsDir().wstring())));
     }
     const auto ram = m_vm.QueryCrosvmRam();
     obj.SetNamedValue(L"crosvmWorkingSetMb", JsonValue::CreateNumberValue(ram.workingSetMb));
@@ -402,11 +418,66 @@ JsonObject BridgeGateway::HandleDeflate()
     return BalloonToJson(snap, m_memGov.IsIdleReclaimed());
 }
 
+JsonObject BridgeGateway::ListGuestAppsRaw()
+{
+    if (!IsReady()) throw std::runtime_error("daemon bridge is not ready yet");
+    std::lock_guard lk(m_bridgeMutex);
+    return m_control->ListApps();
+}
+
+std::vector<uint8_t> BridgeGateway::GetGuestAppIcon(
+    std::string_view packageName, std::string_view activity, uint32_t size)
+{
+    if (!IsReady()) throw std::runtime_error("daemon bridge is not ready yet");
+    std::lock_guard lk(m_bridgeMutex);
+    if (!m_control || m_control->NegotiatedMinor() < 10u)
+    {
+        throw std::runtime_error("guest protocol < 1.10 does not support GetAppIcon");
+    }
+    return m_control->GetAppIcon(packageName, activity, size);
+}
+
+JsonObject BridgeGateway::GetGuestNotifications(uint64_t afterSeq)
+{
+    if (!IsReady()) throw std::runtime_error("daemon bridge is not ready yet");
+    std::lock_guard lk(m_bridgeMutex);
+    if (!m_control || m_control->NegotiatedMinor() < 10u)
+    {
+        throw std::runtime_error("guest protocol < 1.10 does not support GetNotifications");
+    }
+    return m_control->GetNotifications(afterSeq);
+}
+
+JsonObject BridgeGateway::SendGuestNotificationAction(
+    std::string_view action, std::string_view key, uint64_t displayId)
+{
+    if (!IsReady()) throw std::runtime_error("daemon bridge is not ready yet");
+    std::lock_guard lk(m_bridgeMutex);
+    if (!m_control || m_control->NegotiatedMinor() < 10u)
+    {
+        throw std::runtime_error("guest protocol < 1.10 does not support NotificationAction");
+    }
+    return m_control->NotificationAction(action, key, displayId);
+}
+
 JsonObject BridgeGateway::HandleListApps()
 {
     if (!IsReady()) return MakeErr("daemon bridge is not ready yet");
-    std::lock_guard lk(m_bridgeMutex);
-    auto resp = m_control->ListApps();
+    JsonObject resp;
+    {
+        std::lock_guard lk(m_bridgeMutex);
+        resp = m_control->ListApps();
+    }
+    if (m_desktop)
+    {
+        try
+        {
+            m_desktop->EnrichAppsListJson(resp);
+        }
+        catch (...)
+        {
+        }
+    }
     resp.SetNamedValue(L"ok", JsonValue::CreateBooleanValue(true));
     return resp;
 }
@@ -414,19 +485,230 @@ JsonObject BridgeGateway::HandleListApps()
 JsonObject BridgeGateway::HandleInstall(const JsonObject& req)
 {
     if (!IsReady()) return MakeErr("daemon bridge is not ready yet");
-    const std::wstring apkPath = req.GetNamedString(L"apkPath", L"").c_str();
-    const std::string pkg = ToUtf8(req.GetNamedString(L"packageName", L"").c_str());
-    if (apkPath.empty() || pkg.empty())
+    const std::wstring apkPathW = req.GetNamedString(L"apkPath", L"").c_str();
+    const std::string requestedPkg = ToUtf8(req.GetNamedString(L"packageName", L"").c_str());
+    const bool launchAfter = req.GetNamedBoolean(L"launchAfter", false);
+    if (apkPathW.empty())
     {
-        return MakeErr("install requires apkPath and packageName");
+        return MakeErr("install requires apkPath");
     }
+    const std::filesystem::path apkPath(apkPathW);
+    if (!std::filesystem::is_regular_file(apkPath))
+    {
+        return MakeErr("APK file not found: " + apkPath.string());
+    }
+    if (requestedPkg.empty() && NegotiatedMinor() < 10u)
+    {
+        return MakeErr("guest protocol < 1.10 requires explicit packageName");
+    }
+
     m_memGov.DeflateForActivity();
+
+    // Compute SHA-256 and open APK stream BEFORE sending InstallFileBegin so an unreadable file
+    // never leaves a half-started PendingInstall on the persistent guest BridgeSession.
+    const uint64_t size = std::filesystem::file_size(apkPath);
+    const std::string sha = Sha256(apkPath);
+    std::ifstream input(apkPath, std::ios::binary);
+    if (!input)
+    {
+        return MakeErr("cannot open APK for reading: " + apkPath.string());
+    }
+
+    uint32_t requestId = 0;
     {
         std::lock_guard lk(m_bridgeMutex);
-        m_control->Install(std::filesystem::path(apkPath), pkg);
+        if (!m_control) return MakeErr("bridge disconnected");
+        requestId = m_control->InstallFileBegin(size, sha, requestedPkg);
     }
+
+    auto abortGuestInstall = [this, requestId, &requestedPkg]() noexcept {
+        try
+        {
+            std::lock_guard lk(m_bridgeMutex);
+            if (m_control)
+            {
+                // Calling InstallFileCommit with incomplete bytes makes WsaBridge clear
+                // BridgeSession.install = null, abandon staged temp files, and return INSTALL_FAILED.
+                (void)m_control->InstallFileCommit(requestId, requestedPkg);
+            }
+        }
+        catch (...)
+        {
+        }
+    };
+
+    std::vector<uint8_t> chunk(256 * 1024);
+    uint64_t sent = 0;
+    try
+    {
+        while (input)
+        {
+            input.read(reinterpret_cast<char*>(chunk.data()), static_cast<std::streamsize>(chunk.size()));
+            const auto count = static_cast<size_t>(input.gcount());
+            if (count > 0)
+            {
+                std::lock_guard lk(m_bridgeMutex);
+                if (!m_control) return MakeErr("bridge disconnected during InstallFileChunk");
+                m_control->InstallFileChunk(requestId, std::span<const uint8_t>(chunk.data(), count));
+                sent += count;
+            }
+        }
+    }
+    catch (const std::exception& e)
+    {
+        abortGuestInstall();
+        return MakeErr(std::string("APK streaming failed: ") + e.what());
+    }
+    if (input.bad() || sent != size)
+    {
+        abortGuestInstall();
+        return MakeErr("APK file read failed or size changed during install");
+    }
+
+    JsonObject commitResp;
+    {
+        std::lock_guard lk(m_bridgeMutex);
+        if (!m_control) return MakeErr("bridge disconnected before InstallFileCommit");
+        commitResp = m_control->InstallFileCommit(requestId, requestedPkg);
+    }
+
+    const std::wstring installedPkgW = commitResp.GetNamedString(L"packageName", L"").c_str();
+    const std::string installedPkg = ToUtf8(installedPkgW);
+    const double versionCode = commitResp.GetNamedNumber(L"versionCode", 0);
+    const std::wstring labelW = commitResp.GetNamedString(L"label", installedPkgW).c_str();
+
+    auto resp = MakeOk();
+    resp.SetNamedValue(L"packageName", JsonValue::CreateStringValue(installedPkgW));
+    resp.SetNamedValue(L"versionCode", JsonValue::CreateNumberValue(versionCode));
+    resp.SetNamedValue(L"label", JsonValue::CreateStringValue(labelW));
+
+    if (m_desktop)
+    {
+        try
+        {
+            m_desktop->SyncShortcuts(false);
+            const auto dstatus = m_desktop->GetDesktopStatusJson();
+            if (dstatus.HasKey(L"shortcuts"))
+            {
+                const auto sarr = dstatus.GetNamedArray(L"shortcuts");
+                for (uint32_t i = 0; i < sarr.Size(); ++i)
+                {
+                    const auto s = sarr.GetObjectAt(i);
+                    if (s.GetNamedString(L"packageName", L"") == installedPkgW)
+                    {
+                        resp.SetNamedValue(
+                            L"shortcutPath", s.GetNamedValue(L"shortcutPath"));
+                        resp.SetNamedValue(
+                            L"iconIcoPath", s.GetNamedValue(L"iconIcoPath"));
+                        resp.SetNamedValue(
+                            L"iconPngPath", s.GetNamedValue(L"iconPngPath"));
+                        break;
+                    }
+                }
+            }
+        }
+        catch (const std::exception& e)
+        {
+            resp.SetNamedValue(
+                L"shortcutSyncWarning", JsonValue::CreateStringValue(winrt::to_hstring(e.what())));
+        }
+    }
+
+    if (launchAfter && !installedPkg.empty())
+    {
+        JsonObject launchReq;
+        launchReq.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"launch"));
+        launchReq.SetNamedValue(L"packageName", JsonValue::CreateStringValue(installedPkgW));
+        launchReq.SetNamedValue(L"autoDensity", JsonValue::CreateBooleanValue(true));
+        launchReq.SetNamedValue(L"autoFps", JsonValue::CreateBooleanValue(true));
+        launchReq.SetNamedValue(
+            L"waitForFrame",
+            JsonValue::CreateBooleanValue(req.GetNamedBoolean(L"waitForFrame", true)));
+        const auto launchResp = HandleLaunch(launchReq);
+        const bool launchedOk = launchResp.GetNamedBoolean(L"ok", false);
+        resp.SetNamedValue(L"launched", JsonValue::CreateBooleanValue(launchedOk));
+        if (!launchedOk && launchResp.HasKey(L"error"))
+        {
+            resp.SetNamedValue(L"launchError", launchResp.GetNamedValue(L"error"));
+        }
+        if (launchResp.HasKey(L"windowId"))
+        {
+            resp.SetNamedValue(L"windowId", launchResp.GetNamedValue(L"windowId"));
+        }
+        if (launchResp.HasKey(L"displayId"))
+        {
+            resp.SetNamedValue(L"displayId", launchResp.GetNamedValue(L"displayId"));
+        }
+    }
+
+    return resp;
+}
+
+JsonObject BridgeGateway::HandleUninstall(const JsonObject& req)
+{
+    if (!IsReady()) return MakeErr("daemon bridge is not ready yet");
+    if (NegotiatedMinor() < 10u) return MakeErr("guest protocol < 1.10 does not support uninstall");
+    const std::string pkg = ToUtf8(req.GetNamedString(L"packageName", L"").c_str());
+    if (pkg.empty())
+    {
+        return MakeErr("uninstall requires packageName");
+    }
+
+    m_memGov.DeflateForActivity();
+
+    // Close any open WSA windows belonging to this package before uninstalling
+    std::vector<uint32_t> openWins;
+    {
+        std::lock_guard lk(m_windowsMutex);
+        for (const auto& [wid, rec] : m_windows)
+        {
+            if (rec.packageName == pkg)
+            {
+                openWins.push_back(wid);
+            }
+        }
+    }
+    for (uint32_t wid : openWins)
+    {
+        JsonObject closeReq;
+        closeReq.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(wid));
+        try
+        {
+            HandleCloseWindow(closeReq);
+        }
+        catch (...)
+        {
+        }
+    }
+
+    JsonObject uninstResp;
+    {
+        std::lock_guard lk(m_bridgeMutex);
+        if (!m_control) return MakeErr("bridge disconnected");
+        uninstResp = m_control->UninstallApp(pkg);
+    }
+
+    uint32_t removedShortcuts = 0;
+    if (m_desktop)
+    {
+        try
+        {
+            const auto syncOut = m_desktop->SyncShortcuts(false);
+            removedShortcuts = static_cast<uint32_t>(syncOut.GetNamedNumber(L"removed", 0));
+        }
+        catch (...)
+        {
+        }
+    }
+
     auto resp = MakeOk();
     resp.SetNamedValue(L"packageName", JsonValue::CreateStringValue(winrt::to_hstring(pkg)));
+    resp.SetNamedValue(
+        L"uninstalled",
+        JsonValue::CreateBooleanValue(uninstResp.GetNamedBoolean(L"uninstalled", true)));
+    resp.SetNamedValue(
+        L"closedWindows", JsonValue::CreateNumberValue(static_cast<double>(openWins.size())));
+    resp.SetNamedValue(L"removedShortcuts", JsonValue::CreateNumberValue(removedShortcuts));
     return resp;
 }
 
@@ -434,6 +716,7 @@ JsonObject BridgeGateway::HandleLaunch(const JsonObject& req)
 {
     if (!IsReady()) return MakeErr("daemon bridge is not ready yet");
     const std::string pkg = ToUtf8(req.GetNamedString(L"packageName", L"").c_str());
+    const std::string act = ToUtf8(req.GetNamedString(L"activity", L"").c_str());
     if (pkg.empty())
     {
         return MakeErr("launch requires packageName");
@@ -442,6 +725,64 @@ JsonObject BridgeGateway::HandleLaunch(const JsonObject& req)
     // Always restore full VM RAM before opening an Android window
     m_memGov.DeflateForActivity();
     m_memGov.NotifyWindowActivity();
+
+    // Preflight package/launcher check on Protocol >= 1.10 BEFORE spawning wsa-window-host or
+    // hotplugging a crosvm hardware scanout (avoids empty window flash and rapid add/remove races).
+    if (NegotiatedMinor() >= 10u)
+    {
+        if (act.empty())
+        {
+            bool hasLauncher = false;
+            try
+            {
+                const auto appsObj = ListGuestAppsRaw();
+                if (appsObj.HasKey(L"apps"))
+                {
+                    const auto arr = appsObj.GetNamedArray(L"apps");
+                    for (uint32_t i = 0; i < arr.Size(); ++i)
+                    {
+                        if (ToUtf8(arr.GetObjectAt(i).GetNamedString(L"packageName", L"").c_str())
+                            == pkg)
+                        {
+                            hasLauncher = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            catch (...)
+            {
+                hasLauncher = true; // fallback to guest OpenApp if ListApps transient error
+            }
+            if (!hasLauncher)
+            {
+                try
+                {
+                    (void)GetGuestAppIcon(pkg, "", 32);
+                    return MakeErr("guest error LAUNCH_FAILED fatal=false: no launchable activity in " + pkg);
+                }
+                catch (...)
+                {
+                    return MakeErr("guest error LAUNCH_FAILED fatal=false: package not installed: " + pkg);
+                }
+            }
+        }
+        else
+        {
+            try
+            {
+                (void)GetGuestAppIcon(pkg, "", 32);
+            }
+            catch (const std::exception& e)
+            {
+                const std::string msg = e.what();
+                if (msg.find("PACKAGE_NOT_FOUND") != std::string::npos)
+                {
+                    return MakeErr("guest error LAUNCH_FAILED fatal=false: package not installed: " + pkg);
+                }
+            }
+        }
+    }
 
     const uint32_t winId = m_nextWindowId.fetch_add(1, std::memory_order_acq_rel);
     JsonObject uiReq = JsonObject::Parse(req.Stringify());
@@ -637,6 +978,14 @@ JsonObject BridgeGateway::HandleWinPrepareScanout(const JsonObject& req)
     uint32_t scanoutId = 0;
     {
         std::lock_guard lk(m_bridgeMutex);
+        if (m_lastScanoutRemovedAt.time_since_epoch().count() != 0)
+        {
+            const auto sinceRemove = std::chrono::steady_clock::now() - m_lastScanoutRemovedAt;
+            if (sinceRemove < std::chrono::milliseconds(350))
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(350) - sinceRemove);
+            }
+        }
         try
         {
             m_displayCtrl->ResizeDisplay(0, 256, 256, 160, fps);
@@ -645,6 +994,7 @@ JsonObject BridgeGateway::HandleWinPrepareScanout(const JsonObject& req)
         {
         }
         scanoutId = m_displayCtrl->AddDisplay(w, h, dpi, fps);
+        m_scanoutAddedAt[scanoutId] = std::chrono::steady_clock::now();
     }
     auto resp = MakeOk();
     resp.SetNamedValue(L"scanoutId", JsonValue::CreateNumberValue(scanoutId));
@@ -672,10 +1022,50 @@ JsonObject BridgeGateway::HandleWinOpenApp(const JsonObject& req)
         }
     }
 
+    auto settleAndRemoveScanoutLocked = [this](uint32_t sid) noexcept {
+        if (!m_displayCtrl || sid == 0)
+        {
+            return;
+        }
+        const auto it = m_scanoutAddedAt.find(sid);
+        if (it != m_scanoutAddedAt.end())
+        {
+            const auto elapsed = std::chrono::steady_clock::now() - it->second;
+            // Let guest virtio-gpu DRM + HWC3 finish processing hotplug-add (GET_DISPLAY_INFO +
+            // GET_EDID) before sending hotplug-remove so rapid add->remove never tears EDID probing.
+            if (elapsed < std::chrono::milliseconds(450))
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(450) - elapsed);
+            }
+            m_scanoutAddedAt.erase(it);
+        }
+        try
+        {
+            m_displayCtrl->RemoveDisplay(sid);
+            m_lastScanoutRemovedAt = std::chrono::steady_clock::now();
+        }
+        catch (...)
+        {
+        }
+    };
+
     JsonObject opened;
     {
         std::lock_guard lk(m_bridgeMutex);
-        opened = m_control->OpenApp(winId, pkg, act, scanoutId, w, h, dpi, fps, extras);
+        if (!m_control)
+        {
+            settleAndRemoveScanoutLocked(scanoutId);
+            return MakeErr("bridge disconnected");
+        }
+        try
+        {
+            opened = m_control->OpenApp(winId, pkg, act, scanoutId, w, h, dpi, fps, extras);
+        }
+        catch (...)
+        {
+            settleAndRemoveScanoutLocked(scanoutId);
+            throw;
+        }
     }
     const uint64_t displayId = static_cast<uint64_t>(opened.GetNamedNumber(L"displayId", 0));
     const uint32_t actualW = static_cast<uint32_t>(opened.GetNamedNumber(L"width", w));
@@ -780,9 +1170,11 @@ JsonObject BridgeGateway::HandleWinClose(const JsonObject& req)
         }
         if (scanoutId >= 1 && m_displayCtrl)
         {
+            m_scanoutAddedAt.erase(scanoutId);
             try
             {
                 m_displayCtrl->RemoveDisplay(scanoutId);
+                m_lastScanoutRemovedAt = std::chrono::steady_clock::now();
             }
             catch (...)
             {
@@ -1301,4 +1693,170 @@ JsonObject BridgeGateway::HandleAudioSetMode(const JsonObject& req)
     {
         return MakeErr(std::string("wsa-snd-ctrl set_mode error: ") + e.what());
     }
+}
+
+JsonObject BridgeGateway::HandleDesktopStatus()
+{
+    if (!m_desktop) return MakeErr("desktop integration not initialized");
+    auto resp = m_desktop->GetDesktopStatusJson();
+    resp.SetNamedValue(L"protocolMinor", JsonValue::CreateNumberValue(NegotiatedMinor()));
+    return resp;
+}
+
+JsonObject BridgeGateway::HandleDesktopSync(const JsonObject& req)
+{
+    if (!m_desktop) return MakeErr("desktop integration not initialized");
+    m_memGov.DeflateForActivity();
+    const bool forceIcons = req.GetNamedBoolean(L"forceIcons", false);
+    return m_desktop->SyncShortcuts(forceIcons);
+}
+
+JsonObject BridgeGateway::HandleDesktopRegister()
+{
+    if (!m_desktop) return MakeErr("desktop integration not initialized");
+    return m_desktop->RegisterAssociations();
+}
+
+JsonObject BridgeGateway::HandleDesktopUnregister()
+{
+    if (!m_desktop) return MakeErr("desktop integration not initialized");
+    return m_desktop->UnregisterAssociations();
+}
+
+JsonObject BridgeGateway::HandleNotificationsStatus()
+{
+    if (!m_desktop) return MakeErr("desktop integration not initialized");
+    auto resp = m_desktop->GetNotificationsStatusJson();
+    resp.SetNamedValue(L"protocolMinor", JsonValue::CreateNumberValue(NegotiatedMinor()));
+    return resp;
+}
+
+JsonObject BridgeGateway::HandleNotificationsSync()
+{
+    if (!m_desktop) return MakeErr("desktop integration not initialized");
+    m_memGov.DeflateForActivity();
+    return m_desktop->SyncNotificationsNow();
+}
+
+JsonObject BridgeGateway::HandleNotificationsActivate(const JsonObject& req)
+{
+    if (!IsReady()) return MakeErr("daemon bridge is not ready yet");
+    if (NegotiatedMinor() < 10u) return MakeErr("guest protocol < 1.10 does not support notifications");
+
+    const std::string key = ToUtf8(req.GetNamedString(L"key", L"").c_str());
+    std::string pkg = ToUtf8(req.GetNamedString(L"packageName", L"").c_str());
+    if (key.empty())
+    {
+        return MakeErr("notifications_activate requires key");
+    }
+    if (pkg.empty() && m_desktop)
+    {
+        pkg = m_desktop->LookupPackageForNotificationKey(key);
+    }
+
+    m_memGov.DeflateForActivity();
+    m_memGov.NotifyWindowActivity();
+
+    uint32_t targetWinId = 0;
+    uint64_t targetDisplayId = 0;
+    bool reusedWindow = false;
+
+    if (!pkg.empty())
+    {
+        std::lock_guard lk(m_windowsMutex);
+        for (const auto& [wid, rec] : m_windows)
+        {
+            if (rec.packageName == pkg)
+            {
+                targetWinId = wid;
+                targetDisplayId = rec.displayId;
+                reusedWindow = true;
+                break;
+            }
+        }
+    }
+
+    if (reusedWindow)
+    {
+        // Bring existing zero-copy WSA window to the foreground on Windows
+        bool uiAlive = false;
+        {
+            std::lock_guard lk(m_uiProcMutex);
+            uiAlive = IsWindowHostAliveLocked();
+        }
+        if (uiAlive)
+        {
+            try
+            {
+                DaemonRpcClient uiClient(UiPipePath());
+                JsonObject focusReq;
+                focusReq.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"focus_window"));
+                focusReq.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(targetWinId));
+                uiClient.Call(focusReq, std::chrono::seconds(5));
+            }
+            catch (...)
+            {
+            }
+        }
+    }
+    else if (!pkg.empty())
+    {
+        // Open a fresh zero-copy WSA window for this app so the notification PendingIntent lands inside it
+        JsonObject launchReq;
+        launchReq.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"launch"));
+        launchReq.SetNamedValue(L"packageName", JsonValue::CreateStringValue(winrt::to_hstring(pkg)));
+        launchReq.SetNamedValue(L"autoDensity", JsonValue::CreateBooleanValue(true));
+        launchReq.SetNamedValue(L"autoFps", JsonValue::CreateBooleanValue(true));
+        launchReq.SetNamedValue(
+            L"waitForFrame",
+            JsonValue::CreateBooleanValue(req.GetNamedBoolean(L"waitForFrame", true)));
+        const auto launchResp = HandleLaunch(launchReq);
+        if (!launchResp.GetNamedBoolean(L"ok", false))
+        {
+            return launchResp;
+        }
+        targetWinId = static_cast<uint32_t>(launchResp.GetNamedNumber(L"windowId", 0));
+        targetDisplayId = static_cast<uint64_t>(launchResp.GetNamedNumber(L"displayId", 0));
+    }
+
+    const auto actResp = SendGuestNotificationAction("activate", key, targetDisplayId);
+    if (pkg.empty())
+    {
+        pkg = ToUtf8(actResp.GetNamedString(L"packageName", L"").c_str());
+    }
+    if (m_desktop)
+    {
+        m_desktop->RecordToastActivation(key, pkg);
+    }
+
+    auto out = MakeOk();
+    out.SetNamedValue(L"key", JsonValue::CreateStringValue(winrt::to_hstring(key)));
+    out.SetNamedValue(L"packageName", JsonValue::CreateStringValue(winrt::to_hstring(pkg)));
+    out.SetNamedValue(L"reusedWindow", JsonValue::CreateBooleanValue(reusedWindow));
+    out.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(targetWinId));
+    out.SetNamedValue(
+        L"displayId", JsonValue::CreateNumberValue(static_cast<double>(targetDisplayId)));
+    out.SetNamedValue(
+        L"activated", JsonValue::CreateBooleanValue(actResp.GetNamedBoolean(L"activated", false)));
+    out.SetNamedValue(
+        L"intentSent", JsonValue::CreateBooleanValue(actResp.GetNamedBoolean(L"intentSent", false)));
+    out.SetNamedValue(
+        L"autoCancelled",
+        JsonValue::CreateBooleanValue(actResp.GetNamedBoolean(L"autoCancelled", false)));
+    return out;
+}
+
+JsonObject BridgeGateway::HandleNotificationsDismiss(const JsonObject& req)
+{
+    if (!IsReady()) return MakeErr("daemon bridge is not ready yet");
+    if (NegotiatedMinor() < 10u) return MakeErr("guest protocol < 1.10 does not support notifications");
+    if (!m_desktop) return MakeErr("desktop integration not initialized");
+    const std::string key = ToUtf8(req.GetNamedString(L"key", L"").c_str());
+    const std::string pkg = ToUtf8(req.GetNamedString(L"packageName", L"").c_str());
+    if (key.empty())
+    {
+        return MakeErr("notifications_dismiss requires key");
+    }
+    m_memGov.DeflateForActivity();
+    return m_desktop->DismissNotification(key, pkg);
 }

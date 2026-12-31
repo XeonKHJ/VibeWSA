@@ -150,6 +150,15 @@ final class BridgeSession implements Runnable {
             case Protocol.LIST_APPS:
                 respond(frame, taskController.listApps(protocolMinor));
                 return;
+            case Protocol.UNINSTALL_APP:
+                requireMinor(10, "UninstallApp");
+                respond(frame, operations.uninstallApp(TaskController.packageName(json(frame))));
+                return;
+            case Protocol.GET_APP_ICON:
+                requireMinor(10, "GetAppIcon");
+                connection.writeResponse(
+                        frame.type, frame.requestId, operations.getAppIconPng(json(frame)));
+                return;
             case Protocol.OPEN_APP:
                 respond(frame, taskController.openApp(
                         json(frame), protocolMinor, registry, label()));
@@ -205,6 +214,15 @@ final class BridgeSession implements Runnable {
             case Protocol.SHARED_DELETE:
                 requireMinor(9, "SharedDelete");
                 respond(frame, operations.sharedDelete(json(frame)));
+                return;
+            case Protocol.GET_NOTIFICATIONS:
+                requireMinor(10, "GetNotifications");
+                respond(frame, operations.getNotifications(
+                        frame.payload.length == 0 ? new JSONObject() : json(frame)));
+                return;
+            case Protocol.NOTIFICATION_ACTION:
+                requireMinor(10, "NotificationAction");
+                respond(frame, operations.notificationAction(json(frame)));
                 return;
             default:
                 throw new BridgeError("UNKNOWN_TYPE",
@@ -275,7 +293,15 @@ final class BridgeSession implements Runnable {
             throw BridgeError.badRequest("an install is already in progress");
         }
         JSONObject request = json(frame);
-        String packageName = TaskController.packageName(request);
+        String packageName;
+        if (protocolMinor >= 10
+                && (!request.has("packageName")
+                        || request.isNull("packageName")
+                        || request.optString("packageName", "").trim().isEmpty())) {
+            packageName = "";
+        } else {
+            packageName = TaskController.packageName(request);
+        }
         long size;
         String sha256;
         try {
@@ -313,13 +339,18 @@ final class BridgeSession implements Runnable {
         }
         AppOperations.PendingInstall pending = install;
         install = null;
-        long versionCode = pending.commit();
+        AppOperations.InstallResult committed = pending.commit();
         Log.i(TAG, label() + " install #" + frame.requestId + " committed: "
-                + pending.packageName + " versionCode=" + versionCode);
+                + committed.packageName + " versionCode=" + committed.versionCode
+                + " label=" + committed.label);
         try {
-            respond(frame, new JSONObject()
-                    .put("packageName", pending.packageName)
-                    .put("versionCode", versionCode));
+            JSONObject resp = new JSONObject()
+                    .put("packageName", committed.packageName)
+                    .put("versionCode", committed.versionCode);
+            if (protocolMinor >= 10) {
+                resp.put("label", committed.label);
+            }
+            respond(frame, resp);
         } catch (JSONException e) {
             throw new IllegalStateException(e);
         }

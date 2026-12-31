@@ -19,6 +19,7 @@
 class NetworkMonitor;
 class ClipboardSync;
 class SharedFolderSync;
+class DesktopIntegration;
 
 struct DaemonWindowRecord
 {
@@ -64,6 +65,7 @@ public:
     void SetNetworkMonitor(NetworkMonitor* netMon) noexcept { m_netMon = netMon; }
     void SetClipboardSync(ClipboardSync* clipSync) noexcept { m_clipboardSync = clipSync; }
     void SetSharedFolderSync(SharedFolderSync* sharedSync) noexcept { m_sharedSync = sharedSync; }
+    void SetDesktopIntegration(DesktopIntegration* desktop) noexcept { m_desktop = desktop; }
 
     /** Sends Protocol v1.8 SetNetworkConfig to WsaBridge under m_bridgeMutex. */
     winrt::Windows::Data::Json::JsonObject SetGuestNetworkConfig(
@@ -86,12 +88,21 @@ public:
         uint64_t* guestMtimeMsOut);
     winrt::Windows::Data::Json::JsonObject DeleteGuestShared(std::string_view relPath);
 
+    /** Protocol v1.10 guest app list, icon extraction, and notification bridge helpers. */
+    winrt::Windows::Data::Json::JsonObject ListGuestAppsRaw();
+    std::vector<uint8_t> GetGuestAppIcon(
+        std::string_view packageName, std::string_view activity, uint32_t size);
+    winrt::Windows::Data::Json::JsonObject GetGuestNotifications(uint64_t afterSeq);
+    winrt::Windows::Data::Json::JsonObject SendGuestNotificationAction(
+        std::string_view action, std::string_view key, uint64_t displayId);
+
 private:
     VmSupervisor& m_vm;
     MemoryGovernor& m_memGov;
     NetworkMonitor* m_netMon = nullptr;
     ClipboardSync* m_clipboardSync = nullptr;
     SharedFolderSync* m_sharedSync = nullptr;
+    DesktopIntegration* m_desktop = nullptr;
     std::wstring m_daemonPipePath;
     std::filesystem::path m_windowHostExe;
     std::function<void()> m_onShutdown;
@@ -100,6 +111,8 @@ private:
     std::unique_ptr<DisplayControlClient> m_displayCtrl;
     std::unique_ptr<ControlClient> m_control;
     std::unique_ptr<GeometryTxEngine> m_geometryTx;
+    std::unordered_map<uint32_t, std::chrono::steady_clock::time_point> m_scanoutAddedAt;
+    std::chrono::steady_clock::time_point m_lastScanoutRemovedAt{};
     std::atomic<bool> m_ready{false};
 
     mutable std::mutex m_windowsMutex;
@@ -121,6 +134,8 @@ private:
     winrt::Windows::Data::Json::JsonObject HandleDeflate();
     winrt::Windows::Data::Json::JsonObject HandleListApps();
     winrt::Windows::Data::Json::JsonObject HandleInstall(
+        const winrt::Windows::Data::Json::JsonObject& req);
+    winrt::Windows::Data::Json::JsonObject HandleUninstall(
         const winrt::Windows::Data::Json::JsonObject& req);
     winrt::Windows::Data::Json::JsonObject HandleLaunch(
         const winrt::Windows::Data::Json::JsonObject& req);
@@ -176,5 +191,18 @@ private:
     winrt::Windows::Data::Json::JsonObject HandleAudioStatus();
     winrt::Windows::Data::Json::JsonObject HandleAudioRebind();
     winrt::Windows::Data::Json::JsonObject HandleAudioSetMode(
+        const winrt::Windows::Data::Json::JsonObject& req);
+
+    // Windows Desktop Deep Integration & Toast Notification Bridge RPCs (G3 / Protocol v1.10)
+    winrt::Windows::Data::Json::JsonObject HandleDesktopStatus();
+    winrt::Windows::Data::Json::JsonObject HandleDesktopSync(
+        const winrt::Windows::Data::Json::JsonObject& req);
+    winrt::Windows::Data::Json::JsonObject HandleDesktopRegister();
+    winrt::Windows::Data::Json::JsonObject HandleDesktopUnregister();
+    winrt::Windows::Data::Json::JsonObject HandleNotificationsStatus();
+    winrt::Windows::Data::Json::JsonObject HandleNotificationsSync();
+    winrt::Windows::Data::Json::JsonObject HandleNotificationsActivate(
+        const winrt::Windows::Data::Json::JsonObject& req);
+    winrt::Windows::Data::Json::JsonObject HandleNotificationsDismiss(
         const winrt::Windows::Data::Json::JsonObject& req);
 };

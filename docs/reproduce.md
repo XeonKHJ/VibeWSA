@@ -1228,6 +1228,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-g1.ps1
 
 # G2 原生音频输出与输入（virtio-snd <-> Windows WASAPI 回放、并发 resize、设备热切、麦克风采集与 Settings 声音页）验收
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-g2.ps1
+
+# G3 Windows 桌面深度集成（开始菜单 .lnk/.ico 同步、无包名 .apk 双击安装、Android 通知 -> Windows Toast 点击直达与卸载清理）验收
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-g3.ps1
 ```
 
 日常启动常驻守护进程与操作剪贴板/共享目录/原生音频（0 ADB）：
@@ -1239,6 +1242,12 @@ Start-Process host\daemon\bin\Release\x64\wsa-daemon.exe -ArgumentList "--tray"
 # 打开原生应用启动器或直接拉起 Android 应用
 host\ctl\bin\Release\x64\wsa-ctl.exe launcher
 host\ctl\bin\Release\x64\wsa-ctl.exe launch com.android.documentsui --width 960 --height 720 --density 200 --wait-frame
+
+# 安装任意本地 .apk（自动解析包名、同步开始菜单快捷方式与 .ico 图标，等价双击 .apk）及卸载清理
+host\ctl\bin\Release\x64\wsa-ctl.exe install-apk "C:\path\to\app.apk"
+host\ctl\bin\Release\x64\wsa-ctl.exe desktop status
+host\ctl\bin\Release\x64\wsa-ctl.exe notifications status
+host\ctl\bin\Release\x64\wsa-ctl.exe uninstall org.example.app
 
 # 查看/同步剪贴板与受控共享目录状态、查询或热重绑 WASAPI 音频端点、截取当前窗口零拷贝 GPU 画面、平滑关机
 host\ctl\bin\Release\x64\wsa-ctl.exe clipboard status

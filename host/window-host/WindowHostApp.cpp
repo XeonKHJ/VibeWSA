@@ -3,6 +3,7 @@
 #include "../tests/AcceptanceSuite.h"
 
 #include <shellapi.h>
+#include <winrt/Microsoft.UI.Xaml.Media.Imaging.h>
 
 using namespace winrt;
 using namespace Microsoft::UI::Dispatching;
@@ -10,6 +11,7 @@ using namespace Microsoft::UI::Windowing;
 using namespace Microsoft::UI::Xaml;
 using namespace Microsoft::UI::Xaml::Controls;
 using namespace Microsoft::UI::Xaml::Media;
+using namespace Microsoft::UI::Xaml::Media::Imaging;
 using Windows::ApplicationModel::DataTransfer::DataPackageOperation;
 using Windows::ApplicationModel::DataTransfer::StandardDataFormats;
 using Windows::Data::Json::JsonObject;
@@ -199,6 +201,10 @@ JsonObject WindowHostApp::HandleDaemonUiRpc(const JsonObject& req)
     {
         return HandleDaemonResizeWindow(req);
     }
+    if (cmd == "focus_window")
+    {
+        return HandleDaemonFocusWindow(req);
+    }
     if (cmd == "open_launcher")
     {
         RunOnUi([this] { OpenLauncherWindow(); });
@@ -256,6 +262,10 @@ JsonObject WindowHostApp::HandleDaemonOpenWindow(const JsonObject& req)
     if (!prepResp.GetNamedBoolean(L"ok", false))
     {
         RunOnUi([&win] { win->CloseFromUi(); });
+        std::thread([this] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            CheckExitIfDaemonIdle();
+        }).detach();
         return prepResp;
     }
     const uint32_t scanoutId = static_cast<uint32_t>(prepResp.GetNamedNumber(L"scanoutId", 0));
@@ -304,6 +314,10 @@ JsonObject WindowHostApp::HandleDaemonOpenWindow(const JsonObject& req)
     {
         m_hub->UnregisterWindow(scanoutId);
         RunOnUi([&win] { win->CloseFromUi(); });
+        std::thread([this] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            CheckExitIfDaemonIdle();
+        }).detach();
         return opened;
     }
 
@@ -342,7 +356,25 @@ JsonObject WindowHostApp::HandleDaemonOpenWindow(const JsonObject& req)
     bool firstFrameOk = true;
     if (waitForFrame && win->surface)
     {
-        firstFrameOk = win->surface->WaitForFirstFrame(std::chrono::seconds(45));
+        firstFrameOk = win->surface->WaitForFirstFrame(std::chrono::seconds(2));
+        if (!firstFrameOk)
+        {
+            // Nudge Android WindowManager focus once if a 1-frame static UI posted its sole frame
+            // while wsa-zerocopy pipe was still reconnecting across wsa-window-host restarts.
+            try
+            {
+                JsonObject unfocusReq;
+                unfocusReq.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"win_focus"));
+                unfocusReq.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(winId));
+                unfocusReq.SetNamedValue(L"focused", JsonValue::CreateBooleanValue(false));
+                m_daemonClient->Call(unfocusReq, std::chrono::seconds(5));
+                m_daemonClient->Call(focReq, std::chrono::seconds(5));
+            }
+            catch (...)
+            {
+            }
+            firstFrameOk = win->surface->WaitForFirstFrame(std::chrono::seconds(43));
+        }
         if (firstFrameOk && !win->config.screenshotPath.empty())
         {
             win->surface->WaitForScreenshot(std::chrono::seconds(15));
@@ -500,6 +532,52 @@ JsonObject WindowHostApp::HandleDaemonResizeWindow(const JsonObject& req)
     return resp;
 }
 
+JsonObject WindowHostApp::HandleDaemonFocusWindow(const JsonObject& req)
+{
+    const uint32_t winId = static_cast<uint32_t>(req.GetNamedNumber(L"windowId", 0));
+    std::shared_ptr<AndroidWindow> target;
+    {
+        std::lock_guard lk(m_windowsMutex);
+        for (const auto& w : m_windows)
+        {
+            if (w->windowId == winId)
+            {
+                target = w;
+                break;
+            }
+        }
+    }
+    if (!target)
+    {
+        return MakeUiErr("windowId not found: " + std::to_string(winId));
+    }
+    RunOnUi([this, &target] {
+        if (target->appWindow)
+        {
+            if (auto presenter = target->appWindow.Presenter().try_as<OverlappedPresenter>())
+            {
+                if (presenter.State() == OverlappedPresenterState::Minimized)
+                {
+                    presenter.Restore();
+                }
+            }
+        }
+        if (target->window)
+        {
+            target->window.Activate();
+        }
+        if (target->hwnd)
+        {
+            ::SetForegroundWindow(target->hwnd);
+        }
+        FocusWindow(target.get());
+    });
+    auto resp = MakeUiOk();
+    resp.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(winId));
+    resp.SetNamedValue(L"focused", JsonValue::CreateBooleanValue(true));
+    return resp;
+}
+
 void WindowHostApp::OpenLauncherWindow()
 {
     if (m_launcherOpen.load(std::memory_order_acquire) && m_launcherWindow)
@@ -557,35 +635,90 @@ void WindowHostApp::OpenLauncherWindow()
     root.Children().Append(layout);
     win.Content(root);
 
-    auto populateApps = [this, appList, statusText]() {
-        std::thread([this, appList, statusText] {
+    auto populateAppsRef = std::make_shared<std::function<void()>>();
+    std::weak_ptr<std::function<void()>> weakPopulate = populateAppsRef;
+    *populateAppsRef = [this, appList, statusText, weakPopulate]() {
+        std::thread([this, appList, statusText, weakPopulate] {
             winrt::init_apartment(apartment_type::multi_threaded);
             try
             {
+                struct AppRowInfo
+                {
+                    std::wstring label;
+                    std::wstring pkg;
+                    std::wstring act;
+                    std::wstring iconPngPath;
+                    bool isSystem = false;
+                };
                 JsonObject req;
                 req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"list_apps"));
                 const auto resp = m_daemonClient->Call(req, std::chrono::seconds(15));
-                std::vector<std::tuple<std::wstring, std::wstring, std::wstring>> apps;
+                std::vector<AppRowInfo> apps;
                 if (resp.GetNamedBoolean(L"ok", false) && resp.HasKey(L"apps"))
                 {
                     const auto arr = resp.GetNamedArray(L"apps");
                     for (uint32_t i = 0; i < arr.Size(); ++i)
                     {
                         const auto item = arr.GetObjectAt(i);
-                        apps.emplace_back(
-                            item.GetNamedString(L"label", L"").c_str(),
-                            item.GetNamedString(L"packageName", L"").c_str(),
-                            item.GetNamedString(L"activity", L"").c_str());
+                        AppRowInfo row;
+                        row.label = item.GetNamedString(L"label", L"").c_str();
+                        row.pkg = item.GetNamedString(L"packageName", L"").c_str();
+                        row.act = item.GetNamedString(L"activity", L"").c_str();
+                        row.iconPngPath = item.GetNamedString(L"iconPngPath", L"").c_str();
+                        row.isSystem = item.GetNamedBoolean(L"isSystem", false);
+                        apps.push_back(std::move(row));
                     }
                 }
-                m_uiDispatcher.TryEnqueue([this, appList, statusText, apps = std::move(apps)] {
+                m_uiDispatcher.TryEnqueue([this, appList, statusText, weakPopulate, apps = std::move(apps)] {
                     appList.Children().Clear();
-                    for (const auto& [label, pkg, act] : apps)
+                    for (const auto& info : apps)
                     {
+                        const auto label = info.label;
+                        const auto pkg = info.pkg;
+                        const auto act = info.act;
+
+                        Grid rowGrid;
+                        ColumnDefinition colMain;
+                        colMain.Width(GridLengthHelper::FromValueAndType(1.0, GridUnitType::Star));
+                        rowGrid.ColumnDefinitions().Append(colMain);
+                        if (!info.isSystem)
+                        {
+                            ColumnDefinition colDel;
+                            colDel.Width(GridLengthHelper::Auto());
+                            rowGrid.ColumnDefinitions().Append(colDel);
+                        }
+
+                        StackPanel btnContent;
+                        btnContent.Orientation(Orientation::Horizontal);
+                        btnContent.Spacing(10);
+
+                        if (!info.iconPngPath.empty()
+                            && std::filesystem::is_regular_file(info.iconPngPath))
+                        {
+                            try
+                            {
+                                Image img;
+                                img.Width(28);
+                                img.Height(28);
+                                std::wstring uriStr = L"file:///"
+                                    + std::filesystem::path(info.iconPngPath).generic_wstring();
+                                img.Source(BitmapImage(Windows::Foundation::Uri(uriStr)));
+                                btnContent.Children().Append(img);
+                            }
+                            catch (...)
+                            {
+                            }
+                        }
+
+                        TextBlock txt;
+                        txt.VerticalAlignment(VerticalAlignment::Center);
+                        txt.Text(label + L"  (" + pkg + L")");
+                        btnContent.Children().Append(txt);
+
                         Button btn;
                         btn.HorizontalAlignment(HorizontalAlignment::Stretch);
                         btn.HorizontalContentAlignment(HorizontalAlignment::Left);
-                        btn.Content(box_value(label + L"  (" + pkg + L")"));
+                        btn.Content(btnContent);
                         btn.Click([this, pkg, act, statusText](IInspectable const&, RoutedEventArgs const&) {
                             statusText.Text(L"Launching " + pkg + L"...");
                             std::thread([this, pkg, act, statusText] {
@@ -617,11 +750,58 @@ void WindowHostApp::OpenLauncherWindow()
                                 winrt::uninit_apartment();
                             }).detach();
                         });
-                        appList.Children().Append(btn);
+                        Grid::SetColumn(btn, 0);
+                        rowGrid.Children().Append(btn);
+
+                        if (!info.isSystem)
+                        {
+                            Button uninstBtn;
+                            uninstBtn.Margin(Thickness{6, 0, 0, 0});
+                            uninstBtn.Content(box_value(L"Uninstall"));
+                            uninstBtn.Click([this, pkg, statusText, weakPopulate](
+                                                IInspectable const&, RoutedEventArgs const&) {
+                                statusText.Text(L"Uninstalling " + pkg + L"...");
+                                std::thread([this, pkg, statusText, weakPopulate] {
+                                    winrt::init_apartment(apartment_type::multi_threaded);
+                                    try
+                                    {
+                                        JsonObject uReq;
+                                        uReq.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"uninstall"));
+                                        uReq.SetNamedValue(L"packageName", JsonValue::CreateStringValue(pkg));
+                                        const auto r = m_daemonClient->Call(uReq, std::chrono::seconds(90));
+                                        const bool ok = r.GetNamedBoolean(L"ok", false);
+                                        m_uiDispatcher.TryEnqueue([statusText, pkg, ok, weakPopulate] {
+                                            statusText.Text(ok
+                                                ? (L"Uninstalled " + pkg + L" & removed Start Menu shortcut")
+                                                : (L"Uninstall failed: " + pkg));
+                                            if (ok)
+                                            {
+                                                if (auto fn = weakPopulate.lock(); fn && *fn)
+                                                {
+                                                    (*fn)();
+                                                }
+                                            }
+                                        });
+                                    }
+                                    catch (const std::exception& e)
+                                    {
+                                        const auto msg = Widen(e.what());
+                                        m_uiDispatcher.TryEnqueue([statusText, msg] {
+                                            statusText.Text(L"Uninstall error: " + msg);
+                                        });
+                                    }
+                                    winrt::uninit_apartment();
+                                }).detach();
+                            });
+                            Grid::SetColumn(uninstBtn, 1);
+                            rowGrid.Children().Append(uninstBtn);
+                        }
+
+                        appList.Children().Append(rowGrid);
                     }
                     statusText.Text(
                         L"Ready (" + std::to_wstring(apps.size())
-                        + L" apps) - drop .apk here to install");
+                        + L" apps, Start Menu synced) - drop any .apk here to install");
                 });
             }
             catch (const std::exception& e)
@@ -633,6 +813,13 @@ void WindowHostApp::OpenLauncherWindow()
             }
             winrt::uninit_apartment();
         }).detach();
+    };
+
+    auto populateApps = [populateAppsRef]() {
+        if (populateAppsRef && *populateAppsRef)
+        {
+            (*populateAppsRef)();
+        }
     };
 
     refreshBtn.Click([populateApps](IInspectable const&, RoutedEventArgs const&) { populateApps(); });
@@ -713,29 +900,33 @@ void WindowHostApp::OpenLauncherWindow()
                         const std::filesystem::path p(file.Path().c_str());
                         if (p.extension() == L".apk" || p.extension() == L".APK")
                         {
-                            const std::wstring stem = p.stem().wstring();
                             m_uiDispatcher.TryEnqueue([statusText, p] {
                                 statusText.Text(L"Installing " + p.filename().wstring() + L"...");
                             });
-                            std::thread([this, p, stem, statusText, populateApps] {
+                            std::thread([this, p, statusText, populateApps] {
                                 winrt::init_apartment(apartment_type::multi_threaded);
                                 try
                                 {
                                     JsonObject req;
                                     req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"install"));
                                     req.SetNamedValue(L"apkPath", JsonValue::CreateStringValue(p.wstring()));
-                                    req.SetNamedValue(L"packageName", JsonValue::CreateStringValue(stem));
                                     const auto r = m_daemonClient->Call(req, std::chrono::seconds(180));
                                     const bool ok = r.GetNamedBoolean(L"ok", false);
-                                    m_uiDispatcher.TryEnqueue([statusText, ok, p, populateApps] {
+                                    const std::wstring installedPkg = r.GetNamedString(L"packageName", L"").c_str();
+                                    const std::wstring errMsg = r.GetNamedString(L"error", L"install failed").c_str();
+                                    m_uiDispatcher.TryEnqueue([statusText, ok, p, installedPkg, errMsg, populateApps] {
                                         statusText.Text(ok
-                                            ? (L"Installed " + p.filename().wstring())
-                                            : (L"Install failed (ensure filename or wsa-ctl specifies packageName)"));
+                                            ? (L"Installed " + installedPkg + L" from " + p.filename().wstring())
+                                            : (L"Install failed: " + errMsg));
                                         if (ok) populateApps();
                                     });
                                 }
-                                catch (...)
+                                catch (const std::exception& ex)
                                 {
+                                    const auto msg = Widen(ex.what());
+                                    m_uiDispatcher.TryEnqueue([statusText, msg] {
+                                        statusText.Text(L"Install error: " + msg);
+                                    });
                                 }
                                 winrt::uninit_apartment();
                             }).detach();
@@ -750,7 +941,14 @@ void WindowHostApp::OpenLauncherWindow()
         });
     });
 
-    win.Closed([this](IInspectable const&, WindowEventArgs const&) {
+    win.Closed([this, weakWin = winrt::make_weak(win)](IInspectable const&, WindowEventArgs const&) {
+        if (auto closedWin = weakWin.get())
+        {
+            if (m_launcherWindow && m_launcherWindow != closedWin)
+            {
+                return;
+            }
+        }
         m_launcherOpen.store(false, std::memory_order_release);
         m_launcherWindow = nullptr;
         CheckExitIfDaemonIdle();
@@ -1314,14 +1512,22 @@ void WindowHostApp::FocusWindow(AndroidWindow* win)
                     m_control->SetFocus(id, f);
                 }
             };
+            bool targetRemoteOpen = false;
             for (const auto& w : snapshot)
             {
-                if (w->remoteOpen.load(std::memory_order_acquire) && w->windowId != targetId)
+                if (w->remoteOpen.load(std::memory_order_acquire))
                 {
-                    sendFocus(w->windowId, false);
+                    if (w->windowId == targetId)
+                    {
+                        targetRemoteOpen = true;
+                    }
+                    else
+                    {
+                        sendFocus(w->windowId, false);
+                    }
                 }
             }
-            if (targetId != 0)
+            if (targetId != 0 && targetRemoteOpen)
             {
                 sendFocus(targetId, true);
             }

@@ -1019,7 +1019,8 @@ index 97f53f9..8afd16c 100644
 -                DisplayInfo::new(params)
 +                DisplayInfo::new_with_scanout_id(params, scanout_id)
              }
-             None => DisplayInfo::new(&Default::default()),
+-            None => DisplayInfo::new(&Default::default()),
++            None => DisplayInfo::new_with_scanout_id(&Default::default(), scanout_id),
          };
 @@ -1405,6 +1545,10 @@ impl VirtioGpu {
              Some(id) => id,

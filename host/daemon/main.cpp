@@ -1,5 +1,6 @@
 #include "BridgeGateway.h"
 #include "ClipboardSync.h"
+#include "DesktopIntegration.h"
 #include "MemoryGovernor.h"
 #include "NetworkMonitor.h"
 #include "SharedFolderSync.h"
@@ -28,6 +29,8 @@ struct DaemonOptions
     std::filesystem::path diskDir;
     std::filesystem::path logDir;
     std::filesystem::path sharedDir;
+    std::filesystem::path startMenuDir;
+    std::filesystem::path iconCacheDir;
     std::filesystem::path windowHostExe;
     std::wstring daemonPipe = DaemonRpcClient::DefaultPipePath();
     uint32_t cpus = 4;
@@ -37,13 +40,90 @@ struct DaemonOptions
     uint32_t connectWaitSeconds = 180;
     bool enableAudio = true;
     bool enableAudioCapture = true;
+    bool autoRegisterAssociations = true;
+    bool enableToasts = true;
     bool enableTray = false;
     bool enableConsolePipe = false;
+    bool preventStandby = false;
 };
 
 std::atomic<bool> g_shutdownRequested{false};
 std::mutex g_shutdownMutex;
 std::condition_variable g_shutdownCv;
+
+class ModernStandbyExecutionGuard
+{
+public:
+    explicit ModernStandbyExecutionGuard(bool enabled)
+    {
+        if (!enabled)
+        {
+            return;
+        }
+        REASON_CONTEXT ctx{};
+        ctx.Version = POWER_REQUEST_CONTEXT_VERSION;
+        ctx.Flags = POWER_REQUEST_CONTEXT_SIMPLE_STRING;
+        static wchar_t kReason[] = L"WSA Android VM automated test execution";
+        ctx.Reason.SimpleReasonString = kReason;
+        m_handle = ::PowerCreateRequest(&ctx);
+        if (m_handle == INVALID_HANDLE_VALUE)
+        {
+            m_handle = nullptr;
+        }
+        SetActive(true);
+    }
+
+    ~ModernStandbyExecutionGuard()
+    {
+        SetActive(false);
+        if (m_handle)
+        {
+            ::CloseHandle(m_handle);
+            m_handle = nullptr;
+        }
+    }
+
+    void SetActive(bool active) noexcept
+    {
+        if (m_active == active)
+        {
+            return;
+        }
+        m_active = active;
+        if (active)
+        {
+            ::SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+            if (m_handle)
+            {
+                m_sysSet = ::PowerSetRequest(m_handle, PowerRequestSystemRequired) != FALSE;
+                m_execSet = ::PowerSetRequest(m_handle, PowerRequestExecutionRequired) != FALSE;
+            }
+        }
+        else
+        {
+            if (m_handle)
+            {
+                if (m_execSet)
+                {
+                    ::PowerClearRequest(m_handle, PowerRequestExecutionRequired);
+                    m_execSet = false;
+                }
+                if (m_sysSet)
+                {
+                    ::PowerClearRequest(m_handle, PowerRequestSystemRequired);
+                    m_sysSet = false;
+                }
+            }
+            ::SetThreadExecutionState(ES_CONTINUOUS);
+        }
+    }
+
+private:
+    HANDLE m_handle = nullptr;
+    bool m_active = false;
+    bool m_sysSet = false;
+    bool m_execSet = false;
+};
 
 void RequestShutdown()
 {
@@ -121,6 +201,8 @@ DaemonOptions ParseArgs(int argc, wchar_t** argv)
         else if (a == L"--disk-dir") opt.diskDir = needVal(i, a);
         else if (a == L"--log-dir") opt.logDir = needVal(i, a);
         else if (a == L"--shared-dir") opt.sharedDir = needVal(i, a);
+        else if (a == L"--start-menu-dir") opt.startMenuDir = needVal(i, a);
+        else if (a == L"--icon-cache-dir") opt.iconCacheDir = needVal(i, a);
         else if (a == L"--window-host") opt.windowHostExe = needVal(i, a);
         else if (a == L"--daemon-pipe") opt.daemonPipe = needVal(i, a);
         else if (a == L"--cpus") opt.cpus = std::stoul(Narrow(needVal(i, a)));
@@ -133,8 +215,11 @@ DaemonOptions ParseArgs(int argc, wchar_t** argv)
             opt.connectWaitSeconds = std::stoul(Narrow(needVal(i, a)));
         else if (a == L"--no-audio") opt.enableAudio = false;
         else if (a == L"--no-audio-capture") opt.enableAudioCapture = false;
+        else if (a == L"--no-file-assoc") opt.autoRegisterAssociations = false;
+        else if (a == L"--no-toasts") opt.enableToasts = false;
         else if (a == L"--tray") opt.enableTray = true;
         else if (a == L"--console-pipe") opt.enableConsolePipe = true;
+        else if (a == L"--prevent-standby") opt.preventStandby = true;
         else if (a == L"--help" || a == L"-h")
         {
             std::cout
@@ -151,8 +236,13 @@ DaemonOptions ParseArgs(int argc, wchar_t** argv)
                 << "  --min-headroom-mb MiB        minimum guest RAM headroom outside balloon (default 1280)\n"
                 << "  --no-audio                   use silent null virtio-snd backend instead of WASAPI\n"
                 << "  --no-audio-capture           disable host WASAPI microphone pass-through\n"
+                << "  --start-menu-dir PATH        Start Menu shortcuts folder (default %APPDATA%\\...\\WSA)\n"
+                << "  --icon-cache-dir PATH        extracted .ico/.png cache dir (default %LOCALAPPDATA%\\WsaWhp\\icons)\n"
+                << "  --no-file-assoc              skip automatic HKCU .apk & wsa-toast:// registration\n"
+                << "  --no-toasts                  disable Windows Native Toast mirroring\n"
                 << "  --tray                       show Windows system tray icon + menu\n"
-                << "  --console-pipe               attach hvc1 console pipe for graceful S5 shutdown\n";
+                << "  --console-pipe               attach hvc1 console pipe for graceful S5 shutdown\n"
+                << "  --prevent-standby            hold execution power request during dev/CI tests (default off)\n";
             throw std::runtime_error("help");
         }
         else
@@ -252,12 +342,53 @@ int wmain(int argc, wchar_t** argv)
         SharedFolderSync sharedSync(opt.sharedDir, std::move(sharedCbs));
         gateway.SetSharedFolderSync(&sharedSync);
 
+        const bool isDefaultDaemonPipe = (opt.daemonPipe == DaemonRpcClient::DefaultPipePath());
+        DesktopIntegration::Options deskOpt;
+        deskOpt.shortcutsDir = (!opt.startMenuDir.empty())
+            ? opt.startMenuDir
+            : (isDefaultDaemonPipe ? std::filesystem::path{} : (opt.logDir / L"start-menu-wsa"));
+        deskOpt.iconCacheDir = (!opt.iconCacheDir.empty())
+            ? opt.iconCacheDir
+            : (isDefaultDaemonPipe && opt.startMenuDir.empty()
+                   ? std::filesystem::path{}
+                   : (opt.logDir / L"icons"));
+        deskOpt.windowHostExePath = opt.windowHostExe;
+        deskOpt.daemonPipePath = opt.daemonPipe;
+        deskOpt.autoRegisterAssociations =
+            opt.autoRegisterAssociations && (isDefaultDaemonPipe || !opt.startMenuDir.empty());
+        deskOpt.enableToasts = opt.enableToasts;
+
+        DesktopIntegration::Callbacks deskCbs;
+        deskCbs.listApps = [&gateway] { return gateway.ListGuestAppsRaw(); };
+        deskCbs.getAppIcon = [&gateway](
+                                 std::string_view pkg, std::string_view act, uint32_t sz) {
+            return gateway.GetGuestAppIcon(pkg, act, sz);
+        };
+        deskCbs.getNotifications = [&gateway](uint64_t afterSeq) {
+            return gateway.GetGuestNotifications(afterSeq);
+        };
+        deskCbs.notificationAction = [&gateway](
+                                         std::string_view action,
+                                         std::string_view key,
+                                         uint64_t displayId) {
+            return gateway.SendGuestNotificationAction(action, key, displayId);
+        };
+        deskCbs.isIdleReclaimed = [&memGov, &gateway] {
+            return memGov.IsIdleReclaimed() && gateway.ActiveWindowCount() == 0;
+        };
+        DesktopIntegration desktop(std::move(deskOpt), std::move(deskCbs));
+        gateway.SetDesktopIntegration(&desktop);
+
         // Start RPC server early so `wsa-ctl status` can observe boot progress
         DaemonRpcServer rpc(opt.daemonPipe, [&gateway](const auto& req) {
             return gateway.HandleRpc(req);
         });
         rpc.Start();
         std::cout << "daemon_rpc_listening pipe=" << Narrow(opt.daemonPipe) << '\n';
+
+        // Optional dev/CI execution guard (OFF by default in production/normal startup so host
+        // laptop sleeps normally; only active when --prevent-standby is explicitly passed).
+        ModernStandbyExecutionGuard powerGuard(opt.preventStandby);
 
         vm.Start();
         gateway.Connect(std::chrono::seconds(opt.connectWaitSeconds));
@@ -268,6 +399,12 @@ int wmain(int argc, wchar_t** argv)
             sharedSync.Start();
             std::cout << "daemon_g1_sync_started shared_dir=" << sharedSync.HostRootDir().string()
                       << '\n';
+        }
+        if (gateway.NegotiatedMinor() >= 10u)
+        {
+            desktop.Start();
+            std::cout << "daemon_g3_desktop_started shortcuts_dir="
+                      << desktop.ShortcutsDir().string() << '\n';
         }
         memGov.Start();
         std::cout << "daemon_ready crosvm_pid=" << vm.CrosvmPid()
@@ -324,6 +461,7 @@ int wmain(int argc, wchar_t** argv)
             tray->Stop();
         }
         memGov.Stop();
+        desktop.Stop();
         sharedSync.Stop();
         clipSync.Stop();
         netMon.Stop();

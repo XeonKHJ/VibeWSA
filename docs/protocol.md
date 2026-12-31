@@ -1,4 +1,4 @@
-# 宿主桥协议 v1.9
+# 宿主桥协议 v1.10
 
 Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBridge](../aosp-overlays/wsa-bridge/README.md)，宿主 [Wsa.Host.Bridge](../host/README.md)。本文是两端的共同规范；改协议时两端与本文同一提交更新。
 
@@ -31,7 +31,7 @@ Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBrid
 | 8 | u32 | `requestId` | 宿主为每个请求分配，非 0；响应与错误回填同一值 |
 | 12 | u32 | `length` | 负载字节数 |
 
-- JSON 负载（UTF-8 对象）上限 **64 KiB**；`InstallData`、`SharedPutData`、`SharedGet` 响应及历史 `VideoFrame` 二进制负载上限 **1 MiB**。来宾在读取负载**之前**按类型检查 `length`，超限即回 `MESSAGE_TOO_LARGE` 并断开，不读取或缓存超限数据。
+- JSON 负载（UTF-8 对象）上限 **64 KiB**；`InstallData`、`SharedPutData`、`SharedGet` 响应、`GetAppIcon` 响应及历史 `VideoFrame` 二进制负载上限 **1 MiB**。来宾在读取负载**之前**按类型检查 `length`，超限即回 `MESSAGE_TOO_LARGE` 并断开，不读取或缓存超限数据。
 - 来宾收到帧头后，负载必须在 30 秒内收齐，否则断开。连接建立后 10 秒内必须收到 `Hello`。
 - 宿主对每个请求设置超时：一般请求 30 秒，`InstallCommit` 180 秒。来宾单次写超时 30 秒；同时最多保留 4 条连接（含尚未握手的），超出的连接被立即关闭。
 
@@ -39,12 +39,14 @@ Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBrid
 
 | type | 名称 | 方向 | 负载 | 成功响应负载 |
 |---|---|---|---|---|
-| `0x0001` | `Hello` | 宿主→来宾 | `{"major":1,"minor":N,"client":"..."}` | `{"major":1,"minor":min(N,9),"server":"...","sessionId":"<16 hex>","maxJson":65536,"maxData":1048576,"sdk":37,"fingerprint":"...","buildType":"user|userdebug","buildTags":"dev-keys|release-keys|test-keys","secure":true,"debuggable":false,"selinuxEnforced":true,"adbTcpPort":-1}` |
+| `0x0001` | `Hello` | 宿主→来宾 | `{"major":1,"minor":N,"client":"..."}` | `{"major":1,"minor":min(N,10),"server":"...","sessionId":"<16 hex>","maxJson":65536,"maxData":1048576,"sdk":37,"fingerprint":"...","buildType":"user\|userdebug","buildTags":"dev-keys\|release-keys\|test-keys","secure":true,"debuggable":false,"selinuxEnforced":true,"adbTcpPort":-1}` |
 | `0x0002` | `Ping` | 宿主→来宾 | 空 | `{}` |
-| `0x0010` | `InstallBegin` | 宿主→来宾 | `{"packageName":"...","size":N,"sha256":"<64 hex>"}` | `{}` |
+| `0x0010` | `InstallBegin` | 宿主→来宾 | v1.0–v1.9：`{"packageName":"...","size":N,"sha256":"<64 hex>"}`；v1.10+：`packageName` 可省略或为 `""`（由来宾从 APK 清单自动解析） | `{}` |
 | `0x0011` | `InstallData` | 宿主→来宾 | APK 字节片段 | 无（出错时回 `Error`） |
-| `0x0012` | `InstallCommit` | 宿主→来宾 | `{}` | `{"packageName":"...","versionCode":N}` |
-| `0x0013` | `ListApps` | 宿主→来宾 | `{}`（需 `minor >= 6`） | `{"apps":[{"packageName":"...","activity":"...","label":"..."},...]}` |
+| `0x0012` | `InstallCommit` | 宿主→来宾 | `{}` | `{"packageName":"...","versionCode":N,"label":"..."}`（v1.10 新增 `label`） |
+| `0x0013` | `ListApps` | 宿主→来宾 | `{}`（需 `minor >= 6`） | `{"apps":[{"packageName":"...","activity":"...","label":"...","versionCode":N,"isSystem":bool},...]}`（v1.10 新增 `versionCode`/`isSystem`） |
+| `0x0014` | `UninstallApp` | 宿主→来宾 | v1.10（需 `minor >= 10`）：`{"packageName":"..."}` | `{"packageName":"...","uninstalled":true}` |
+| `0x0015` | `GetAppIcon` | 宿主→来宾 | v1.10（需 `minor >= 10`）：`{"packageName":"...","activity":"可选","size":128}`（`size` ∈ `32..256`） | 二进制帧 `0x8015`：原始 PNG 图标字节（≤ 1 MiB） |
 | `0x0020` | `OpenApp` | 宿主→来宾 | C1：`{"windowId":W,"packageName":"...","activity":"可选"}`；可选 `stringExtras` 最多 8 项；v1.4+ WHP 零拷贝窗口：再加 `scanoutId`（1..15）、`width`、`height`（最高 4K `3840×2160`，总像素 ≤ 8,847,360）、`densityDpi` 与可选 `fps`（1..240） | C1：原响应（`displayId=0`）；v1.4+ 零拷贝窗口：再含 `scanoutId`、`width`、`height`、`densityDpi`、`fps`、`geometryVersion`、`zeroCopy:true`（`displayId!=0`） |
 | `0x0021` | `CloseWindow` | 宿主→来宾 | `{"windowId":W}` | `{"windowId":W,"taskRemoved":true,"streamClosed":false,"displayReleased":bool}` |
 | `0x0022` | `UpdateGeometry` | 宿主→来宾 | v1.4+：`{"windowId":W,"width":X,"height":Y,"densityDpi":D,"expectedGeometryVersion":G}` | `{"windowId":W,"width":X,"height":Y,"densityDpi":D,"displayId":N,"geometryVersion":G2,"streamReset":false}` |
@@ -60,6 +62,8 @@ Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBrid
 | `0x0045` | `SharedPutCommit` | 宿主→来宾 | v1.9：正常提交 `{}`；宿主读盘中止清理 `{"abort":true}`（与 `SharedPutBegin` 同 `requestId`） | 提交：`{"path":"...","isDir":false,"size":N,"mtimeMs":T}`；中止：`{"path":"...","aborted":true}` |
 | `0x0046` | `SharedGet` | 宿主→来宾 | v1.9（需 `minor >= 9`）：`{"path":"...","offset":N,"maxBytes":M}` | 二进制帧 `0x8046`：20 字节小端头 `[u32 flags(bit0=eof), u64 totalSize, u64 mtimeMs]` + 原始文件字节（总长 ≤ 1 MiB） |
 | `0x0047` | `SharedDelete` | 宿主→来宾 | v1.9（需 `minor >= 9`）：`{"path":"..."}` | `{"path":"...","deleted":bool}` |
+| `0x0050` | `GetNotifications` | 宿主→来宾 | v1.10（需 `minor >= 10`）：`{"afterSeq":N}` | `{"listenerConnected":bool,"latestSeq":M,"activeCount":K,"hasMore":bool,"events":[{"seq":S,"action":"posted\|removed","key":"...","packageName":"...","appLabel":"...","id":I,"tag":"...","title":"...","text":"...","subText":"...","postTimeMs":T,"ongoing":bool,"hasContentIntent":bool},...]}` |
+| `0x0051` | `NotificationAction` | 宿主→来宾 | v1.10（需 `minor >= 10`）：`{"action":"activate\|dismiss","key":"...","displayId":D}` | `{"key":"...","packageName":"...","activated":bool,"intentSent":bool,"dismissed":bool,"autoCancelled":bool}` |
 | `0x8000 \| type` | 响应 | 来宾→宿主 | 见上 | |
 | `0xFFFF` | `Error` | 来宾→宿主 | `{"code":"...","message":"...","fatal":bool}` | |
 
@@ -166,6 +170,17 @@ WHP 路线彻底移除来宾 `MediaCodec` H.264 编码器、私有 `VirtualDispl
    - 路径校验：所有 `path` 必须为规范化相对路径（`/` 分隔，深度 ≤ 16，总长 ≤ 512 字节）；两端严格拒绝空段、`.`、`..`、`\`、控制字符、Windows 保留设备名（`CON`/`NUL`/`COM1` 等）、内部暂存前缀 `.wsa_tmp_*` 以及任何符号链接（来宾逐级 `Os.lstat` 检查 `S_ISLNK`，宿主检查 `FILE_ATTRIBUTE_REPARSE_POINT`）与 `canonicalPath` 越界。
    - 流式传输与原子落盘：`SharedList` 支持可选 `afterPath` 分页游标直至 `truncated=false`；文件上传（`SharedPutBegin` + 零或多帧 `SharedPutData` + `SharedPutCommit`）使用同一 `requestId` 流式分块（宿主逐帧加锁可与窗口输入并发交错）写入最大 512 MiB 文件，若宿主读盘异常可发 `SharedPutCommit({"abort":true})` 立即清理暂存文件；正常提交校验字节数与 SHA-256、`fsync` 后原子重命名至目标路径并触发 `MediaScannerConnection` 与 `WsaSharedDocumentsProvider`（`org.wsa.bridge.shared`，根 `documentId="shared:"`）内容变更通知；文件下载（`SharedGet`）返回带 20 字节二进制小端头（`eof`、`totalSize`、`mtimeMs`）的原始字节块（无 Base64 膨胀）。
 
+### v1.10 Windows 桌面深度集成扩展（免包名安装、应用卸载、图标提取与通知桥接）
+
+1. **免包名 APK 直装与卸载（`0x0010 InstallBegin` 增强、`0x0014 UninstallApp`，需 `minor >= 10`）：**
+   - 协商 `minor >= 10` 时，宿主在双击/拖放任意文件名 `.apk` 安装时可省略 `InstallBegin.packageName`（或传 `""`）；来宾在校验完整字节数与 SHA-256 后，通过系统 `ApkLiteParseUtils` 解析 APK 清单真实包名（严格拒绝覆盖 `org.wsa.bridge` 自身），提交 `PackageInstaller` 并返回真实 `packageName`、`versionCode` 与 `label`。若宿主显式提供非空 `packageName`，则保持原精确包名约束不变。
+   - `0x0014 UninstallApp` 允许卸载非系统用户应用（拒绝卸载 `org.wsa.bridge` 及未更新的内置系统应用，失败返回 `UNINSTALL_FAILED`），宿主随后自动清理对应的 Windows 开始菜单 `.lnk` 与缓存 `.ico`/`.png`。
+2. **应用图标无损提取（`0x0015 GetAppIcon` 与 `0x0013 ListApps` 扩展，需 `minor >= 10`）：**
+   - `ListApps` 为每项补充 `versionCode` 与 `isSystem`；宿主按 `(packageName, versionCode)` 缓存图标，缺省或版本更新时发送 `GetAppIcon`（`size` ∈ `32..256`，默认 `128`），来宾将应用启动器 `Drawable` 光栅化为 `ARGB_8888` PNG 并以二进制响应帧 `0x8015`（≤ 1 MiB）直接返回，宿主据此生成多尺寸 Windows `.ico` 与开始菜单快捷方式（`%APPDATA%\Microsoft\Windows\Start Menu\Programs\WSA\`）。
+3. **Android 通知监听与点击直达窗口（`0x0050 GetNotifications`、`0x0051 NotificationAction`，需 `minor >= 10`）：**
+   - 来宾 `WsaBridge` 内置 `WsaNotificationListenerService`（通过平台签名 `MANAGE_NOTIFICATION_LISTENERS` 自动授权绑定），记录应用通知发布/更新（`action="posted"`）与移除（`action="removed"`）单调递增事件流（过滤自身与空内容系统常驻占位通知）。
+   - 宿主以 `afterSeq` 增量拉取 `GetNotifications`（单包 UTF-8 JSON ≤ 40 KiB，超量置 `hasMore=true` 分页）并转发为 Windows 原生 Toast 通知；用户点击 Windows Toast 时，宿主聚焦该应用已打开的 WSA 窗口（未打开则自动拉起零拷贝窗口）并携带目标窗口 `displayId` 调用 `NotificationAction({"action":"activate","key":"...","displayId":D})`，在目标 `displayId` 上直接触发通知 `contentIntent`（`PendingIntent`）；关闭通知则调用 `action="dismiss"` 同步清除来宾通知。
+
 ### v1.3 发行观察扩展
 
 `minor >= 3` 的客户端可在 `OpenApp` 发送 `stringExtras`，约束沿用上表；只有目标 Activity 收到这些 Intent 字符串。`Hello` 还返回真实 `buildType`、build tags、`ro.secure`、APK/bridge `debuggable`、SELinux enforcing 状态和有效 ADB TCP 端口。没有配置端口时 `adbTcpPort=-1`。这些只读字段让发行验收不依赖开放 ADB 或 guest shell。
@@ -196,6 +211,8 @@ WHP 路线彻底移除来宾 `MediaCodec` H.264 编码器、私有 `VirtualDispl
 | `UNKNOWN_TYPE` | 否 | 未定义的消息类型（负载已按 64 KiB 上限读出并丢弃） |
 | `INVALID_WINDOW` | 否 | 见上 |
 | `INSTALL_FAILED` | 否 | 安装校验或 PackageInstaller 失败 |
+| `UNINSTALL_FAILED` | 否 | 拒绝卸载桥自身/内置系统应用，或 PackageInstaller 卸载失败 |
+| `PACKAGE_NOT_FOUND` | 否 | 请求的目标包或组件未安装 |
 | `LAUNCH_FAILED` | 否 | 包或 Activity 不存在、未导出，或 task 未出现 |
 | `INPUT_REJECTED` | 否 | 窗口未获焦点、geometry version 失配、InputManager 拒绝或目标事件无法注入 |
 | `STORAGE_UNAVAILABLE` | 否 | 来宾共享外部存储（`/storage/emulated/0`）尚未挂载就绪 |

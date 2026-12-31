@@ -64,7 +64,7 @@ if (-not $AlreadyMedium) {
             "-AlreadyMedium"
         )
         if ($SkipShaVerify) { $psArgs += "-SkipShaVerify" }
-        & python $RunAsMedium @psArgs
+        & python $RunAsMedium --timeout 360 @psArgs
         exit $LASTEXITCODE
     }
 }

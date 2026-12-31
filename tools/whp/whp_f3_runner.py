@@ -121,6 +121,7 @@ def main() -> int:
         "--min-headroom-mb", "1280",
         "--connect-wait-seconds", "180",
         "--console-pipe",
+        "--prevent-standby",
     ]
     print(f"[F3] Starting wsa-daemon: {' '.join(daemon_cmd)}", flush=True)
     boot_t0 = time.time()

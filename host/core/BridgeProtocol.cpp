@@ -413,7 +413,7 @@ std::unique_ptr<ControlClient> ControlClient::ConnectAndHelloWithRetry(
 
 std::string ControlClient::Hello(uint32_t requiredMinor, std::string_view clientName)
 {
-    const uint32_t advertisedMinor = std::max(requiredMinor, 9u);
+    const uint32_t advertisedMinor = std::max(requiredMinor, 10u);
     JsonObject payload;
     payload.SetNamedValue(L"major", JsonValue::CreateNumberValue(1));
     payload.SetNamedValue(L"minor", JsonValue::CreateNumberValue(advertisedMinor));
@@ -462,19 +462,23 @@ JsonObject ControlClient::ListApps()
     return Request(kListApps, JsonObject{}, std::chrono::seconds(15));
 }
 
-void ControlClient::Install(const std::filesystem::path& apkPath, std::string_view packageName)
+uint32_t ControlClient::InstallFileBegin(
+    uint64_t size, std::string_view sha256, std::string_view packageName)
 {
-    std::lock_guard lock(m_requestMutex);
-    const auto size = std::filesystem::file_size(apkPath);
     if (size == 0 || size > 1024ULL * 1024 * 1024)
     {
         throw std::runtime_error("APK size must be between 1 byte and 1 GiB");
     }
+    std::lock_guard lock(m_requestMutex);
     const auto requestId = m_nextRequestId++;
     JsonObject begin;
-    begin.SetNamedValue(L"packageName", JsonValue::CreateStringValue(winrt::to_hstring(packageName)));
+    if (!packageName.empty() || m_negotiatedMinor < 10u)
+    {
+        begin.SetNamedValue(
+            L"packageName", JsonValue::CreateStringValue(winrt::to_hstring(packageName)));
+    }
     begin.SetNamedValue(L"size", JsonValue::CreateNumberValue(static_cast<double>(size)));
-    begin.SetNamedValue(L"sha256", JsonValue::CreateStringValue(winrt::to_hstring(Sha256(apkPath))));
+    begin.SetNamedValue(L"sha256", JsonValue::CreateStringValue(winrt::to_hstring(sha256)));
     m_stream.SendFrame(kInstallBegin, requestId, Bytes(begin));
     auto frame = m_stream.ReceiveFrame(std::chrono::seconds(30), kMaxJson);
     if (frame.type == kError)
@@ -485,25 +489,25 @@ void ControlClient::Install(const std::filesystem::path& apkPath, std::string_vi
     {
         throw std::runtime_error("InstallBegin response did not match request");
     }
-    std::ifstream input(apkPath, std::ios::binary);
-    std::vector<uint8_t> chunk(kMaxData);
-    uint64_t sent = 0;
-    while (input)
+    return requestId;
+}
+
+void ControlClient::InstallFileChunk(uint32_t requestId, std::span<const uint8_t> chunk)
+{
+    if (chunk.empty())
     {
-        input.read(reinterpret_cast<char*>(chunk.data()), static_cast<std::streamsize>(chunk.size()));
-        const auto count = static_cast<size_t>(input.gcount());
-        if (count)
-        {
-            m_stream.SendFrame(kInstallData, requestId, std::span<const uint8_t>(chunk.data(), count));
-            sent += count;
-        }
+        return;
     }
-    if (sent != size)
-    {
-        throw std::runtime_error("APK read changed during install");
-    }
+    std::lock_guard lock(m_requestMutex);
+    m_stream.SendFrame(kInstallData, requestId, chunk);
+}
+
+JsonObject ControlClient::InstallFileCommit(
+    uint32_t requestId, std::string_view expectedPackageName)
+{
+    std::lock_guard lock(m_requestMutex);
     m_stream.SendFrame(kInstallCommit, requestId, Bytes(JsonObject{}));
-    frame = m_stream.ReceiveFrame(std::chrono::seconds(180), kMaxJson);
+    auto frame = m_stream.ReceiveFrame(std::chrono::seconds(180), kMaxJson);
     if (frame.type == kError)
     {
         ThrowGuestError(frame);
@@ -513,10 +517,96 @@ void ControlClient::Install(const std::filesystem::path& apkPath, std::string_vi
         throw std::runtime_error("InstallCommit response did not match request");
     }
     const auto response = Parse(frame.payload);
-    if (response.GetNamedString(L"packageName") != winrt::to_hstring(packageName))
+    if (!expectedPackageName.empty()
+        && response.GetNamedString(L"packageName", L"") != winrt::to_hstring(expectedPackageName))
     {
         throw std::runtime_error("InstallCommit package mismatch");
     }
+    if (response.GetNamedString(L"packageName", L"").empty())
+    {
+        throw std::runtime_error("InstallCommit returned empty packageName");
+    }
+    return response;
+}
+
+JsonObject ControlClient::Install(const std::filesystem::path& apkPath, std::string_view packageName)
+{
+    const auto size = std::filesystem::file_size(apkPath);
+    const auto sha = Sha256(apkPath);
+    std::ifstream input(apkPath, std::ios::binary);
+    if (!input)
+    {
+        throw std::runtime_error("cannot open APK for reading: " + apkPath.string());
+    }
+    const uint32_t requestId = InstallFileBegin(size, sha, packageName);
+    std::vector<uint8_t> chunk(256 * 1024);
+    uint64_t sent = 0;
+    try
+    {
+        while (input)
+        {
+            input.read(reinterpret_cast<char*>(chunk.data()), static_cast<std::streamsize>(chunk.size()));
+            const auto count = static_cast<size_t>(input.gcount());
+            if (count)
+            {
+                InstallFileChunk(requestId, std::span<const uint8_t>(chunk.data(), count));
+                sent += count;
+            }
+        }
+    }
+    catch (...)
+    {
+        try { (void)InstallFileCommit(requestId, packageName); } catch (...) {}
+        throw;
+    }
+    if (input.bad() || sent != size)
+    {
+        try { (void)InstallFileCommit(requestId, packageName); } catch (...) {}
+        throw std::runtime_error("APK read changed during install");
+    }
+    return InstallFileCommit(requestId, packageName);
+}
+
+JsonObject ControlClient::UninstallApp(std::string_view packageName)
+{
+    JsonObject payload;
+    payload.SetNamedValue(
+        L"packageName", JsonValue::CreateStringValue(winrt::to_hstring(packageName)));
+    return Request(kUninstallApp, payload, std::chrono::seconds(60));
+}
+
+std::vector<uint8_t> ControlClient::GetAppIcon(
+    std::string_view packageName, std::string_view activity, uint32_t size)
+{
+    JsonObject payload;
+    payload.SetNamedValue(
+        L"packageName", JsonValue::CreateStringValue(winrt::to_hstring(packageName)));
+    if (!activity.empty())
+    {
+        payload.SetNamedValue(
+            L"activity", JsonValue::CreateStringValue(winrt::to_hstring(activity)));
+    }
+    payload.SetNamedValue(L"size", JsonValue::CreateNumberValue(size));
+    return RequestBinary(kGetAppIcon, payload, std::chrono::seconds(20));
+}
+
+JsonObject ControlClient::GetNotifications(uint64_t afterSeq)
+{
+    JsonObject payload;
+    payload.SetNamedValue(
+        L"afterSeq", JsonValue::CreateNumberValue(static_cast<double>(afterSeq)));
+    return Request(kGetNotifications, payload, std::chrono::seconds(15));
+}
+
+JsonObject ControlClient::NotificationAction(
+    std::string_view action, std::string_view key, uint64_t displayId)
+{
+    JsonObject payload;
+    payload.SetNamedValue(L"action", JsonValue::CreateStringValue(winrt::to_hstring(action)));
+    payload.SetNamedValue(L"key", JsonValue::CreateStringValue(winrt::to_hstring(key)));
+    payload.SetNamedValue(
+        L"displayId", JsonValue::CreateNumberValue(static_cast<double>(displayId)));
+    return Request(kNotificationAction, payload, std::chrono::seconds(20));
 }
 
 JsonObject ControlClient::OpenApp(

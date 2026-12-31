@@ -31,6 +31,8 @@ constexpr uint16_t kInstallBegin = 0x0010;
 constexpr uint16_t kInstallData = 0x0011;
 constexpr uint16_t kInstallCommit = 0x0012;
 constexpr uint16_t kListApps = 0x0013;
+constexpr uint16_t kUninstallApp = 0x0014;
+constexpr uint16_t kGetAppIcon = 0x0015;
 constexpr uint16_t kOpenApp = 0x0020;
 constexpr uint16_t kCloseWindow = 0x0021;
 constexpr uint16_t kUpdateGeometry = 0x0022;
@@ -46,6 +48,8 @@ constexpr uint16_t kSharedPutData = 0x0044;
 constexpr uint16_t kSharedPutCommit = 0x0045;
 constexpr uint16_t kSharedGet = 0x0046;
 constexpr uint16_t kSharedDelete = 0x0047;
+constexpr uint16_t kGetNotifications = 0x0050;
+constexpr uint16_t kNotificationAction = 0x0051;
 constexpr uint16_t kResponse = 0x8000;
 constexpr uint16_t kError = 0xffff;
 constexpr uint32_t kProxyVsockPort = 22357;
@@ -169,7 +173,19 @@ public:
     std::string Hello(uint32_t requiredMinor = 4, std::string_view clientName = "wsa-window-host");
     winrt::Windows::Data::Json::JsonObject Ping();
     winrt::Windows::Data::Json::JsonObject ListApps();
-    void Install(const std::filesystem::path& apkPath, std::string_view packageName);
+    winrt::Windows::Data::Json::JsonObject Install(
+        const std::filesystem::path& apkPath, std::string_view packageName = "");
+    uint32_t InstallFileBegin(
+        uint64_t size, std::string_view sha256, std::string_view packageName = "");
+    void InstallFileChunk(uint32_t requestId, std::span<const uint8_t> chunk);
+    winrt::Windows::Data::Json::JsonObject InstallFileCommit(
+        uint32_t requestId, std::string_view expectedPackageName = "");
+    winrt::Windows::Data::Json::JsonObject UninstallApp(std::string_view packageName);
+    std::vector<uint8_t> GetAppIcon(
+        std::string_view packageName, std::string_view activity = "", uint32_t size = 128);
+    winrt::Windows::Data::Json::JsonObject GetNotifications(uint64_t afterSeq = 0);
+    winrt::Windows::Data::Json::JsonObject NotificationAction(
+        std::string_view action, std::string_view key, uint64_t displayId = 0);
     winrt::Windows::Data::Json::JsonObject OpenApp(
         uint32_t windowId,
         std::string_view packageName,

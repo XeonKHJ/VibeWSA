@@ -8,7 +8,7 @@ public static class BridgeProtocol
     public const uint Magic = 0x42415357;
     public const int HeaderSize = 16;
     public const int Major = 1;
-    public const int Minor = 9;
+    public const int Minor = 10;
     public const int MaxJson = 64 * 1024;
     public const int MaxData = 1024 * 1024;
     public const int SharedGetHeaderSize = 20;
@@ -21,6 +21,8 @@ public static class BridgeProtocol
     public const ushort InstallData = 0x0011;
     public const ushort InstallCommit = 0x0012;
     public const ushort ListApps = 0x0013;
+    public const ushort UninstallApp = 0x0014;
+    public const ushort GetAppIcon = 0x0015;
     public const ushort OpenApp = 0x0020;
     public const ushort CloseWindow = 0x0021;
     public const ushort UpdateGeometry = 0x0022;
@@ -38,6 +40,8 @@ public static class BridgeProtocol
     public const ushort SharedPutCommit = 0x0045;
     public const ushort SharedGet = 0x0046;
     public const ushort SharedDelete = 0x0047;
+    public const ushort GetNotifications = 0x0050;
+    public const ushort NotificationAction = 0x0051;
     public const ushort Response = 0x8000;
     public const ushort Error = 0xFFFF;
 

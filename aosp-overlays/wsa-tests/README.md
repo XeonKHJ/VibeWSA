@@ -8,6 +8,7 @@
 | `WsaNativeProbe` | JNI；APK 只预期包含 `x86_64` 原生库 |
 | `WsaWebViewProbe` | Framework WebView 和本地 HTML 资源 |
 | `WsaAudioProbe` | `virtio-snd` / WASAPI 原生立体声回放（440 Hz / L-R 分离 / 系统提示音）、动态实时电平动画与 `AudioRecord`（48 kHz 立体声 + 16 kHz 单声道）运行时麦克风权限采集 |
+| `WsaNotifyProbe` | G3 桌面集成探针：独立用户 APK 免包名直装/卸载、彩色矢量应用图标提取（`.ico`/`.lnk`）、Android 通知转发至 Windows Toast 及点击直达窗口深链校验 |
 
 `WsaDexProbe` 同时输出旧的 `C2_*` 标记和 C3 的
 `C3_GEOMETRY`、`C3_POINTER_OK`、`C3_TEXT`，每条 C3 输入/几何日志都带
@@ -22,7 +23,7 @@ AOSP_SOURCE_ROOT="$HOME/aosp/src" bash tools/stage-aosp-overlays.sh
 在 AOSP lunch 环境中单独构建：
 
 ```bash
-m WsaDexProbe WsaNativeProbe WsaWebViewProbe WsaAudioProbe
+m WsaDexProbe WsaNativeProbe WsaWebViewProbe WsaAudioProbe WsaNotifyProbe
 ```
 
 APK 是构建产物，不提交仓库。

@@ -1,13 +1,25 @@
 #include "../core/DaemonRpc.h"
 #include "../core/TextUtil.h"
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
 #include <winrt/Windows.Data.Json.h>
 #include <winrt/Windows.Foundation.Collections.h>
 
+#include <array>
 #include <chrono>
+#include <filesystem>
 #include <iostream>
+#include <map>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using winrt::Windows::Data::Json::JsonArray;
@@ -22,8 +34,10 @@ void PrintUsage()
         << "usage: wsa-ctl [--daemon-pipe PATH] <command> [args...]\n"
         << "commands:\n"
         << "  status                     show VM, bridge, window count, and RAM status\n"
-        << "  list-apps                  list installed launchable Android apps (Protocol v1.6)\n"
-        << "  install <apk> <package>    stream-install APK via wsa-daemon (0 ADB)\n"
+        << "  list-apps                  list installed launchable Android apps + icon/shortcut paths\n"
+        << "  install <apk> [package] [--launch]  stream-install APK (v1.10 auto-detects packageName)\n"
+        << "  install-apk <apk> [--no-launch]     double-click .apk handler (installs + creates shortcut + launches)\n"
+        << "  uninstall <package>        uninstall user Android app & remove Start Menu shortcut\n"
         << "  launch <package> [opts]    open Android app window on persistent VM\n"
         << "    --activity NAME          optional Activity class\n"
         << "    --width N --height N     window pixels (default 720x1080)\n"
@@ -53,7 +67,178 @@ void PrintUsage()
         << "  shared status|sync                query or synchronize scoped WindowsShared folder\n"
         << "  audio status|rebind               query WASAPI virtio-snd status or hot-rebind endpoints\n"
         << "  audio set-mode [--render auto|noop] [--capture auto|noop]  switch WASAPI/noop mode live\n"
+        << "  desktop status|sync [--force-icons]|register|unregister    Start Menu shortcuts & .apk association\n"
+        << "  notifications status|sync         query or poll Android -> Windows Native Toast bridge\n"
+        << "  notifications activate <key> [--package PKG]  focus/launch window & trigger notification PendingIntent\n"
+        << "  notifications dismiss <key>       dismiss notification on both Windows and Android\n"
+        << "  toast-activate <wsa-toast://...>  URI handler invoked when clicking a Windows 11 Toast\n"
         << "  shutdown                   gracefully shut down Android VM and stop wsa-daemon\n";
+}
+
+std::string PercentDecode(std::string_view s)
+{
+    auto hexVal = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i)
+    {
+        if (s[i] == '%' && i + 2 < s.size())
+        {
+            const int hi = hexVal(s[i + 1]);
+            const int lo = hexVal(s[i + 2]);
+            if (hi >= 0 && lo >= 0)
+            {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        else if (s[i] == '+')
+        {
+            out.push_back(' ');
+            continue;
+        }
+        out.push_back(s[i]);
+    }
+    return out;
+}
+
+std::map<std::string, std::string> ParseUriQuery(std::string_view uri)
+{
+    std::map<std::string, std::string> out;
+    const auto qpos = uri.find('?');
+    if (qpos == std::string_view::npos)
+    {
+        return out;
+    }
+    std::string_view qs = uri.substr(qpos + 1);
+    const auto frag = qs.find('#');
+    if (frag != std::string_view::npos)
+    {
+        qs = qs.substr(0, frag);
+    }
+    while (!qs.empty())
+    {
+        const auto amp = qs.find('&');
+        const std::string_view part = (amp == std::string_view::npos) ? qs : qs.substr(0, amp);
+        const auto eq = part.find('=');
+        if (eq != std::string_view::npos)
+        {
+            out[PercentDecode(part.substr(0, eq))] = PercentDecode(part.substr(eq + 1));
+        }
+        if (amp == std::string_view::npos)
+        {
+            break;
+        }
+        qs.remove_prefix(amp + 1);
+    }
+    return out;
+}
+
+std::filesystem::path FindSiblingDaemonExe()
+{
+    wchar_t selfPath[MAX_PATH]{};
+    ::GetModuleFileNameW(nullptr, selfPath, static_cast<DWORD>(std::size(selfPath)));
+    const auto selfDir = std::filesystem::path(selfPath).parent_path();
+    const std::array<std::filesystem::path, 2> candidates = {
+        selfDir / L"wsa-daemon.exe",
+        selfDir / L".." / L".." / L".." / L".." / L"daemon" / L"bin" / L"Release" / L"x64"
+            / L"wsa-daemon.exe",
+    };
+    for (const auto& c : candidates)
+    {
+        if (std::filesystem::is_regular_file(c))
+        {
+            std::error_code ec;
+            const auto canon = std::filesystem::weakly_canonical(c, ec);
+            return ec ? c : canon;
+        }
+    }
+    return {};
+}
+
+void EnsureDaemonRunningIfDefaultPipe(const std::wstring& pipePath)
+{
+    DaemonRpcClient probe(pipePath);
+    if (probe.Ping(std::chrono::milliseconds(600)))
+    {
+        // Wait until bridge is ready if daemon just started booting
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(180);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            try
+            {
+                JsonObject stReq;
+                stReq.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"status"));
+                const auto st = probe.Call(stReq, std::chrono::seconds(5));
+                if (st.GetNamedBoolean(L"ready", false))
+                {
+                    return;
+                }
+            }
+            catch (...)
+            {
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        }
+        return;
+    }
+
+    if (pipePath != DaemonRpcClient::DefaultPipePath())
+    {
+        return;
+    }
+
+    const auto daemonExe = FindSiblingDaemonExe();
+    if (daemonExe.empty())
+    {
+        return;
+    }
+
+    std::wstring cmdLine = L"\"" + daemonExe.wstring() + L"\" --tray --console-pipe";
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!::CreateProcessW(
+            daemonExe.c_str(),
+            cmdLine.data(),
+            nullptr,
+            nullptr,
+            FALSE,
+            CREATE_NO_WINDOW | DETACHED_PROCESS,
+            nullptr,
+            daemonExe.parent_path().c_str(),
+            &si,
+            &pi))
+    {
+        return;
+    }
+    ::CloseHandle(pi.hThread);
+    ::CloseHandle(pi.hProcess);
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(180);
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        try
+        {
+            JsonObject stReq;
+            stReq.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"status"));
+            const auto st = probe.Call(stReq, std::chrono::seconds(5));
+            if (st.GetNamedBoolean(L"ready", false))
+            {
+                return;
+            }
+        }
+        catch (...)
+        {
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
 }
 }  // namespace
 
@@ -64,6 +249,7 @@ int wmain(int argc, wchar_t** argv)
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
 
     std::wstring pipePath = DaemonRpcClient::DefaultPipePath();
+    bool explicitPipe = false;
     int idx = 1;
     while (idx < argc)
     {
@@ -71,6 +257,7 @@ int wmain(int argc, wchar_t** argv)
         if ((a == L"--daemon-pipe" || a == L"--pipe") && idx + 1 < argc)
         {
             pipePath = argv[idx + 1];
+            explicitPipe = true;
             idx += 2;
         }
         else if (a == L"--help" || a == L"-h")
@@ -90,12 +277,12 @@ int wmain(int argc, wchar_t** argv)
     }
 
     const std::string cmd = Narrow(argv[idx++]);
-    DaemonRpcClient client(pipePath);
 
     try
     {
         JsonObject req;
         std::chrono::seconds timeout(30);
+        bool allowAutoStart = false;
 
         if (cmd == "status")
         {
@@ -107,15 +294,74 @@ int wmain(int argc, wchar_t** argv)
         }
         else if (cmd == "install")
         {
-            if (idx + 1 >= argc)
+            if (idx >= argc)
             {
-                std::cerr << "install requires <apk> <package>\n";
+                std::cerr << "install requires <apk> [package] [--launch]\n";
                 return 2;
             }
             req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"install"));
-            req.SetNamedValue(L"apkPath", JsonValue::CreateStringValue(argv[idx]));
-            req.SetNamedValue(L"packageName", JsonValue::CreateStringValue(argv[idx + 1]));
+            req.SetNamedValue(L"apkPath", JsonValue::CreateStringValue(argv[idx++]));
+            while (idx < argc)
+            {
+                const std::wstring_view opt = argv[idx++];
+                if (opt == L"--launch")
+                {
+                    req.SetNamedValue(L"launchAfter", JsonValue::CreateBooleanValue(true));
+                }
+                else if (opt == L"--wait-frame")
+                {
+                    req.SetNamedValue(L"waitForFrame", JsonValue::CreateBooleanValue(true));
+                }
+                else if (!opt.empty() && opt[0] != L'-' && !req.HasKey(L"packageName"))
+                {
+                    req.SetNamedValue(L"packageName", JsonValue::CreateStringValue(opt));
+                }
+                else
+                {
+                    std::cerr << "unknown install option: " << Narrow(opt) << '\n';
+                    return 2;
+                }
+            }
+            allowAutoStart = true;
             timeout = std::chrono::seconds(180);
+        }
+        else if (cmd == "install-apk")
+        {
+            if (idx >= argc)
+            {
+                std::cerr << "install-apk requires <apk> [--no-launch]\n";
+                return 2;
+            }
+            req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"install"));
+            req.SetNamedValue(L"apkPath", JsonValue::CreateStringValue(argv[idx++]));
+            bool launchAfter = true;
+            while (idx < argc)
+            {
+                const std::wstring_view opt = argv[idx++];
+                if (opt == L"--no-launch")
+                {
+                    launchAfter = false;
+                }
+                else if (opt == L"--launch")
+                {
+                    launchAfter = true;
+                }
+            }
+            req.SetNamedValue(L"launchAfter", JsonValue::CreateBooleanValue(launchAfter));
+            req.SetNamedValue(L"waitForFrame", JsonValue::CreateBooleanValue(true));
+            allowAutoStart = true;
+            timeout = std::chrono::seconds(180);
+        }
+        else if (cmd == "uninstall")
+        {
+            if (idx >= argc)
+            {
+                std::cerr << "uninstall requires <package>\n";
+                return 2;
+            }
+            req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"uninstall"));
+            req.SetNamedValue(L"packageName", JsonValue::CreateStringValue(argv[idx++]));
+            timeout = std::chrono::seconds(90);
         }
         else if (cmd == "launch")
         {
@@ -196,11 +442,13 @@ int wmain(int argc, wchar_t** argv)
             {
                 req.SetNamedValue(L"stringExtras", extras);
             }
+            allowAutoStart = true;
             timeout = std::chrono::seconds(90);
         }
         else if (cmd == "launcher")
         {
             req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"launcher"));
+            allowAutoStart = true;
         }
         else if (cmd == "close")
         {
@@ -563,6 +811,129 @@ int wmain(int argc, wchar_t** argv)
                 return 2;
             }
         }
+        else if (cmd == "desktop")
+        {
+            if (idx >= argc)
+            {
+                std::cerr << "desktop requires subcommand: status | sync | register | unregister\n";
+                return 2;
+            }
+            const std::string sub = Narrow(argv[idx++]);
+            if (sub == "status")
+            {
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"desktop_status"));
+            }
+            else if (sub == "sync")
+            {
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"desktop_sync"));
+                while (idx < argc)
+                {
+                    const std::wstring_view opt = argv[idx++];
+                    if (opt == L"--force-icons")
+                    {
+                        req.SetNamedValue(L"forceIcons", JsonValue::CreateBooleanValue(true));
+                    }
+                }
+                timeout = std::chrono::seconds(60);
+            }
+            else if (sub == "register")
+            {
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"desktop_register"));
+            }
+            else if (sub == "unregister")
+            {
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"desktop_unregister"));
+            }
+            else
+            {
+                std::cerr << "unknown desktop subcommand: " << sub << '\n';
+                return 2;
+            }
+        }
+        else if (cmd == "notifications")
+        {
+            if (idx >= argc)
+            {
+                std::cerr << "notifications requires subcommand: status | sync | activate <key> | dismiss <key>\n";
+                return 2;
+            }
+            const std::string sub = Narrow(argv[idx++]);
+            if (sub == "status")
+            {
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"notifications_status"));
+            }
+            else if (sub == "sync")
+            {
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"notifications_sync"));
+            }
+            else if (sub == "activate")
+            {
+                if (idx >= argc)
+                {
+                    std::cerr << "notifications activate requires <key> [--package PKG]\n";
+                    return 2;
+                }
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"notifications_activate"));
+                req.SetNamedValue(L"key", JsonValue::CreateStringValue(argv[idx++]));
+                while (idx < argc)
+                {
+                    const std::wstring_view opt = argv[idx++];
+                    if (opt == L"--package" && idx < argc)
+                    {
+                        req.SetNamedValue(L"packageName", JsonValue::CreateStringValue(argv[idx++]));
+                    }
+                }
+                allowAutoStart = true;
+                timeout = std::chrono::seconds(90);
+            }
+            else if (sub == "dismiss")
+            {
+                if (idx >= argc)
+                {
+                    std::cerr << "notifications dismiss requires <key>\n";
+                    return 2;
+                }
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"notifications_dismiss"));
+                req.SetNamedValue(L"key", JsonValue::CreateStringValue(argv[idx++]));
+            }
+            else
+            {
+                std::cerr << "unknown notifications subcommand: " << sub << '\n';
+                return 2;
+            }
+        }
+        else if (cmd == "toast-activate")
+        {
+            if (idx >= argc)
+            {
+                std::cerr << "toast-activate requires <wsa-toast://...>\n";
+                return 2;
+            }
+            const std::string uri = ToUtf8(argv[idx++]);
+            const auto params = ParseUriQuery(uri);
+            const auto pipeIt = params.find("pipe");
+            if (!explicitPipe && pipeIt != params.end() && !pipeIt->second.empty())
+            {
+                pipePath = Widen(pipeIt->second);
+            }
+            const auto keyIt = params.find("key");
+            const auto pkgIt = params.find("pkg");
+            if (keyIt == params.end() || keyIt->second.empty())
+            {
+                std::cerr << "toast-activate URI missing key parameter\n";
+                return 2;
+            }
+            req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"notifications_activate"));
+            req.SetNamedValue(
+                L"key", JsonValue::CreateStringValue(winrt::to_hstring(keyIt->second)));
+            if (pkgIt != params.end() && !pkgIt->second.empty())
+            {
+                req.SetNamedValue(
+                    L"packageName", JsonValue::CreateStringValue(winrt::to_hstring(pkgIt->second)));
+            }
+            allowAutoStart = true;
+            timeout = std::chrono::seconds(90);
+        }
         else
         {
             std::cerr << "unknown command: " << cmd << '\n';
@@ -570,6 +941,12 @@ int wmain(int argc, wchar_t** argv)
             return 2;
         }
 
+        if (allowAutoStart)
+        {
+            EnsureDaemonRunningIfDefaultPipe(pipePath);
+        }
+
+        DaemonRpcClient client(pipePath);
         const auto resp = client.Call(req, timeout);
         std::cout << ToUtf8(resp.Stringify().c_str()) << '\n';
         return resp.GetNamedBoolean(L"ok", false) ? 0 : 1;

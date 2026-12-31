@@ -8,6 +8,7 @@ public final class BridgeApplication extends Application {
     public void onCreate() {
         super.onCreate();
         WsaImeService.ensureEnabledAndSelected(this);
+        WsaNotificationListenerService.ensureEnabled(this);
         new BridgeServer(this).start();
     }
 }

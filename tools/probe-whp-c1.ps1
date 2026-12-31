@@ -43,7 +43,7 @@ if (-not $AlreadyMedium) {
         if ($ApkPath) { $psArgs += @("-ApkPath", $ApkPath) }
         if ($SkipShaVerify) { $psArgs += "-SkipShaVerify" }
         if ($NoConsole) { $psArgs += "-NoConsole" }
-        & python $RunAsMedium @psArgs
+        & python $RunAsMedium --timeout 360 @psArgs
         exit $LASTEXITCODE
     }
 }

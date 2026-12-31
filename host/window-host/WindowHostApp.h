@@ -111,7 +111,7 @@ private:
     std::unique_ptr<GeometryTxEngine> m_geometryTx;
     std::unique_ptr<DaemonRpcClient> m_daemonClient;
     std::unique_ptr<DaemonRpcServer> m_uiRpcServer;
-    std::atomic<uint32_t> m_daemonMinor{9};
+    std::atomic<uint32_t> m_daemonMinor{10};
     std::atomic<bool> m_launcherOpen{false};
     winrt::Microsoft::UI::Xaml::Window m_launcherWindow{nullptr};
     mutable std::mutex m_windowsMutex;
@@ -147,6 +147,8 @@ private:
     winrt::Windows::Data::Json::JsonObject HandleDaemonScreenshotWindow(
         const winrt::Windows::Data::Json::JsonObject& req);
     winrt::Windows::Data::Json::JsonObject HandleDaemonResizeWindow(
+        const winrt::Windows::Data::Json::JsonObject& req);
+    winrt::Windows::Data::Json::JsonObject HandleDaemonFocusWindow(
         const winrt::Windows::Data::Json::JsonObject& req);
     void OpenLauncherWindow();
     void CheckExitIfDaemonIdle();

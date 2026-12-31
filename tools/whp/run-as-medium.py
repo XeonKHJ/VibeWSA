@@ -137,6 +137,65 @@ advapi32.GetTokenInformation.argtypes = [
 advapi32.GetTokenInformation.restype = wintypes.BOOL
 
 
+class REASON_CONTEXT(ctypes.Structure):
+    _fields_ = [
+        ("Version", wintypes.ULONG),
+        ("Flags", wintypes.DWORD),
+        ("SimpleReasonString", wintypes.LPWSTR),
+        ("_union_pad1", ctypes.c_void_p),
+        ("_union_pad2", ctypes.c_void_p),
+    ]
+
+
+ES_SYSTEM_REQUIRED = 0x00000001
+ES_CONTINUOUS = 0x80000000
+POWER_REQUEST_CONTEXT_VERSION = 0
+POWER_REQUEST_CONTEXT_SIMPLE_STRING = 0x00000001
+PowerRequestSystemRequired = 1
+PowerRequestExecutionRequired = 3
+
+kernel32.SetThreadExecutionState.argtypes = [wintypes.DWORD]
+kernel32.SetThreadExecutionState.restype = wintypes.DWORD
+kernel32.PowerCreateRequest.argtypes = [ctypes.POINTER(REASON_CONTEXT)]
+kernel32.PowerCreateRequest.restype = HANDLE
+kernel32.PowerSetRequest.argtypes = [HANDLE, ctypes.c_int]
+kernel32.PowerSetRequest.restype = wintypes.BOOL
+kernel32.PowerClearRequest.argtypes = [HANDLE, ctypes.c_int]
+kernel32.PowerClearRequest.restype = wintypes.BOOL
+
+
+class KeepExecutionAwake:
+    """Prevents Windows Modern Standby (S0ix) / sleep from freezing processes while screen is locked/off, without waking the display."""
+
+    def __init__(self) -> None:
+        self._handle: HANDLE | None = None
+        self._set_types: list[int] = []
+
+    def __enter__(self) -> "KeepExecutionAwake":
+        kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
+        ctx = REASON_CONTEXT(
+            POWER_REQUEST_CONTEXT_VERSION,
+            POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+            "WSA WHP background verification / execution",
+        )
+        h = kernel32.PowerCreateRequest(ctypes.byref(ctx))
+        if h and h != HANDLE(-1).value:
+            self._handle = h
+            for req_type in (PowerRequestSystemRequired, PowerRequestExecutionRequired):
+                if kernel32.PowerSetRequest(h, req_type):
+                    self._set_types.append(req_type)
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        if self._handle:
+            for req_type in self._set_types:
+                kernel32.PowerClearRequest(self._handle, req_type)
+            kernel32.CloseHandle(self._handle)
+            self._handle = None
+            self._set_types.clear()
+        kernel32.SetThreadExecutionState(ES_CONTINUOUS)
+
+
 def get_token_integrity_rid(h_tok: HANDLE) -> int:
     needed = wintypes.DWORD(0)
     advapi32.GetTokenInformation(h_tok, TokenIntegrityLevel, None, 0, ctypes.byref(needed))
@@ -255,7 +314,7 @@ def exec_json_payload(json_path: str) -> int:
     env.setdefault("PYTHONUTF8", "1")
     env.setdefault("PYTHONIOENCODING", "utf-8")
 
-    with open(out_path, "wb") as log_f:
+    with KeepExecutionAwake(), open(out_path, "wb") as log_f:
         try:
             proc = subprocess.Popen(
                 argv,
@@ -294,6 +353,11 @@ def flush_log_tail(out_path: str, read_pos: int) -> int:
 
 
 def run_medium(argv: list[str], timeout_sec: float | None = None) -> int:
+    with KeepExecutionAwake():
+        return _run_medium_inner(argv, timeout_sec=timeout_sec)
+
+
+def _run_medium_inner(argv: list[str], timeout_sec: float | None = None) -> int:
     cwd = os.getcwd()
     shell_tok = try_duplicate_shell_medium_token()
     if shell_tok is not None:

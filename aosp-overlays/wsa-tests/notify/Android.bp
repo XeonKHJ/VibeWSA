@@ -1,0 +1,10 @@
+android_app {
+    name: "WsaNotifyProbe",
+    srcs: ["src/**/*.java"],
+    resource_dirs: ["res"],
+    manifest: "AndroidManifest.xml",
+    sdk_version: "current",
+    dex_preopt: {
+        enabled: false,
+    },
+}
