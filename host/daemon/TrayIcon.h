@@ -26,6 +26,7 @@ public:
     struct Callbacks
     {
         std::function<void()> onOpenLauncher;
+        std::function<void()> onOpenSettings;
         std::function<void()> onOpenSharedFolder;
         std::function<void()> onReclaimMemory;
         std::function<std::string()> onQueryWindowMode;

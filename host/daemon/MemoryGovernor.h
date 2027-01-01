@@ -57,6 +57,21 @@ public:
         m_beforeIdleReclaim = std::move(cb);
     }
 
+    void SetIdleReclaimSeconds(uint32_t seconds) noexcept
+    {
+        m_idleReclaimSeconds.store(seconds, std::memory_order_release);
+    }
+
+    uint32_t IdleReclaimSeconds() const noexcept
+    {
+        return m_idleReclaimSeconds.load(std::memory_order_acquire);
+    }
+
+    uint32_t MinGuestHeadroomMb() const noexcept
+    {
+        return m_minGuestHeadroomMb;
+    }
+
     bool IsIdleReclaimed() const noexcept
     {
         return m_reclaimed.load(std::memory_order_acquire);
@@ -66,10 +81,12 @@ private:
     VmSupervisor& m_vm;
     ActiveWindowCountFn m_activeWindowCountFn;
     std::function<void()> m_beforeIdleReclaim;
-    uint32_t m_idleReclaimSeconds;
+    std::atomic<uint32_t> m_idleReclaimSeconds;
     uint32_t m_minGuestHeadroomMb;
 
     mutable std::mutex m_opMutex;
+    mutable std::mutex m_lastSnapMutex;
+    mutable BalloonSnapshot m_lastGoodSnap{};
     std::atomic<bool> m_stop{false};
     std::atomic<bool> m_reclaimed{false};
     std::atomic<uint64_t> m_lastActivityTickMs{0};

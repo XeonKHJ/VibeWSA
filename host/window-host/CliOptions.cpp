@@ -77,6 +77,14 @@ CliOptions ParseCliOptions(int argc, wchar_t** argv)
         {
             result.launcherMode = true;
         }
+        else if (option == L"--settings")
+        {
+            result.settingsMode = true;
+        }
+        else if (option == L"--settings-tab")
+        {
+            result.settingsTab = Narrow(ConsumeValue(index, argc, argv, option));
+        }
         else if (option == L"--packaged-entry")
         {
             result.packagedEntryMode = true;

@@ -13,6 +13,8 @@ struct CliOptions
     std::wstring daemonPipePath;
     std::wstring uiPipePath;
     bool launcherMode = false;
+    bool settingsMode = false;
+    std::string settingsTab = "addons";
     bool packagedEntryMode = false;
     bool simulateWhpMissing = false;
     std::filesystem::path whpGuideScreenshotPath;

@@ -9,6 +9,7 @@
 #include "../core/DaemonRpc.h"
 #include "../core/PackagePaths.h"
 #include "../core/TextUtil.h"
+#include "../core/WsaSettings.h"
 
 #include <shellapi.h>
 
@@ -42,6 +43,11 @@ struct DaemonOptions
     uint32_t connectWaitSeconds = 180;
     std::string windowMode = "tablet";
     bool explicitWindowMode = false;
+    bool explicitCpus = false;
+    bool explicitMem = false;
+    bool explicitIdleReclaim = false;
+    bool explicitMinHeadroom = false;
+    bool explicitSharedDir = false;
     bool enableAudio = true;
     bool enableAudioCapture = true;
     bool autoRegisterAssociations = true;
@@ -216,17 +222,35 @@ DaemonOptions ParseArgs(int argc, wchar_t** argv)
         else if (a == L"--disk-dir") opt.diskDir = needVal(i, a);
         else if (a == L"--addons-dir") opt.addonsDir = needVal(i, a);
         else if (a == L"--log-dir") opt.logDir = needVal(i, a);
-        else if (a == L"--shared-dir") opt.sharedDir = needVal(i, a);
+        else if (a == L"--shared-dir")
+        {
+            opt.sharedDir = needVal(i, a);
+            opt.explicitSharedDir = true;
+        }
         else if (a == L"--start-menu-dir") opt.startMenuDir = needVal(i, a);
         else if (a == L"--icon-cache-dir") opt.iconCacheDir = needVal(i, a);
         else if (a == L"--window-host") opt.windowHostExe = needVal(i, a);
         else if (a == L"--daemon-pipe") opt.daemonPipe = needVal(i, a);
-        else if (a == L"--cpus") opt.cpus = std::stoul(Narrow(needVal(i, a)));
-        else if (a == L"--mem") opt.memMb = std::stoul(Narrow(needVal(i, a)));
+        else if (a == L"--cpus")
+        {
+            opt.cpus = std::stoul(Narrow(needVal(i, a)));
+            opt.explicitCpus = true;
+        }
+        else if (a == L"--mem")
+        {
+            opt.memMb = std::stoul(Narrow(needVal(i, a)));
+            opt.explicitMem = true;
+        }
         else if (a == L"--idle-reclaim-seconds")
+        {
             opt.idleReclaimSeconds = std::stoul(Narrow(needVal(i, a)));
+            opt.explicitIdleReclaim = true;
+        }
         else if (a == L"--min-headroom-mb")
+        {
             opt.minGuestHeadroomMb = std::stoul(Narrow(needVal(i, a)));
+            opt.explicitMinHeadroom = true;
+        }
         else if (a == L"--connect-wait-seconds")
             opt.connectWaitSeconds = std::stoul(Narrow(needVal(i, a)));
         else if (a == L"--window-mode")
@@ -310,6 +334,22 @@ int wmain(int argc, wchar_t** argv)
     try
     {
         const bool isDefaultPipeEarly = (opt.daemonPipe == DaemonRpcClient::DefaultPipePath());
+        const auto settingsFilePath = isDefaultPipeEarly
+            ? (wsa::pkg::DefaultStateDir() / L"config" / L"settings.json")
+            : (opt.logDir / L"settings.json");
+        if (std::filesystem::is_regular_file(settingsFilePath))
+        {
+            const auto saved = wsa::settings::LoadSettings(settingsFilePath);
+            if (!opt.explicitCpus) opt.cpus = saved.cpus;
+            if (!opt.explicitMem) opt.memMb = saved.memMb;
+            if (!opt.explicitIdleReclaim) opt.idleReclaimSeconds = saved.idleReclaimSeconds;
+            if (!opt.explicitMinHeadroom) opt.minGuestHeadroomMb = saved.minGuestHeadroomMb;
+            if (!opt.explicitWindowMode) opt.windowMode = saved.windowMode;
+            if (!opt.explicitSharedDir && !saved.sharedDir.empty())
+            {
+                opt.sharedDir = std::filesystem::path(Widen(saved.sharedDir));
+            }
+        }
         VmConfig vmCfg;
         vmCfg.runtimeDir = opt.runtimeDir;
         vmCfg.imageDir = opt.imageDir;
@@ -381,6 +421,7 @@ int wmain(int argc, wchar_t** argv)
         const auto modeStateFile = isDefaultDaemonPipe
             ? (wsa::pkg::DefaultStateDir() / L"window_mode.txt")
             : (opt.logDir / L"window_mode.txt");
+        gateway.SetSettingsPath(settingsFilePath);
         gateway.SetWindowModeConfig(opt.windowMode, modeStateFile, opt.explicitWindowMode);
         DesktopIntegration::Options deskOpt;
         deskOpt.shortcutsDir = (!opt.startMenuDir.empty())
@@ -463,6 +504,17 @@ int wmain(int argc, wchar_t** argv)
                 catch (const std::exception& e)
                 {
                     std::cerr << "tray launcher error: " << e.what() << '\n';
+                }
+            };
+            cbs.onOpenSettings = [&gateway] {
+                try
+                {
+                    gateway.HandleRpc(winrt::Windows::Data::Json::JsonObject::Parse(
+                        L"{\"cmd\":\"settings\"}"));
+                }
+                catch (const std::exception& e)
+                {
+                    std::cerr << "tray settings error: " << e.what() << '\n';
                 }
             };
             cbs.onOpenSharedFolder = [&sharedSync] {

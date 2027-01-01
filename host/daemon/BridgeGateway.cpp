@@ -3,9 +3,11 @@
 #include "DesktopIntegration.h"
 #include "NetworkMonitor.h"
 #include "SharedFolderSync.h"
+#include "../core/AddonManager.h"
 #include "../core/DaemonRpc.h"
 #include "../core/PackagePaths.h"
 #include "../core/TextUtil.h"
+#include "../core/WsaSettings.h"
 
 #include <winrt/Windows.Foundation.Collections.h>
 
@@ -188,7 +190,8 @@ bool BridgeGateway::IsWindowHostAliveLocked() const
     return ::GetExitCodeProcess(m_uiProc, &code) && code == STILL_ACTIVE;
 }
 
-void BridgeGateway::EnsureWindowHostRunning(bool openLauncher)
+void BridgeGateway::EnsureWindowHostRunning(
+    bool openLauncher, bool openSettings, const std::string& settingsTab)
 {
     std::lock_guard lk(m_uiProcMutex);
     if (IsWindowHostAliveLocked())
@@ -225,6 +228,14 @@ void BridgeGateway::EnsureWindowHostRunning(bool openLauncher)
     if (openLauncher)
     {
         cmd << L" --launcher";
+    }
+    if (openSettings)
+    {
+        cmd << L" --settings";
+        if (!settingsTab.empty())
+        {
+            cmd << L" --settings-tab " << QuoteArg(Widen(settingsTab));
+        }
     }
     std::wstring cmdLine = cmd.str();
 
@@ -353,6 +364,14 @@ JsonObject BridgeGateway::HandleRpc(const JsonObject& req)
     if (cmd == "notifications_dismiss") return HandleNotificationsDismiss(req);
     if (cmd == "gms_status") return HandleGmsStatus(req);
     if (cmd == "gms_control") return HandleGmsControl(req);
+    if (cmd == "settings") return HandleOpenSettings(req);
+    if (cmd == "settings_screenshot") return HandleSettingsScreenshot(req);
+    if (cmd == "close_settings") return HandleCloseSettings();
+    if (cmd == "settings_get") return HandleSettingsGet();
+    if (cmd == "settings_set") return HandleSettingsSet(req);
+    if (cmd == "addon_list") return HandleAddonList();
+    if (cmd == "addon_progress") return HandleAddonProgress();
+    if (cmd == "export_diagnostics") return HandleExportDiagnostics(req);
     if (cmd == "shutdown")
     {
         auto resp = MakeOk();
@@ -1079,7 +1098,7 @@ std::string BridgeGateway::GetWindowMode() const
     return m_windowMode;
 }
 
-JsonObject BridgeGateway::SetWindowMode(std::string_view mode, bool applyOpen)
+JsonObject BridgeGateway::SetWindowMode(std::string_view mode, bool applyOpen, bool syncSettingsJson)
 {
     std::string norm(mode);
     for (char& c : norm)
@@ -1107,6 +1126,22 @@ JsonObject BridgeGateway::SetWindowMode(std::string_view mode, bool applyOpen)
             if (out)
             {
                 out << m_windowMode << '\n';
+            }
+        }
+    }
+    if (syncSettingsJson)
+    {
+        std::lock_guard slk(m_settingsMutex);
+        if (!m_settingsPath.empty() && std::filesystem::is_regular_file(m_settingsPath))
+        {
+            try
+            {
+                auto saved = wsa::settings::LoadSettings(m_settingsPath);
+                saved.windowMode = norm;
+                wsa::settings::SaveSettings(m_settingsPath, saved);
+            }
+            catch (...)
+            {
             }
         }
     }
@@ -2276,5 +2311,366 @@ JsonObject BridgeGateway::HandleGmsControl(const JsonObject& req)
     resp.SetNamedValue(L"hostWorkingSetBeforeMb", JsonValue::CreateNumberValue(ramBefore.workingSetMb));
     resp.SetNamedValue(L"hostWorkingSetAfterMb", JsonValue::CreateNumberValue(ramAfter.workingSetMb));
     resp.SetNamedValue(L"hostTrimmedProcs", JsonValue::CreateNumberValue(static_cast<double>(trimmedProcs)));
+    return resp;
+}
+
+void BridgeGateway::SetSettingsPath(std::filesystem::path settingsPath)
+{
+    std::lock_guard lk(m_settingsMutex);
+    m_settingsPath = std::move(settingsPath);
+}
+
+JsonObject BridgeGateway::HandleOpenSettings(const JsonObject& req)
+{
+    const std::string tab = ToUtf8(req.GetNamedString(L"tab", L"addons").c_str());
+    EnsureWindowHostRunning(false, true, tab);
+    DaemonRpcClient uiClient(UiPipePath());
+    JsonObject uiReq;
+    uiReq.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"open_settings"));
+    uiReq.SetNamedValue(L"tab", JsonValue::CreateStringValue(winrt::to_hstring(tab)));
+    const auto uiResp = uiClient.Call(uiReq, std::chrono::seconds(15));
+    if (!uiResp.GetNamedBoolean(L"ok", false))
+    {
+        return uiResp;
+    }
+    auto resp = MakeOk();
+    resp.SetNamedValue(L"settingsOpened", JsonValue::CreateBooleanValue(true));
+    resp.SetNamedValue(L"tab", JsonValue::CreateStringValue(winrt::to_hstring(tab)));
+    return resp;
+}
+
+JsonObject BridgeGateway::HandleSettingsScreenshot(const JsonObject& req)
+{
+    const std::string tab = ToUtf8(req.GetNamedString(L"tab", L"addons").c_str());
+    const std::wstring outPath = req.GetNamedString(L"outPath", L"").c_str();
+    if (outPath.empty())
+    {
+        return MakeErr("settings_screenshot requires outPath");
+    }
+    EnsureWindowHostRunning(false, true, tab);
+    DaemonRpcClient uiClient(UiPipePath());
+    JsonObject uiReq;
+    uiReq.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"settings_screenshot"));
+    uiReq.SetNamedValue(L"tab", JsonValue::CreateStringValue(winrt::to_hstring(tab)));
+    uiReq.SetNamedValue(L"outPath", JsonValue::CreateStringValue(outPath));
+    return uiClient.Call(uiReq, std::chrono::seconds(30));
+}
+
+JsonObject BridgeGateway::HandleCloseSettings()
+{
+    bool uiAlive = false;
+    {
+        std::lock_guard lk(m_uiProcMutex);
+        uiAlive = IsWindowHostAliveLocked();
+    }
+    if (!uiAlive)
+    {
+        auto resp = MakeOk();
+        resp.SetNamedValue(L"closed", JsonValue::CreateBooleanValue(false));
+        return resp;
+    }
+    DaemonRpcClient uiClient(UiPipePath());
+    JsonObject uiReq;
+    uiReq.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"close_settings"));
+    return uiClient.Call(uiReq, std::chrono::seconds(10));
+}
+
+JsonObject BridgeGateway::HandleSettingsGet()
+{
+    std::filesystem::path sp;
+    {
+        std::lock_guard lk(m_settingsMutex);
+        sp = m_settingsPath;
+    }
+    auto saved = sp.empty() ? wsa::settings::WsaSettings{} : wsa::settings::LoadSettings(sp);
+    // Keep windowMode & idleReclaimSeconds aligned with live runtime state if no settings file exists yet.
+    if (sp.empty() || !std::filesystem::is_regular_file(sp))
+    {
+        saved.cpus = m_vm.Config().cpus;
+        saved.memMb = m_vm.Config().memMb;
+        saved.idleReclaimSeconds = m_memGov.IdleReclaimSeconds();
+        saved.minGuestHeadroomMb = m_memGov.MinGuestHeadroomMb();
+        saved.windowMode = GetWindowMode();
+        if (m_sharedSync)
+        {
+            saved.sharedDir = Narrow(m_sharedSync->HostRootDir().wstring());
+        }
+    }
+    else
+    {
+        saved.windowMode = GetWindowMode();
+    }
+
+    const std::string activeSharedDir =
+        m_sharedSync ? Narrow(m_sharedSync->HostRootDir().wstring()) : std::string{};
+    const std::string effectiveSavedShared =
+        saved.sharedDir.empty() ? Narrow(SharedFolderSync::DefaultHostSharedDir().wstring()) : saved.sharedDir;
+    const bool restartReq = (saved.cpus != m_vm.Config().cpus)
+        || (saved.memMb != m_vm.Config().memMb)
+        || (!activeSharedDir.empty() && effectiveSavedShared != activeSharedDir);
+
+    auto resp = MakeOk();
+    resp.SetNamedValue(L"cpus", JsonValue::CreateNumberValue(saved.cpus));
+    resp.SetNamedValue(L"memMb", JsonValue::CreateNumberValue(saved.memMb));
+    resp.SetNamedValue(L"activeCpus", JsonValue::CreateNumberValue(m_vm.Config().cpus));
+    resp.SetNamedValue(L"activeMemMb", JsonValue::CreateNumberValue(m_vm.Config().memMb));
+    resp.SetNamedValue(L"idleReclaimSeconds", JsonValue::CreateNumberValue(m_memGov.IdleReclaimSeconds()));
+    resp.SetNamedValue(L"savedIdleReclaimSeconds", JsonValue::CreateNumberValue(saved.idleReclaimSeconds));
+    resp.SetNamedValue(L"minGuestHeadroomMb", JsonValue::CreateNumberValue(saved.minGuestHeadroomMb));
+    resp.SetNamedValue(L"windowMode", JsonValue::CreateStringValue(winrt::to_hstring(saved.windowMode)));
+    resp.SetNamedValue(L"sharedDir", JsonValue::CreateStringValue(winrt::to_hstring(saved.sharedDir)));
+    resp.SetNamedValue(L"activeSharedDir", JsonValue::CreateStringValue(winrt::to_hstring(activeSharedDir)));
+    resp.SetNamedValue(L"restartRequired", JsonValue::CreateBooleanValue(restartReq));
+    resp.SetNamedValue(L"settingsPath", JsonValue::CreateStringValue(winrt::hstring(sp.wstring())));
+    resp.SetNamedValue(
+        L"addonsDir", JsonValue::CreateStringValue(winrt::hstring(m_vm.Config().addonsDir.wstring())));
+    resp.SetNamedValue(
+        L"logDir", JsonValue::CreateStringValue(winrt::hstring(m_vm.Config().logDir.wstring())));
+
+    // Query live GPU VRAM & adapter from wsa-window-host if running
+    bool uiAlive = false;
+    {
+        std::lock_guard lk(m_uiProcMutex);
+        uiAlive = IsWindowHostAliveLocked();
+    }
+    if (uiAlive)
+    {
+        try
+        {
+            DaemonRpcClient uiClient(UiPipePath());
+            JsonObject uiReq;
+            uiReq.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"status"));
+            const auto uiResp = uiClient.Call(uiReq, std::chrono::seconds(3));
+            if (uiResp.GetNamedBoolean(L"ok", false))
+            {
+                resp.SetNamedValue(L"uiVramMb", JsonValue::CreateNumberValue(uiResp.GetNamedNumber(L"vramMb", 0)));
+                resp.SetNamedValue(L"uiAdapter", JsonValue::CreateStringValue(uiResp.GetNamedString(L"adapter", L"")));
+                resp.SetNamedValue(
+                    L"uiLuidMatched",
+                    JsonValue::CreateBooleanValue(uiResp.GetNamedBoolean(L"luidMatched", false)));
+            }
+        }
+        catch (...)
+        {
+        }
+    }
+    return resp;
+}
+
+JsonObject BridgeGateway::HandleSettingsSet(const JsonObject& req)
+{
+    wsa::settings::WsaSettings next{};
+    bool hasWindowMode = false;
+    {
+        std::lock_guard lk(m_settingsMutex);
+        if (m_settingsPath.empty())
+        {
+            return MakeErr("settings path is not configured");
+        }
+
+        // Phase A: load current state, overlay candidate updates into local copy, validate ALL fields atomically!
+        next = std::filesystem::is_regular_file(m_settingsPath)
+            ? wsa::settings::LoadSettings(m_settingsPath)
+            : wsa::settings::WsaSettings{
+                  m_vm.Config().cpus,
+                  m_vm.Config().memMb,
+                  m_memGov.IdleReclaimSeconds(),
+                  m_memGov.MinGuestHeadroomMb(),
+                  GetWindowMode(),
+                  m_sharedSync ? Narrow(m_sharedSync->HostRootDir().wstring()) : std::string{}};
+
+        auto readStrictU32 = [&](const wchar_t* key, uint32_t& target) -> bool {
+            if (!req.HasKey(key)) return true;
+            const auto val = req.GetNamedValue(key);
+            if (val.ValueType() != winrt::Windows::Data::Json::JsonValueType::Number)
+            {
+                return false;
+            }
+            const double d = val.GetNumber();
+            if (!std::isfinite(d) || d < 0.0 || d > 1e9 || std::floor(d) != d)
+            {
+                return false;
+            }
+            target = static_cast<uint32_t>(d);
+            return true;
+        };
+
+        if (!readStrictU32(L"cpus", next.cpus)) return MakeErr("invalid cpus value");
+        if (!readStrictU32(L"memMb", next.memMb)) return MakeErr("invalid memMb value");
+        if (!readStrictU32(L"idleReclaimSeconds", next.idleReclaimSeconds))
+            return MakeErr("invalid idleReclaimSeconds value");
+        if (!readStrictU32(L"minGuestHeadroomMb", next.minGuestHeadroomMb))
+            return MakeErr("invalid minGuestHeadroomMb value");
+
+        if (req.HasKey(L"windowMode"))
+        {
+            hasWindowMode = true;
+            next.windowMode = ToUtf8(req.GetNamedString(L"windowMode", L"").c_str());
+            for (char& c : next.windowMode)
+            {
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            }
+        }
+        if (req.HasKey(L"sharedDir"))
+        {
+            next.sharedDir = ToUtf8(req.GetNamedString(L"sharedDir", L"").c_str());
+        }
+
+        std::string err;
+        if (!wsa::settings::ValidateSettings(next, err))
+        {
+            return MakeErr(err);
+        }
+
+        // Phase B: all fields validated — persist atomically under m_settingsMutex!
+        wsa::settings::SaveSettings(m_settingsPath, next);
+        m_memGov.SetIdleReclaimSeconds(next.idleReclaimSeconds);
+    }
+
+    if (hasWindowMode)
+    {
+        const bool applyOpen = req.GetNamedBoolean(L"applyOpen", false);
+        SetWindowMode(next.windowMode, applyOpen, false);
+    }
+
+    return HandleSettingsGet();
+}
+
+JsonObject BridgeGateway::HandleAddonList()
+{
+    const auto addonsDir = m_vm.Config().addonsDir;
+    wsa::addon::AddonManager mgr(addonsDir);
+    const auto list = mgr.ListAddons();
+
+    auto resp = MakeOk();
+    resp.SetNamedValue(
+        L"addonsDir", JsonValue::CreateStringValue(winrt::hstring(addonsDir.wstring())));
+
+    uint64_t totalDiskBytes = 0;
+    std::error_code ec;
+    if (std::filesystem::is_directory(addonsDir, ec))
+    {
+        for (const auto& de : std::filesystem::directory_iterator(addonsDir, ec))
+        {
+            if (de.is_regular_file(ec))
+            {
+                totalDiskBytes += de.file_size(ec);
+            }
+        }
+    }
+    resp.SetNamedValue(
+        L"totalDiskBytes", JsonValue::CreateNumberValue(static_cast<double>(totalDiskBytes)));
+
+    JsonArray arr;
+    for (const auto& r : list)
+    {
+        JsonObject o;
+        o.SetNamedValue(L"id", JsonValue::CreateStringValue(winrt::hstring(Widen(r.id))));
+        o.SetNamedValue(L"installed", JsonValue::CreateBooleanValue(r.installed));
+        o.SetNamedValue(L"enabled", JsonValue::CreateBooleanValue(r.enabled));
+        o.SetNamedValue(L"version", JsonValue::CreateStringValue(winrt::hstring(Widen(r.version))));
+        o.SetNamedValue(L"sourceSdk", JsonValue::CreateStringValue(winrt::hstring(Widen(r.sourceSdk))));
+        o.SetNamedValue(L"sourceUrl", JsonValue::CreateStringValue(winrt::hstring(Widen(r.sourceUrl))));
+        o.SetNamedValue(L"imagePath", JsonValue::CreateStringValue(winrt::hstring(Widen(r.imagePath))));
+        o.SetNamedValue(L"imageSha256", JsonValue::CreateStringValue(winrt::hstring(Widen(r.imageSha256))));
+        o.SetNamedValue(
+            L"imageSizeBytes", JsonValue::CreateNumberValue(static_cast<double>(r.imageSizeBytes)));
+        o.SetNamedValue(L"fileCount", JsonValue::CreateNumberValue(static_cast<double>(r.fileCount)));
+        o.SetNamedValue(
+            L"installedUtc", JsonValue::CreateStringValue(winrt::hstring(Widen(r.installedUtc))));
+        arr.Append(o);
+    }
+    resp.SetNamedValue(L"addons", arr);
+
+    JsonArray activeArr;
+    for (const auto& aid : m_vm.ActiveAddonIds())
+    {
+        activeArr.Append(JsonValue::CreateStringValue(winrt::hstring(Widen(aid))));
+    }
+    resp.SetNamedValue(L"activeAddons", activeArr);
+    resp.SetNamedValue(
+        L"progressJson", JsonValue::CreateStringValue(winrt::to_hstring(mgr.ReadProgressJson())));
+    return resp;
+}
+
+JsonObject BridgeGateway::HandleAddonProgress()
+{
+    wsa::addon::AddonManager mgr(m_vm.Config().addonsDir);
+    auto resp = MakeOk();
+    const std::string raw = mgr.ReadProgressJson();
+    try
+    {
+        const auto obj = JsonObject::Parse(winrt::to_hstring(raw));
+        resp.SetNamedValue(L"progress", obj);
+    }
+    catch (...)
+    {
+        resp.SetNamedValue(L"progress", JsonObject());
+    }
+    return resp;
+}
+
+JsonObject BridgeGateway::HandleExportDiagnostics(const JsonObject& req)
+{
+    std::filesystem::path outPath;
+    const std::wstring reqPath = req.GetNamedString(L"outputPath", L"").c_str();
+    if (!reqPath.empty())
+    {
+        outPath = std::filesystem::path(reqPath);
+    }
+    else
+    {
+        SYSTEMTIME st{};
+        ::GetLocalTime(&st);
+        wchar_t fname[96]{};
+        swprintf_s(
+            fname,
+            L"wsa-diagnostics-%04u%02u%02u-%02u%02u%02u.zip",
+            st.wYear,
+            st.wMonth,
+            st.wDay,
+            st.wHour,
+            st.wMinute,
+            st.wSecond);
+        outPath = m_vm.Config().logDir / fname;
+    }
+
+    wsa::settings::DiagnosticsExportOptions opts;
+    opts.outputZipPath = outPath;
+    opts.logDir = m_vm.Config().logDir;
+    auto addSnap = [&](const std::string& name, const JsonObject& j) {
+        opts.inlineJsonEntries.emplace_back(name, ToUtf8(j.Stringify().c_str()) + "\n");
+    };
+    addSnap("status.json", HandleStatus());
+    addSnap("settings.json", HandleSettingsGet());
+    addSnap("addons.json", HandleAddonList());
+    addSnap("mem.json", HandleMem());
+    addSnap("net.json", HandleNetStatus());
+    addSnap("audio.json", HandleAudioStatus());
+    if (IsReady() && NegotiatedMinor() >= 11u)
+    {
+        try
+        {
+            addSnap("gms.json", HandleGmsStatus(JsonObject()));
+        }
+        catch (...)
+        {
+        }
+    }
+
+    const auto exported = wsa::settings::ExportDiagnosticsZip(opts);
+    auto resp = MakeOk();
+    resp.SetNamedValue(
+        L"zipPath", JsonValue::CreateStringValue(winrt::hstring(exported.zipPath.wstring())));
+    resp.SetNamedValue(
+        L"zipBytes", JsonValue::CreateNumberValue(static_cast<double>(exported.zipBytes)));
+    resp.SetNamedValue(
+        L"entryCount", JsonValue::CreateNumberValue(static_cast<double>(exported.entryCount)));
+    JsonArray names;
+    for (const auto& n : exported.entryNames)
+    {
+        names.Append(JsonValue::CreateStringValue(winrt::to_hstring(n)));
+    }
+    resp.SetNamedValue(L"entries", names);
     return resp;
 }

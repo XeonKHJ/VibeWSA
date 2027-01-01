@@ -67,13 +67,17 @@ public:
     void SetSharedFolderSync(SharedFolderSync* sharedSync) noexcept { m_sharedSync = sharedSync; }
     void SetDesktopIntegration(DesktopIntegration* desktop) noexcept { m_desktop = desktop; }
 
+    /** Configures persistent settings.json location for WSA Settings Center (H4). */
+    void SetSettingsPath(std::filesystem::path settingsPath);
+
     /** Configures default Tablet / Phone window mode preset & persistent preference file. */
     void SetWindowModeConfig(
         std::string initialMode,
         std::filesystem::path stateFile,
         bool explicitOverride = false);
     std::string GetWindowMode() const;
-    winrt::Windows::Data::Json::JsonObject SetWindowMode(std::string_view mode, bool applyOpen);
+    winrt::Windows::Data::Json::JsonObject SetWindowMode(
+        std::string_view mode, bool applyOpen, bool syncSettingsJson = true);
 
     /** Sends Protocol v1.8 SetNetworkConfig to WsaBridge under m_bridgeMutex. */
     winrt::Windows::Data::Json::JsonObject SetGuestNetworkConfig(
@@ -131,11 +135,14 @@ private:
     std::string m_windowMode{"tablet"};
     std::filesystem::path m_windowModeStateFile;
 
+    mutable std::mutex m_settingsMutex;
+    std::filesystem::path m_settingsPath;
+
     std::mutex m_uiProcMutex;
     HANDLE m_uiProc = nullptr;
     DWORD m_uiPid = 0;
 
-    void EnsureWindowHostRunning(bool openLauncher);
+    void EnsureWindowHostRunning(bool openLauncher, bool openSettings = false, const std::string& settingsTab = "");
     bool IsWindowHostAliveLocked() const;
     void StopWindowHost();
 
@@ -224,5 +231,19 @@ private:
     winrt::Windows::Data::Json::JsonObject HandleGmsStatus(
         const winrt::Windows::Data::Json::JsonObject& req);
     winrt::Windows::Data::Json::JsonObject HandleGmsControl(
+        const winrt::Windows::Data::Json::JsonObject& req);
+
+    // Native WinUI 3 WSA Settings Center & Diagnostics Export RPCs (H4)
+    winrt::Windows::Data::Json::JsonObject HandleOpenSettings(
+        const winrt::Windows::Data::Json::JsonObject& req);
+    winrt::Windows::Data::Json::JsonObject HandleSettingsScreenshot(
+        const winrt::Windows::Data::Json::JsonObject& req);
+    winrt::Windows::Data::Json::JsonObject HandleCloseSettings();
+    winrt::Windows::Data::Json::JsonObject HandleSettingsGet();
+    winrt::Windows::Data::Json::JsonObject HandleSettingsSet(
+        const winrt::Windows::Data::Json::JsonObject& req);
+    winrt::Windows::Data::Json::JsonObject HandleAddonList();
+    winrt::Windows::Data::Json::JsonObject HandleAddonProgress();
+    winrt::Windows::Data::Json::JsonObject HandleExportDiagnostics(
         const winrt::Windows::Data::Json::JsonObject& req);
 };

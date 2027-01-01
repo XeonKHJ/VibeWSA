@@ -1,8 +1,8 @@
 # 交接记录
 
-**状态：WHP + `crosvm` + `virtio-gpu / gfxstream` 跨进程零拷贝 WinUI 3 全路线里程碑（A1–A3、PoC 1–4、B1–B2、C1–C3、D1、E1、F1–F5、v2 G1–G5 及 v3 **H1、H2、H3**，协议 v1.11 / `WsaBridge 0.11.0` + 零 Debug CRT 运行时 + `2.751 GiB` 瘦身 MSIX + 纯 Windows 可选只读 EROFS/`overlayfs` 扩展盘架构、在线 ARM64 转译插件与可选精简 Google Play + GMS 插件及两阶段冷冻换出/停用内存治理）已全部通过实机验收与独立 Review 闭环（2027-01-01）；G6 真实物理硬件边界核查已于本机实测留证并按规范记为阻塞，保留未勾选状态；历史 Hyper-V Gen 2 A1–D1 里程碑归档于 `milestone/hyperv-gen2-d1-pass`。**
+**状态：WHP + `crosvm` + `virtio-gpu / gfxstream` 跨进程零拷贝 WinUI 3 全路线里程碑（A1–A3、PoC 1–4、B1–B2、C1–C3、D1、E1、F1–F5、v2 G1–G5 及 v3 **H1、H2、H3、H4**，协议 v1.11 / `WsaBridge 0.11.0` + 零 Debug CRT 运行时 + `2.751 GiB` 瘦身 MSIX + 纯 Windows 可选只读 EROFS/`overlayfs` 扩展盘架构、在线 ARM64 转译与精简 Google Play + GMS 插件 + 原生暗色高 DPI WinUI 3「WSA 设置中心」）已全部通过实机验收与独立 Review 闭环（2027-01-01）；G6 真实物理硬件边界核查已于本机实测留证并按规范记为阻塞，保留未勾选状态；历史 Hyper-V Gen 2 A1–D1 里程碑归档于 `milestone/hyperv-gen2-d1-pass`。**
 
-**下一项：执行 v3 实施计划 [H4（原生 WinUI 3「WSA 设置中心」界面）](implementation.md#h-发行瘦身插件化扩展生态设置中心与多媒体外设直通v3)；G6 物理硬件边界核查待接入对应物理设备后按 `tools\probe-whp-g6-hardware.ps1` 与 [复现手册](reproduce.md#156-g6物理硬件边界核查与复验前置检测) 补测。**
+**下一项：执行 v3 实施计划 [H5（硬件视频解码加速与 Windows 摄像头 / 手柄直通）](implementation.md#h-发行瘦身插件化扩展生态设置中心与多媒体外设直通v3)；G6 物理硬件边界核查待接入对应物理设备后按 `tools\probe-whp-g6-hardware.ps1` 与 [复现手册](reproduce.md#156-g6物理硬件边界核查与复验前置检测) 补测。**
 
 | 项目 | 当前记录 |
 |---|---|
@@ -14,8 +14,27 @@
 | WHP 运行时（H1） | `%LOCALAPPDATA%\WsaWhp\runtime\`（**0 个 Debug CRT DLL / 导入**）：`crosvm.exe`（`9,470,464 B`，SHA-256 `c68ea64a575c825e24ca04623580e64266e5faca17cb6ffc2da0f8e502d27114`，含 `whp-host.patch`、`whp-audio-wasapi.patch`、`whp-balloon-perf.patch`、`whp-net-dynamic.patch` 与 `whp-r8brain-release.patch`）、`gfxstream_backend.dll`（`5,815,296 B`，SHA-256 `8196b5acf79683e32be528d797353466dd35fd61d661ec7495b567de6b716b3a`）、`libslirp-0.dll`（`af8f2ed82fa4d3bd...`）、Release `/MT` `r8Brain.dll`（`230,912 B`，SHA-256 `029ebe1f0b10ddd7a26e71f0557581b50ef1e96e9b4749ae0adbd4fac90d8413`，仅依赖 `KERNEL32.dll`） |
 | WHP PoC 1–4 实测 | **全部通过（2026-12-29，普通用户 Medium Integrity）**：冷启动 109.1 s / 暖启动 12.5–16.1 s、SELinux `Enforcing`、真实 Intel Arc 140V Vulkan 1.4 / ANGLE GLES 3.2（零 SwiftShader）、跨进程零拷贝 WinUI 3（60 Hz `60.09 fps / P50 0.36 ms`；120 Hz **`118.51 fps / P50 0.33 ms / P95 0.46 ms`**，零 H.264、零 CPU 拷贝、零 TDR）、`libslirp` HTTP 200/301、非管理员 `AF_VSOCK` / `virtio-console` Named Pipe |
 | 历史 Gen 2 基线 | Git 标签 `milestone/hyperv-gen2-d1-pass`（`a6848e2`）：Gen 2 H.264 C2 `30.9 fps / P95 27.194 ms`，C3 双窗 `29.1–31.0 fps / P95 10.6–45.5 ms`，D1 `user` 无 ADB PASS |
-| 验收进度（WHP 路线） | **A1、A2、WHP PoC 1–4、A3、B1、B2、C1、C2、C3、D1、E1、F1、F2、F3、F4、F5、G1、G2、G3、G3b、G4、G5、H1、H2、H3 全部通过** |
+| 验收进度（WHP 路线） | **A1、A2、WHP PoC 1–4、A3、B1、B2、C1、C2、C3、D1、E1、F1、F2、F3、F4、F5、G1、G2、G3、G3b、G4、G5、H1、H2、H3、H4 全部通过** |
 | 已知未验证边界 | 1) 活动显示器 `DELL S3225QC`（`3840×2160`、最大 `120 Hz`）开启了 Windows 11 DRR（动态刷新率），空闲测量时 `DwmGetCompositionTimingInfo` 报告 `60.00 Hz`（脚本未调用 `SetDisplayConfig` 强改刷新率），因此 120 Hz 实测仍为来宾 120 Hz VSync 到宿主 Flip-Discard 全速零拷贝吞吐（`119.690–120.004 fps`），固定非 DRR 物理 120 Hz DWM 锁相与真实跨多 DPI 显示器拖动保持“未验证”；2) D1 使用仓库外自有校验密钥生成 `dev-keys` raw 构建，正式对外发布须替换为受保护外部密钥签名产生 `release-keys`；3) F2 已在 Intel Arc 140V 实机验证 `WsaZcAttachReqV2` GPU LUID 握手与对齐（`luid_matched=true`），NVIDIA/AMD 异构双卡机实机换卡热路径待有对应物理设备时复验；4) F4 已在真机 WHP 完成协议 v1.7 多指/触控笔/压感/倾角/橡皮擦与双窗零串触端到端实测，实体多点触控屏/数位笔硬件手势体验待接入物理触控设备时复验；5) H3 可选 GMS 插件运行于自签开源 AOSP 虚拟化环境，Play Integrity 不支持硬件强认证的 `MEETS_DEVICE_INTEGRITY` / `MEETS_STRONG_INTEGRITY` 与 Widevine L1。 |
+
+### H4（WHP） — 2027-01-01 — 通过
+
+- **实现与构建（[Windows 原生]）：**
+  - **持久化配置引擎、脱敏诊断打包与多入口控制面：** 新增 `host/core/WsaSettings.{h,cpp}`（`wsa.settings.v1` JSON schema，严格有限整数与范围校验 `cpus 2..16` / `memMb 2048..32768` 步长 256 / `idleReclaimSeconds 0|15..3600` / `minGuestHeadroomMb 512..8192 < memMb` / `windowMode tablet|phone` / 绝对无遍历 `sharedDir`，`.tmp.<PID>.<seq>` + `MOVEFILE_WRITE_THROUGH` 原子落盘，内置零外部依赖 UTF-8 存储型 ZIP 导出器 `ExportDiagnosticsZip` 并严拒 `.pfx`/`.cer`/`.pem`/`.pk8`/`key`/`secret`/`password`/`userdata`）；更新 `host/daemon/MemoryGovernor.{h,cpp}`（原子 `SetIdleReclaimSeconds` 实时生效 + `m_lastGoodSnap` 防 `crosvm balloon_stats` 管道争用偶现 `0 MiB` 抖动）、`host/daemon/TrayIcon.{h,cpp}`（`"WSA Settings..."` 托盘项）、`host/daemon/DesktopIntegration.cpp`（自动创建、自愈与卸载清理开始菜单 `"WSA Settings.lnk"`）、`host/daemon/BridgeGateway.{h,cpp}`（`m_settingsMutex` 串行化 `settings_set`/`SetWindowMode` 与新增 `settings`/`settings_screenshot`/`close_settings`/`settings_get`/`settings_set`/`addon_list`/`addon_progress`/`export_diagnostics` RPC）、`host/daemon/main.cpp`（启动加载持久化 `settings.json` 并允许 CLI 显式覆写）及 `host/ctl/main.cpp`（新增 `settings [--tab ...] [--screenshot PATH] [--close]`、`config [get|set]`、`diagnostics export [PATH.zip]`、CWD 相对路径解析与 `..` 遍历拒绝、`addon ... --reopen-settings <tab>` 重启后自动重开设置中心）；
+  - **原生暗色高 DPI WinUI 3「WSA 设置中心」：** 在 `host/window-host/` 新增 `SettingsWindow.{h,cpp}` 并更新 `WindowHostApp.{h,cpp}`、`CliOptions.{h,cpp}`、`pch.h` 与 `wsa-window-host.vcxproj`：采用 `1080×800` DIPs（200% DPI `2160×1499` px）暗色主题 `NavigationView` 涵盖 4 大分页（`Addons`、`Apps & GMS Policy`、`Performance & Memory`、`Desktop & System`），内置 `ContentDialog` 许可与 Play Integrity 边界确认、`.addon_progress.json` 实时进度条、打包态直调 `PackagedInstalledLocation\wsa-ctl.exe` + `DETACHED_PROCESS --restart --reopen-settings addons`、非预设 CPU/RAM 值动态注入防覆写、真实 `slirpDns` / `winaudio` / 显存 / `zram0` 遥测、启动器 `"Settings"` 按钮、全控件 `AutomationProperties::Name` 与锁屏兼容 `RenderTargetBitmap` 离屏截图；新增验收脚本 `tools/probe-whp-h4.ps1` 与 `tools/whp/whp_h4_runner.py`。
+- **独立 Review 闭环记录（两轮代码合规 + 高 DPI 视觉核查 + 打包 MSIX 实机 UIA 模拟人类操作审查）：**
+  - 提交用户本次指定的独立 Review 模型开展静态合规审计、5 张 `2160×1499` 高 DPI 截图目视审查与无 WSL 打包 MSIX 实机交互审查（Medium Integrity `S-1-16-8192`、0 ADB、0 仓库文件修改）：第 1 轮检出 4 项问题（MSIX 打包态 `ResolveCtlExePath` 调 `is_regular_file` 触发 `AppExecutionAlias` Win32 1920 错误且 `--restart` 未自动重开设置中心、CWD 相对输出路径在只读 `WindowsApps` 失败、`Desktop & System` 底部按钮在 `1080×740` 下被裁切、`balloon_stats` 争用偶现 `0 MiB` 与配置并发/JSON/ZIP/非预设 CPU/RAM 回弹细节）；
+  - 全部修复、重编重打包并重跑 `probe-whp-h4.ps1` 后，第 2 轮复审核查全部代码 diff、确认 `0` Debug CRT / `0` MF 编解码器 / `0` 硬编码模型名 / `verify-aosp-tree.sh` 7/7 PASS，目视确认 5 张更新截图全部无裁切且显示真实 DNS / `winaudio` / 非零来宾内存，并在打包 MSIX 中实机以 UIA `InvokePattern` 点击 **`Disable (Keep Disk)`** 验证无 1920 错误且自动重启并重开设置中心至 `Installed (Disabled)`、验证相对 CWD 导出（33 项 `testzip()==None` 脱敏 ZIP 与 `2160×1499` PNG）及 `..` 遍历拒绝、验证非预设 `3 Cores / 3072 MiB` 在仅修改 `Idle Reclaim` 为 `75s` 后不被覆写、验证内核日志 SELinux `Enforcing` / 0 AVC 及卸载零残留，给出明确 **`VERDICT: PASS`**。
+  - **因锁屏/灭屏跳过的 Review 子项（按规范登记）：** 审查期间宿主存在活动 `LogonUI.exe`（锁屏态），**桌面实体 Win32 `SendInput` 鼠标光标移动与标题栏拖拽**一项因锁屏跳过；全部人类 UI 按钮点击、输入框修改、下拉校验与视觉核验均通过锁屏兼容的会话内 COM UIA（`AutomationElement.FromHandle` + `InvokePattern` / `ValuePattern`）及 `RenderTargetBitmap` 实机执行通过。
+- **实际命令与结果（Windows 普通用户 Medium Integrity `S-1-16-8192`、0 个 `adb.exe`，`wsl --shutdown` 纯 Windows 运行态，结束后 0 残留进程）：**
+  - **H4 专项验收**：`powershell -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-h4.ps1` → **`WHP H4 ACCEPTANCE PASSED`（`result=PASS`）**：
+    - `pe_mf_codec_imports=0`、`cli_negative_gates_passed=4`、`WsaWhp_1.11.1.0_x64.msix`（`1,265,289,039 B`、`Valid` 签名、`osReadOnly=true`、`debugCrtDllCount=0`）；
+    - 开始菜单 `WSA Settings.lnk` 验证通过；4 大分页与更新后性能页截图均为 `2160×1499`（`non_black_ratio=1.0`、`59–64` 量化色彩，全部无裁切）；
+    - `relative_cwd_paths_ok=true`；`h4-diagnostics-export.zip`（`471,124 B`、33 项含全部 7 份 JSON 状态快照与宿主日志、0 密钥/证书/`userdata`）；
+    - 整机重启持久化：`active_cpus=6`、`active_mem_mb=6144`、`idle_reclaim_sec=45`、`restart_required=false`、`gms_stage1_sec=15`、`gms_stage2_sec=90`、`probe_policy=force_off`；
+    - 卸载清理：`remainingCount=0`、`localStateCleaned=true`、`startMenuShortcutsCleaned=true`、`adb/crosvm/wsa-daemon/wsa-window-host` 均为 `0`。
+- **证据位置（不提交仓库）：** `%LOCALAPPDATA%\WsaWhp\msix\WsaWhp_1.11.1.0_x64.msix`、`%LOCALAPPDATA%\WsaWhp\logs\h4\`。
+- **下一步：** H5 — 硬件视频解码加速（DXVA/D3D11VA → Android MediaCodec）与 Windows 摄像头 / 手柄直通。
 
 ### H3（WHP） — 2027-01-01 — 通过
 

@@ -202,6 +202,10 @@ void WindowHostApp::StartDaemonMode()
     {
         OpenLauncherWindow();
     }
+    if (m_options.settingsMode)
+    {
+        OpenSettingsWindow(m_options.settingsTab);
+    }
 
     m_uiRpcServer = std::make_unique<DaemonRpcServer>(
         m_options.uiPipePath,
@@ -332,6 +336,37 @@ JsonObject WindowHostApp::HandleDaemonUiRpc(const JsonObject& req)
             if (m_launcherWindow)
             {
                 m_launcherWindow.Close();
+            }
+        });
+        return MakeUiOk();
+    }
+    if (cmd == "open_settings")
+    {
+        const std::string tab = ToUtf8(req.GetNamedString(L"tab", L"addons").c_str());
+        RunOnUi([this, tab] { OpenSettingsWindow(tab); });
+        return MakeUiOk();
+    }
+    if (cmd == "settings_screenshot")
+    {
+        const std::string tab = ToUtf8(req.GetNamedString(L"tab", L"addons").c_str());
+        const std::wstring outPath = req.GetNamedString(L"outPath", L"").c_str();
+        if (outPath.empty())
+        {
+            return MakeUiErr("settings_screenshot requires outPath");
+        }
+        RunOnUi([this, tab] { OpenSettingsWindow(tab); });
+        if (!m_settingsWindow)
+        {
+            return MakeUiErr("SettingsWindow unavailable");
+        }
+        return m_settingsWindow->CaptureTabScreenshot(tab, std::filesystem::path(outPath));
+    }
+    if (cmd == "close_settings")
+    {
+        RunOnUi([this] {
+            if (m_settingsWindow)
+            {
+                m_settingsWindow->Close();
             }
         });
         return MakeUiOk();
@@ -867,10 +902,16 @@ void WindowHostApp::OpenLauncherWindow()
     sharedBtn.Content(box_value(L"Open Shared Folder"));
     Button modeBtn;
     modeBtn.Content(box_value(L"Mode: Tablet (2-Pane)"));
+    Button settingsBtn;
+    settingsBtn.Content(box_value(L"Settings"));
+    settingsBtn.Click([this](IInspectable const&, RoutedEventArgs const&) {
+        OpenSettingsWindow("addons");
+    });
     toolbar.Children().Append(refreshBtn);
     toolbar.Children().Append(reclaimBtn);
     toolbar.Children().Append(sharedBtn);
     toolbar.Children().Append(modeBtn);
+    toolbar.Children().Append(settingsBtn);
     layout.Children().Append(toolbar);
 
     TextBlock statusText;
@@ -1290,6 +1331,25 @@ void WindowHostApp::OpenLauncherWindow()
     m_launcherOpen.store(true, std::memory_order_release);
     win.Activate();
     populateApps();
+}
+
+void WindowHostApp::OpenSettingsWindow(const std::string& tab)
+{
+    if (!m_settingsWindow)
+    {
+        SettingsWindow::Dependencies deps;
+        deps.dispatcher = m_uiDispatcher;
+        deps.daemonPipePath = m_options.daemonPipePath;
+        deps.zeroCopyHub = m_hub.get();
+        deps.onWindowModeChanged = [this](const std::string& mode) {
+            UpdateLauncherModeUi(mode);
+        };
+        deps.onClosed = [this] {
+            CheckExitIfDaemonIdle();
+        };
+        m_settingsWindow = std::make_shared<SettingsWindow>(std::move(deps));
+    }
+    m_settingsWindow->ShowOrActivate(tab);
 }
 
 namespace
@@ -1952,7 +2012,8 @@ void WindowHostApp::CheckExitIfDaemonIdle()
     {
         return;
     }
-    if (m_launcherOpen.load(std::memory_order_acquire))
+    if (m_launcherOpen.load(std::memory_order_acquire)
+        || (m_settingsWindow && m_settingsWindow->IsOpen()))
     {
         return;
     }
@@ -2861,6 +2922,11 @@ void WindowHostApp::Finalize(int exitCode)
                         {
                             m_launcherWindow.Close();
                             m_launcherWindow = nullptr;
+                        }
+                        if (m_settingsWindow)
+                        {
+                            m_settingsWindow->Close();
+                            m_settingsWindow.reset();
                         }
                         std::cout << "exit_code=" << exitCode << '\n';
                         std::cout.flush();

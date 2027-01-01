@@ -11,6 +11,7 @@ constexpr UINT kMenuShutdown = 1003;
 constexpr UINT kMenuSharedFolder = 1004;
 constexpr UINT kMenuModeTablet = 1005;
 constexpr UINT kMenuModePhone = 1006;
+constexpr UINT kMenuSettings = 1007;
 }  // namespace
 
 TrayIcon::TrayIcon(Callbacks callbacks) : m_callbacks(std::move(callbacks)) {}
@@ -123,6 +124,7 @@ LRESULT CALLBACK TrayIcon::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                     ? self->m_callbacks.onQueryWindowMode()
                     : std::string("tablet");
                 ::AppendMenuW(menu, MF_STRING, kMenuLauncher, L"Open Android App Launcher...");
+                ::AppendMenuW(menu, MF_STRING, kMenuSettings, L"WSA Settings...");
                 ::AppendMenuW(menu, MF_STRING, kMenuSharedFolder, L"Open Windows Shared Folder...");
                 ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
                 ::AppendMenuW(
@@ -148,6 +150,10 @@ LRESULT CALLBACK TrayIcon::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                 if (chosen == kMenuLauncher && self->m_callbacks.onOpenLauncher)
                 {
                     std::thread(self->m_callbacks.onOpenLauncher).detach();
+                }
+                else if (chosen == kMenuSettings && self->m_callbacks.onOpenSettings)
+                {
+                    std::thread(self->m_callbacks.onOpenSettings).detach();
                 }
                 else if (chosen == kMenuSharedFolder && self->m_callbacks.onOpenSharedFolder)
                 {

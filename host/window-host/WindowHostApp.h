@@ -13,6 +13,7 @@
 
 #include "AndroidWindow.h"
 #include "CliOptions.h"
+#include "SettingsWindow.h"
 #include "../core/BridgeProtocol.h"
 #include "../core/DaemonRpc.h"
 #include "../core/DisplayControl.h"
@@ -113,12 +114,13 @@ private:
     std::unique_ptr<GeometryTxEngine> m_geometryTx;
     std::unique_ptr<DaemonRpcClient> m_daemonClient;
     std::unique_ptr<DaemonRpcServer> m_uiRpcServer;
-    std::atomic<uint32_t> m_daemonMinor{10};
+    std::atomic<uint32_t> m_daemonMinor{11};
     std::atomic<bool> m_launcherOpen{false};
     std::atomic<bool> m_modeSwitchInFlight{false};
     winrt::Microsoft::UI::Xaml::Window m_launcherWindow{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::Button m_launcherModeBtn{nullptr};
     winrt::Microsoft::UI::Xaml::Controls::TextBlock m_launcherStatusText{nullptr};
+    std::shared_ptr<SettingsWindow> m_settingsWindow;
     mutable std::mutex m_launcherModeMutex;
     std::string m_cachedWindowMode{"tablet"};
     mutable std::mutex m_windowsMutex;
@@ -160,6 +162,7 @@ private:
     winrt::Windows::Data::Json::JsonObject HandleDaemonFocusWindow(
         const winrt::Windows::Data::Json::JsonObject& req);
     void OpenLauncherWindow();
+    void OpenSettingsWindow(const std::string& tab = "addons");
     void StartPackagedEntryMode();
     void OpenWhpSetupGuideWindow(const wsa::whp::PreflightResult& preflight);
     void UpdateLauncherModeUi(std::string mode, std::wstring statusNote = L"");

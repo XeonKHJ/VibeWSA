@@ -87,6 +87,9 @@ void PrintUsage()
         << "  gms enable|freeze|unfreeze|disable|auto   control GMS two-stage memory governance (v1.11)\n"
         << "  gms policy <pkg> <auto|force_on|force_off> set per-app 3-state GMS override\n"
         << "  gms config [--freeze-delay S] [--disable-delay S]  configure Stage 1/2 idle timers\n"
+        << "  settings [--tab addons|apps|performance|system] [--screenshot PATH] [--close]  open WSA Settings Center\n"
+        << "  config [get|set] [--cpus N] [--mem MiB] [--idle-reclaim S] [--shared-dir PATH] [--window-mode tablet|phone] [--apply-open]\n"
+        << "  diagnostics export [PATH.zip]             export sanitized diagnostic logs & telemetry bundle\n"
         << "  shutdown                   gracefully shut down Android VM and stop wsa-daemon\n";
 }
 
@@ -1269,12 +1272,27 @@ int wmain(int argc, wchar_t** argv)
                 }
                 return true;
             };
-            auto restartDaemonIfNeeded = [&](bool stoppedDaemon) -> bool {
+            auto restartDaemonIfNeeded = [&](bool stoppedDaemon, const std::string& reopenTab) -> bool {
                 if (!stoppedDaemon) return false;
                 if (pipePath != DaemonRpcClient::DefaultPipePath()) return false;
                 EnsureDaemonRunningIfDefaultPipe(pipePath);
                 DaemonRpcClient probe(pipePath);
-                return probe.Ping(std::chrono::milliseconds(2000));
+                if (!probe.Ping(std::chrono::milliseconds(2000))) return false;
+                if (!reopenTab.empty())
+                {
+                    try
+                    {
+                        JsonObject sReq;
+                        sReq.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"settings"));
+                        sReq.SetNamedValue(
+                            L"tab", JsonValue::CreateStringValue(winrt::to_hstring(reopenTab)));
+                        probe.Call(sReq, std::chrono::seconds(30));
+                    }
+                    catch (...)
+                    {
+                    }
+                }
+                return true;
             };
 
             if (sub == "catalog")
@@ -1397,6 +1415,7 @@ int wmain(int argc, wchar_t** argv)
                 }
                 wsa::addon::InstallOptions iopt{};
                 bool doRestart = false;
+                std::string reopenSettingsTab;
                 while (idx < argc)
                 {
                     const std::wstring_view opt = argv[idx++];
@@ -1433,6 +1452,10 @@ int wmain(int argc, wchar_t** argv)
                     {
                         doRestart = true;
                     }
+                    else if (opt == L"--reopen-settings" && idx < argc)
+                    {
+                        reopenSettingsTab = Narrow(argv[idx++]);
+                    }
                     else
                     {
                         throw std::invalid_argument("unknown addon install option: " + Narrow(opt));
@@ -1450,7 +1473,7 @@ int wmain(int argc, wchar_t** argv)
                 };
                 wsa::addon::AddonManager mgr(addonsDir);
                 const auto rec = (id == "gms") ? mgr.InstallGmsAddon(iopt) : mgr.InstallArm64Addon(iopt);
-                const bool restartedDaemon = restartDaemonIfNeeded(stoppedDaemon);
+                const bool restartedDaemon = restartDaemonIfNeeded(stoppedDaemon, reopenSettingsTab);
 
                 JsonObject out;
                 out.SetNamedValue(L"ok", JsonValue::CreateBooleanValue(true));
@@ -1470,6 +1493,7 @@ int wmain(int argc, wchar_t** argv)
                 }
                 const std::string id = Narrow(argv[idx++]);
                 bool doRestart = false;
+                std::string reopenSettingsTab;
                 while (idx < argc)
                 {
                     const std::wstring_view opt = argv[idx++];
@@ -1481,6 +1505,10 @@ int wmain(int argc, wchar_t** argv)
                     else if (opt == L"--restart")
                     {
                         doRestart = true;
+                    }
+                    else if (opt == L"--reopen-settings" && idx < argc)
+                    {
+                        reopenSettingsTab = Narrow(argv[idx++]);
                     }
                     else
                     {
@@ -1500,7 +1528,7 @@ int wmain(int argc, wchar_t** argv)
                 }
                 const bool stoppedDaemon = shutdownRunningDaemonIfRequested(doRestart);
                 const auto rec = mgr.SetAddonEnabled(id, sub == "enable");
-                const bool restartedDaemon = restartDaemonIfNeeded(stoppedDaemon);
+                const bool restartedDaemon = restartDaemonIfNeeded(stoppedDaemon, reopenSettingsTab);
 
                 JsonObject out;
                 out.SetNamedValue(L"ok", JsonValue::CreateBooleanValue(true));
@@ -1520,6 +1548,7 @@ int wmain(int argc, wchar_t** argv)
                 }
                 const std::string id = Narrow(argv[idx++]);
                 bool doRestart = false;
+                std::string reopenSettingsTab;
                 while (idx < argc)
                 {
                     const std::wstring_view opt = argv[idx++];
@@ -1531,6 +1560,10 @@ int wmain(int argc, wchar_t** argv)
                     else if (opt == L"--restart")
                     {
                         doRestart = true;
+                    }
+                    else if (opt == L"--reopen-settings" && idx < argc)
+                    {
+                        reopenSettingsTab = Narrow(argv[idx++]);
                     }
                     else
                     {
@@ -1547,7 +1580,7 @@ int wmain(int argc, wchar_t** argv)
                 const bool wasInstalled = mgr.GetAddon(id).installed;
                 const bool stoppedDaemon = wasInstalled ? shutdownRunningDaemonIfRequested(doRestart) : false;
                 mgr.UninstallAddon(id);
-                const bool restartedDaemon = restartDaemonIfNeeded(stoppedDaemon);
+                const bool restartedDaemon = restartDaemonIfNeeded(stoppedDaemon, reopenSettingsTab);
 
                 JsonObject out;
                 out.SetNamedValue(L"ok", JsonValue::CreateBooleanValue(true));
@@ -1670,6 +1703,176 @@ int wmain(int argc, wchar_t** argv)
                 std::cerr << "unknown gms subcommand: " << sub << '\n';
                 return 2;
             }
+        }
+        else if (cmd == "settings")
+        {
+            std::string tab = "addons";
+            std::wstring shotPath;
+            bool closeOnly = false;
+            while (idx < argc)
+            {
+                const std::wstring_view opt = argv[idx++];
+                if (opt == L"--tab" && idx < argc)
+                {
+                    tab = Narrow(argv[idx++]);
+                    for (char& c : tab)
+                    {
+                        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                    }
+                    if (tab != "addons" && tab != "apps" && tab != "performance" && tab != "system")
+                    {
+                        throw std::invalid_argument(
+                            "settings --tab must be addons, apps, performance, or system");
+                    }
+                }
+                else if (opt == L"--screenshot" && idx < argc)
+                {
+                    const std::filesystem::path rawP(argv[idx++]);
+                    for (const auto& part : rawP)
+                    {
+                        if (part == L"..")
+                        {
+                            throw std::invalid_argument("settings --screenshot path must not contain '..'");
+                        }
+                    }
+                    shotPath = std::filesystem::absolute(rawP).wstring();
+                }
+                else if (opt == L"--close")
+                {
+                    closeOnly = true;
+                }
+                else
+                {
+                    throw std::invalid_argument("unknown settings option: " + Narrow(opt));
+                }
+            }
+            if (closeOnly)
+            {
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"close_settings"));
+                timeout = std::chrono::seconds(15);
+            }
+            else if (!shotPath.empty())
+            {
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"settings_screenshot"));
+                req.SetNamedValue(L"tab", JsonValue::CreateStringValue(winrt::to_hstring(tab)));
+                req.SetNamedValue(L"outPath", JsonValue::CreateStringValue(shotPath));
+                allowAutoStart = true;
+                timeout = std::chrono::seconds(45);
+            }
+            else
+            {
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"settings"));
+                req.SetNamedValue(L"tab", JsonValue::CreateStringValue(winrt::to_hstring(tab)));
+                allowAutoStart = true;
+                timeout = std::chrono::seconds(30);
+            }
+        }
+        else if (cmd == "config")
+        {
+            std::string sub = "get";
+            if (idx < argc && argv[idx][0] != L'-')
+            {
+                sub = Narrow(argv[idx++]);
+            }
+            if (sub == "get" || sub == "status")
+            {
+                if (idx < argc)
+                {
+                    throw std::invalid_argument("unexpected extra argument for config get");
+                }
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"settings_get"));
+                timeout = std::chrono::seconds(15);
+            }
+            else if (sub == "set")
+            {
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"settings_set"));
+                bool any = false;
+                while (idx < argc)
+                {
+                    const std::wstring_view opt = argv[idx++];
+                    if (opt == L"--cpus" && idx < argc)
+                    {
+                        req.SetNamedValue(
+                            L"cpus", JsonValue::CreateNumberValue(std::stoul(Narrow(argv[idx++]))));
+                        any = true;
+                    }
+                    else if (opt == L"--mem" && idx < argc)
+                    {
+                        req.SetNamedValue(
+                            L"memMb", JsonValue::CreateNumberValue(std::stoul(Narrow(argv[idx++]))));
+                        any = true;
+                    }
+                    else if (opt == L"--idle-reclaim" && idx < argc)
+                    {
+                        req.SetNamedValue(
+                            L"idleReclaimSeconds",
+                            JsonValue::CreateNumberValue(std::stoul(Narrow(argv[idx++]))));
+                        any = true;
+                    }
+                    else if (opt == L"--min-headroom" && idx < argc)
+                    {
+                        req.SetNamedValue(
+                            L"minGuestHeadroomMb",
+                            JsonValue::CreateNumberValue(std::stoul(Narrow(argv[idx++]))));
+                        any = true;
+                    }
+                    else if (opt == L"--shared-dir" && idx < argc)
+                    {
+                        req.SetNamedValue(L"sharedDir", JsonValue::CreateStringValue(argv[idx++]));
+                        any = true;
+                    }
+                    else if (opt == L"--window-mode" && idx < argc)
+                    {
+                        req.SetNamedValue(L"windowMode", JsonValue::CreateStringValue(argv[idx++]));
+                        any = true;
+                    }
+                    else if (opt == L"--apply-open")
+                    {
+                        req.SetNamedValue(L"applyOpen", JsonValue::CreateBooleanValue(true));
+                    }
+                    else
+                    {
+                        throw std::invalid_argument("unknown config set option: " + Narrow(opt));
+                    }
+                }
+                if (!any)
+                {
+                    throw std::invalid_argument(
+                        "config set requires at least one of --cpus, --mem, --idle-reclaim, --shared-dir, --window-mode");
+                }
+                timeout = std::chrono::seconds(30);
+            }
+            else
+            {
+                throw std::invalid_argument("unknown config subcommand: " + sub + " (expected get|set)");
+            }
+        }
+        else if (cmd == "diagnostics")
+        {
+            if (idx >= argc || Narrow(argv[idx++]) != "export")
+            {
+                std::cerr << "diagnostics requires subcommand: export [output.zip]\n";
+                return 2;
+            }
+            req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"export_diagnostics"));
+            if (idx < argc)
+            {
+                const std::filesystem::path rawP(argv[idx++]);
+                for (const auto& part : rawP)
+                {
+                    if (part == L"..")
+                    {
+                        throw std::invalid_argument("diagnostics export path must not contain '..'");
+                    }
+                }
+                req.SetNamedValue(
+                    L"outputPath", JsonValue::CreateStringValue(std::filesystem::absolute(rawP).wstring()));
+            }
+            if (idx < argc)
+            {
+                throw std::invalid_argument("unexpected extra argument for diagnostics export");
+            }
+            timeout = std::chrono::seconds(60);
         }
         else if (cmd == "toast-activate")
         {

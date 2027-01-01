@@ -55,7 +55,7 @@ void MemoryGovernor::Start()
 {
     m_stop.store(false, std::memory_order_release);
     m_lastActivityTickMs.store(NowMonotonicMs(), std::memory_order_release);
-    if (m_idleReclaimSeconds > 0)
+    if (!m_timerThread.joinable())
     {
         m_timerThread = std::thread([this] { TimerLoop(); });
     }
@@ -138,13 +138,27 @@ BalloonSnapshot MemoryGovernor::QueryStats() const
     snap.hostRam = m_vm.QueryCrosvmRam();
     if (!m_vm.IsRunning())
     {
+        std::lock_guard lk(m_lastSnapMutex);
+        m_lastGoodSnap = BalloonSnapshot{};
         return snap;
     }
     std::string out;
     const std::wstring args = L"balloon_stats \"" + m_vm.VmControlPipe() + L"\"";
-    if (m_vm.RunCrosvmSubcommand(args, out, std::chrono::seconds(15)) == 0)
+    if (m_vm.RunCrosvmSubcommand(args, out, std::chrono::seconds(15)) == 0
+        && ParseBalloonStatsOutput(out, snap))
     {
-        ParseBalloonStatsOutput(out, snap);
+        std::lock_guard lk(m_lastSnapMutex);
+        m_lastGoodSnap = snap;
+        return snap;
+    }
+    // Single-instance crosvm control pipe may transiently reject concurrent balloon_stats while
+    // ReclaimIdle() is actively polling; return last known good guest/balloon metrics with fresh host RAM.
+    std::lock_guard lk(m_lastSnapMutex);
+    if (m_lastGoodSnap.available)
+    {
+        BalloonSnapshot fallback = m_lastGoodSnap;
+        fallback.hostRam = snap.hostRam;
+        return fallback;
     }
     return snap;
 }
@@ -331,8 +345,13 @@ void MemoryGovernor::TimerLoop()
         {
             continue;
         }
+        const uint32_t delaySec = m_idleReclaimSeconds.load(std::memory_order_acquire);
+        if (delaySec == 0)
+        {
+            continue;
+        }
         const uint64_t idleMs = NowMonotonicMs() - m_lastActivityTickMs.load(std::memory_order_acquire);
-        if (idleMs >= static_cast<uint64_t>(m_idleReclaimSeconds) * 1000ULL)
+        if (idleMs >= static_cast<uint64_t>(delaySec) * 1000ULL)
         {
             ReclaimIdle(0);
         }

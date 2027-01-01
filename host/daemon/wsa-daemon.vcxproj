@@ -85,6 +85,7 @@
     <ClCompile Include="..\core\AddonManager.cpp" />
     <ClCompile Include="..\core\PackagePaths.cpp" />
     <ClCompile Include="..\core\WhpPreflight.cpp" />
+    <ClCompile Include="..\core\WsaSettings.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="VmSupervisor.h" />
@@ -107,6 +108,7 @@
     <ClInclude Include="..\core\AddonManager.h" />
     <ClInclude Include="..\core\PackagePaths.h" />
     <ClInclude Include="..\core\WhpPreflight.h" />
+    <ClInclude Include="..\core\WsaSettings.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

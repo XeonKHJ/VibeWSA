@@ -90,6 +90,7 @@
     </ClCompile>
     <ClCompile Include="CliOptions.cpp" />
     <ClCompile Include="AndroidWindow.cpp" />
+    <ClCompile Include="SettingsWindow.cpp" />
     <ClCompile Include="WindowHostApp.cpp" />
     <ClCompile Include="main.cpp" />
     <ClCompile Include="..\core\BridgeProtocol.cpp">
@@ -119,6 +120,7 @@
     <ClInclude Include="pch.h" />
     <ClInclude Include="CliOptions.h" />
     <ClInclude Include="AndroidWindow.h" />
+    <ClInclude Include="SettingsWindow.h" />
     <ClInclude Include="WindowHostApp.h" />
     <ClInclude Include="..\core\TextUtil.h" />
     <ClInclude Include="..\core\BridgeProtocol.h" />

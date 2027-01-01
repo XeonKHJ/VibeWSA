@@ -1362,6 +1362,28 @@ wsa-ctl.exe addon uninstall gms --restart
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-h3.ps1
 ```
 
+### 15.5.3 H4：原生 WinUI 3「WSA 设置中心」、持久化配置与脱敏诊断导出
+
+安装 MSIX 后可通过系统托盘菜单 `"WSA Settings..."`、开始菜单 `"WSA Settings"` 快捷方式、应用启动器工具栏 `"Settings"` 按钮或 CLI 打开暗色高 DPI 4 分页设置中心（扩展插件 / 应用与 GMS 策略 / 性能与内存 / 桌面与系统）：
+
+```powershell
+# 打开 WSA 设置中心（可选指定初始分页：addons | apps | performance | system）
+wsa-ctl.exe settings
+wsa-ctl.exe settings --tab performance
+wsa-ctl.exe settings --tab system --screenshot .\wsa-settings-system.png
+wsa-ctl.exe settings --close
+
+# 查看或原子修改持久化配置（写入 LocalState\config\settings.json；CPU/内存变更在下次重启生效，空闲回收/窗口模式即时生效）
+wsa-ctl.exe config get
+wsa-ctl.exe config set --cpus 6 --mem 6144 --idle-reclaim 45 --window-mode tablet
+
+# 导出脱敏诊断日志压缩包（仅含状态快照与运行日志，自动屏蔽私钥/证书与 userdata）
+wsa-ctl.exe diagnostics export .\wsa-diagnostics.zip
+
+# 运行完整 H4 验收（普通用户 Medium Integrity，0 ADB，建议先执行 wsl --shutdown）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-h4.ps1
+```
+
 ### 15.6 G6：物理硬件边界核查与复验前置检测
 
 在具备对应物理外设（固定非 DRR 120 Hz 显示器、NVIDIA/AMD 独显或双卡、实体触控/数位笔、多 DPI 双屏）的宿主机上，可先以只读方式运行普通用户硬件拓扑探测脚本（不改动显示设置），确认哪些 G6 子项具备物理测试条件：

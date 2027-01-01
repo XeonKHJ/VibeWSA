@@ -319,24 +319,39 @@ void DesktopIntegration::EnsureSubsystemAumidShortcut() const
     if (wsa::pkg::IsRunningPackaged())
     {
         // Inside an MSIX package, AppxManifest.xml already provides the official Start Menu tile
-        // and packaged AUMID. Only create an isolated launcher shortcut when running on an isolated test pipe.
-        if (!isDefaultPipe && !m_options.shortcutsDir.empty())
+        // and packaged AUMID. Also publish "WSA Settings.lnk" inside shortcutsDir so users can open
+        // WSA Settings Center directly from the WSA Start Menu folder (cleaned up on uninstall).
+        if (!m_options.shortcutsDir.empty())
         {
             std::error_code ec;
             std::filesystem::create_directories(m_options.shortcutsDir, ec);
             const auto iconSource = std::filesystem::is_regular_file(m_options.windowHostExePath)
                 ? m_options.windowHostExePath
                 : m_options.ctlExePath;
-            const std::wstring customArgs =
-                L"--daemon-pipe " + QuoteCmdArg(m_options.daemonPipePath) + L" launcher";
+            const std::wstring settingsArgs = isDefaultPipe
+                ? L"settings"
+                : (L"--daemon-pipe " + QuoteCmdArg(m_options.daemonPipePath) + L" settings");
             CreateShellShortcut(
-                m_options.shortcutsDir / L"WSA Android Launcher.lnk",
+                m_options.shortcutsDir / L"WSA Settings.lnk",
                 m_options.ctlExePath,
-                customArgs,
+                settingsArgs,
                 m_options.ctlExePath.parent_path(),
                 iconSource,
-                L"Open WSA Android App Launcher (Isolated Pipe)",
+                L"Open WSA Settings Center",
                 L"");
+            if (!isDefaultPipe)
+            {
+                const std::wstring customArgs =
+                    L"--daemon-pipe " + QuoteCmdArg(m_options.daemonPipePath) + L" launcher";
+                CreateShellShortcut(
+                    m_options.shortcutsDir / L"WSA Android Launcher.lnk",
+                    m_options.ctlExePath,
+                    customArgs,
+                    m_options.ctlExePath.parent_path(),
+                    iconSource,
+                    L"Open WSA Android App Launcher (Isolated Pipe)",
+                    L"");
+            }
         }
         return;
     }
@@ -374,7 +389,23 @@ void DesktopIntegration::EnsureSubsystemAumidShortcut() const
             kSubsystemAumid);
     }
 
-    // When running with an isolated custom shortcutsDir, also create an isolated launcher .lnk there
+    const auto settingsLnk = realStartMenuDir / L"WSA Settings.lnk";
+    const bool needWriteSettingsLnk = !std::filesystem::is_regular_file(settingsLnk)
+        || isDefaultPipe
+        || (ReadShellShortcutArguments(settingsLnk) != L"settings");
+    if (needWriteSettingsLnk)
+    {
+        CreateShellShortcut(
+            settingsLnk,
+            m_options.ctlExePath,
+            L"settings",
+            m_options.ctlExePath.parent_path(),
+            iconSource,
+            L"Open WSA Settings Center",
+            kSubsystemAumid);
+    }
+
+    // When running with an isolated custom shortcutsDir, also create isolated launcher & settings .lnk there
     if (!isDefaultPipe)
     {
         const auto normReal = std::filesystem::weakly_canonical(realStartMenuDir, ec);
@@ -391,6 +422,16 @@ void DesktopIntegration::EnsureSubsystemAumidShortcut() const
                 m_options.ctlExePath.parent_path(),
                 iconSource,
                 L"Open WSA Android App Launcher (Isolated Pipe)",
+                L"");
+            const std::wstring customSettingsArgs =
+                L"--daemon-pipe " + QuoteCmdArg(m_options.daemonPipePath) + L" settings";
+            CreateShellShortcut(
+                m_options.shortcutsDir / L"WSA Settings.lnk",
+                m_options.ctlExePath,
+                customSettingsArgs,
+                m_options.ctlExePath.parent_path(),
+                iconSource,
+                L"Open WSA Settings Center (Isolated Pipe)",
                 L"");
         }
     }
@@ -565,8 +606,9 @@ JsonObject DesktopIntegration::SyncShortcuts(bool forceIcons)
 
     std::set<std::string> currentPkgs;
     std::set<std::wstring> usedLnkNamesLower;
-    // Reserve the Launcher shortcut filename so no app collides with it
+    // Reserve the Launcher & Settings shortcut filenames so no app collides with them
     usedLnkNamesLower.insert(L"wsa android launcher.lnk");
+    usedLnkNamesLower.insert(L"wsa settings.lnk");
 
     auto toLowerW = [](std::wstring s) {
         std::transform(s.begin(), s.end(), s.begin(), ::towlower);
