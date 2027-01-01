@@ -404,6 +404,15 @@ JsonObject BridgeGateway::HandleStatus()
         L"userdataImgPath",
         JsonValue::CreateStringValue(winrt::hstring(m_vm.ActiveUserdataImgPath().wstring())));
     obj.SetNamedValue(
+        L"userdataInitSource",
+        JsonValue::CreateStringValue(winrt::hstring(Widen(m_vm.UserdataInitSource()))));
+    obj.SetNamedValue(
+        L"userdataInitElapsedMs",
+        JsonValue::CreateNumberValue(static_cast<double>(m_vm.UserdataInitElapsedMs())));
+    obj.SetNamedValue(
+        L"userdataInitSparseWrittenBytes",
+        JsonValue::CreateNumberValue(static_cast<double>(m_vm.UserdataInitSparseWrittenBytes())));
+    obj.SetNamedValue(
         L"audioEnabled", JsonValue::CreateBooleanValue(m_vm.Config().enableAudio));
     obj.SetNamedValue(
         L"audioCaptureEnabled",

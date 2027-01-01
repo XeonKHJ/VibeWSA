@@ -239,11 +239,25 @@ void EnsureDaemonRunningIfDefaultPipe(const std::wstring& pipePath)
         return;
     }
     ::CloseHandle(pi.hThread);
-    ::CloseHandle(pi.hProcess);
+    struct ProcGuard
+    {
+        HANDLE h{nullptr};
+        ~ProcGuard()
+        {
+            if (h) ::CloseHandle(h);
+        }
+    } procGuard{pi.hProcess};
 
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(180);
     while (std::chrono::steady_clock::now() < deadline)
     {
+        if (::WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0)
+        {
+            DWORD exitCode = 1;
+            ::GetExitCodeProcess(pi.hProcess, &exitCode);
+            throw std::runtime_error(
+                "wsa-daemon exited during startup (rc=" + std::to_string(exitCode) + ")");
+        }
         try
         {
             JsonObject stReq;

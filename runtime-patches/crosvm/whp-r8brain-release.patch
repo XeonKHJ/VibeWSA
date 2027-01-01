@@ -1,0 +1,46 @@
+diff --git a/win_audio/build.rs b/win_audio/build.rs
+index 0000000..1111111 100644
+--- a/win_audio/build.rs
++++ b/win_audio/build.rs
+@@ -12,6 +12,41 @@ static VCRUNTIME_DLL: &str = "vcruntime140d.dll";
+ 
+ fn main() {
+     if std::env::var("CARGO_CFG_WINDOWS").is_ok() {
++        if let Ok(local_dir) = env::var("WSA_R8BRAIN_DIR") {
++            let dir = std::path::PathBuf::from(&local_dir);
++            let dll_src = dir.join(R8BRAIN_DLL);
++            let lib_src = dir.join(R8BRAIN_LIB);
++            assert!(
++                dll_src.is_file(),
++                "WSA_R8BRAIN_DIR missing {R8BRAIN_DLL}: {dll_src:?}"
++            );
++            assert!(
++                lib_src.is_file(),
++                "WSA_R8BRAIN_DIR missing {R8BRAIN_LIB}: {lib_src:?}"
++            );
++            println!("cargo:rerun-if-env-changed=WSA_R8BRAIN_DIR");
++            println!("cargo:rerun-if-changed={}", dll_src.display());
++            println!("cargo:rerun-if-changed={}", lib_src.display());
++            if let Ok(out_dir) = env::var("OUT_DIR") {
++                if let Some(profile_dir) = std::path::Path::new(&out_dir)
++                    .parent()
++                    .and_then(|p| p.parent())
++                    .and_then(|p| p.parent())
++                {
++                    let deps_dir = profile_dir.join("deps");
++                    let _ = std::fs::copy(&dll_src, deps_dir.join(R8BRAIN_DLL));
++                    let _ = std::fs::copy(&dll_src, profile_dir.join(R8BRAIN_DLL));
++                    for stale in [UCRTBASE_DLL, VCRUNTIME_DLL] {
++                        let _ = std::fs::remove_file(deps_dir.join(stale));
++                        let _ = std::fs::remove_file(profile_dir.join(stale));
++                    }
++                }
++            }
++            println!("cargo:rustc-link-lib=r8Brain");
++            println!(r#"cargo:rustc-link-search={local_dir}"#);
++            println!(r#"cargo:rustc-env=PATH={};{}"#, local_dir, env::var("PATH").unwrap());
++            return;
++        }
+         let version = std::fs::read_to_string(PREBUILTS_VERSION_FILENAME)
+             .unwrap()
+             .trim()

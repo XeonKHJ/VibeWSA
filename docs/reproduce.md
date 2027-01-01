@@ -1156,7 +1156,7 @@ Remove-VM -Name WsaHyperVB2 -Force
 
 活跃主线全程在启用 `HypervisorPlatform`（`WinHvPlatform.dll`）的 Windows 11 x64 **普通用户（Medium Integrity，无需管理员权限、0 ADB）** 下构建与验收：
 
-### 15.1 导出并构建 Windows WHP 运行时（`crosvm.exe` + `gfxstream_backend.dll` + `libslirp-0.dll`）
+### 15.1 导出并构建 Windows WHP 运行时（`crosvm.exe` + `gfxstream_backend.dll` + `libslirp-0.dll` + Release `r8Brain.dll`）
 
 **[WSL]** 从锁定的 AOSP 17 树导出 `crosvm` 与 `gfxstream` 源码到 `%LOCALAPPDATA%\WsaWhp\src`：
 
@@ -1165,9 +1165,10 @@ export WSA_REPO=/mnt/c/Users/<you>/source/repos/wsa
 AOSP_SOURCE_ROOT=~/aosp/src bash "$WSA_REPO/tools/whp/export-whp-host-sources.sh"
 ```
 
-**[Windows 普通用户 PowerShell]** 应用仓库内 `runtime-patches/{crosvm,gfxstream}/*.patch` 并构建运行时到 `%LOCALAPPDATA%\WsaWhp\runtime`：
+**[Windows 普通用户 PowerShell]** 应用仓库内 `runtime-patches/{crosvm,gfxstream}/*.patch`、校验并编译开源 MIT `r8brain-free-src`（`version-6.5`）为 Release `/MT` `r8Brain.dll`（仅依赖 `KERNEL32.dll`），并构建全部运行时到 `%LOCALAPPDATA%\WsaWhp\runtime`（自动经 `dumpbin /dependents` 门控 0 个 Debug CRT DLL/导入）：
 
 ```powershell
+# 若需通过本机 HTTP/HTTPS 代理首次拉取 r8brain-free-src 源码，可先在当前终端临时设置 $env:HTTPS_PROXY（切勿写入脚本）
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\whp\build-whp-runtime.ps1
 ```
 
@@ -1264,9 +1265,12 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-e1.ps1 `
   -LogDir "$env:LOCALAPPDATA\WsaWhp\logs\g5-e1-release" `
   -NoConsole
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-g5.ps1
+
+# H1（MSIX 安装包瘦身与运行时洁净化：0 Debug CRT、userdata.img.gz 流式稀疏解压、WindowsApps < 3.2 GiB、坏包拦截与升级保数据）验收
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-h1.ps1
 ```
 
-### 15.5 本地/侧载 MSIX 打包、签名、安装、原地升级与卸载（G5，100% 只读 `os.img`）
+### 15.5 本地/侧载 MSIX 打包、签名、安装、原地升级与卸载（G5 / H1，100% 只读 `os.img` + 压缩 `userdata.img.gz`）
 
 1. **[WSL]** 按第 4.10 节构建并审计 `aosp_whp_x86_64-cp4a-user`（`audit-whp-release.sh` 8/8 PASS），由 `tools/package-whp-aosp.sh` 导出 `os_readonly=1` 的纯发行镜像包至 `%LOCALAPPDATA%\WsaWhp\images\d1-release`（0 ADB、0 测试 APK；`os.img` 仅含 8 个只读 EROFS 分区，`metadata`/`misc`/`frp` 并入独立稀疏 `userdata.img`）。
 2. **[Windows 管理员，仅首次信任本地签名公钥]** 生成仓库外自签名证书（`%LOCALAPPDATA%\WsaWhp\certs\`，严禁落盘于 Git 仓库）并将公钥 `.cer` 导入本机 `LocalMachine\TrustedPeople`：
@@ -1275,7 +1279,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-g5.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\msix\new-wsa-dev-cert.ps1 -TrustLocalMachine
 ```
 
-3. **[Windows 普通用户 Medium Integrity]** 打包并签名 MSIX 安装包、侧载安装（或新版本原地覆盖升级并保留 `%LOCALAPPDATA%\Packages\<PFN>\LocalState\disks\userdata.img`），使用完可干净卸载：
+3. **[Windows 普通用户 Medium Integrity]** 打包并签名瘦身 MSIX 安装包（`build-wsa-msix.ps1` 自动校验 `runtime\` 0 Debug CRT DLL 并将 `4,280 MiB` 空白 `userdata.img` 模板压缩为 `~4.16 MiB` 的 `images\userdata.img.gz`，安装后 `WindowsApps` 体积约 `2.75 GiB`，首次启动流式解压至稀疏 `LocalState\disks\userdata.img`）、侧载安装或原地覆盖升级，使用完可干净卸载：
 
 ```powershell
 # 打包并 Authenticode SHA-256 签名（输出至 %LOCALAPPDATA%\WsaWhp\msix\WsaWhp_<Version>_x64.msix）

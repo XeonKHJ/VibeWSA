@@ -130,7 +130,7 @@ try {
     Copy-Item -LiteralPath $DaemonExe -Destination (Join-Path $StageDir "wsa-daemon.exe") -Force
     Copy-Item -LiteralPath $CtlExe -Destination (Join-Path $StageDir "wsa-ctl.exe") -Force
 
-    # 3c. WHP runtime (crosvm.exe + all staged runtime DLLs including gfxstream_backend.dll, libslirp-0.dll, r8Brain.dll & its CRT DLLs)
+    # 3c. WHP runtime (crosvm.exe + Release runtime DLLs; strictly forbid Debug CRT DLLs!)
     $StageRuntime = Join-Path $StageDir "runtime"
     New-Item -ItemType Directory -Force -Path $StageRuntime | Out-Null
     foreach ($reqRt in @("crosvm.exe", "gfxstream_backend.dll", "libslirp-0.dll", "r8Brain.dll")) {
@@ -138,6 +138,24 @@ try {
         if (-not (Test-Path $srcReq)) {
             throw "Missing WHP runtime binary: $srcReq"
         }
+    }
+    $forbiddenDebugDlls = @(
+        "ucrtbased.dll",
+        "vcruntime140d.dll",
+        "vcruntime140_1d.dll",
+        "msvcp140d.dll",
+        "msvcp140_1d.dll",
+        "concrt140d.dll",
+        "vccorlib140d.dll"
+    )
+    $foundDebugDlls = @()
+    Get-ChildItem -LiteralPath $RuntimeDir -Filter "*.dll" -File | ForEach-Object {
+        if ($forbiddenDebugDlls -contains $_.Name.ToLowerInvariant()) {
+            $foundDebugDlls += $_.Name
+        }
+    }
+    if ($foundDebugDlls.Count -gt 0) {
+        throw "Forbidden Debug CRT DLL(s) present in runtime dir ($RuntimeDir): $($foundDebugDlls -join ', '). Rebuild WHP runtime with Release r8Brain.dll first."
     }
     Copy-OrHardlink (Join-Path $RuntimeDir "crosvm.exe") (Join-Path $StageRuntime "crosvm.exe")
     Get-ChildItem -LiteralPath $RuntimeDir -Filter "*.dll" -File | ForEach-Object {
@@ -150,16 +168,82 @@ try {
         }
     }
 
-    # 3d. Read-only Android 17 OS image & template userdata.img (strictly excluding adb.exe / apks)
+    # 3d. Read-only Android 17 OS image & gzip-compressed userdata.img.gz template (strictly excluding adb.exe / apks)
+    # Compressing blank sparse userdata.img (4.28 GiB -> ~few MiB .gz) keeps installed WindowsApps footprint ~2.7 GiB
+    # instead of ~6.9 GiB because AppxDeployment expands uncompressed files without NTFS sparse flags.
     $StageImages = Join-Path $StageDir "images"
     New-Item -ItemType Directory -Force -Path $StageImages | Out-Null
-    foreach ($imgFile in @("kernel", "initrd.img", "kernel-cmdline.txt", "os.img", "userdata.img", "manifest.txt", "SHA256SUMS")) {
+    foreach ($imgFile in @("kernel", "initrd.img", "kernel-cmdline.txt", "os.img")) {
         $srcImg = Join-Path $ImageDir $imgFile
         if (-not (Test-Path $srcImg)) {
             throw "Missing required WHP image file: $srcImg"
         }
         Copy-OrHardlink $srcImg (Join-Path $StageImages $imgFile)
     }
+
+    $srcUserdata = Join-Path $ImageDir "userdata.img"
+    if (-not (Test-Path $srcUserdata)) {
+        throw "Missing required WHP userdata template: $srcUserdata"
+    }
+    $userdataRawBytes = (Get-Item -LiteralPath $srcUserdata).Length
+    $stagedUserdataGz = Join-Path $StageImages "userdata.img.gz"
+
+    $shaRaw = [System.Security.Cryptography.SHA256]::Create()
+    $inFs = [System.IO.File]::OpenRead($srcUserdata)
+    $outFs = [System.IO.File]::Create($stagedUserdataGz)
+    $gzStream = New-Object System.IO.Compression.GZipStream($outFs, [System.IO.Compression.CompressionLevel]::Optimal, $true)
+    try {
+        $buf = New-Object byte[] (4 * 1024 * 1024)
+        while ($true) {
+            $n = $inFs.Read($buf, 0, $buf.Length)
+            if ($n -le 0) { break }
+            [void]$shaRaw.TransformBlock($buf, 0, $n, $null, 0)
+            $gzStream.Write($buf, 0, $n)
+        }
+        [void]$shaRaw.TransformFinalBlock($buf, 0, 0)
+    } finally {
+        $gzStream.Dispose()
+        $outFs.Dispose()
+        $inFs.Dispose()
+    }
+    $computedUserdataSha = ([BitConverter]::ToString($shaRaw.Hash).Replace("-", "").ToLowerInvariant())
+    $shaRaw.Dispose()
+    if ($imgKv.ContainsKey("userdata_img_sha256") -and $imgKv["userdata_img_sha256"] -ne $computedUserdataSha) {
+        throw "userdata.img SHA-256 mismatch against manifest.txt: manifest=$($imgKv['userdata_img_sha256']), actual=$computedUserdataSha"
+    }
+    $userdataGzBytes = (Get-Item -LiteralPath $stagedUserdataGz).Length
+    $userdataGzSha = (Get-FileHash -LiteralPath $stagedUserdataGz -Algorithm SHA256).Hash.ToLowerInvariant()
+
+    # Write staged manifest.txt & SHA256SUMS reflecting compressed userdata.img.gz without modifying source ImageDir.
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $manifestLines = [System.Collections.Generic.List[string]]::new()
+    foreach ($ln in (Get-Content -LiteralPath $ImgManifestPath)) {
+        if ($ln -notmatch "^(userdata_template_compressed|userdata_img_bytes|userdata_img_gz_sha256)=") {
+            $manifestLines.Add($ln)
+        }
+    }
+    if (-not $imgKv.ContainsKey("userdata_img_sha256")) {
+        $manifestLines.Add("userdata_img_sha256=$computedUserdataSha")
+    }
+    $manifestLines.Add("userdata_template_compressed=gzip")
+    $manifestLines.Add("userdata_img_bytes=$userdataRawBytes")
+    $manifestLines.Add("userdata_img_gz_sha256=$userdataGzSha")
+    [System.IO.File]::WriteAllText((Join-Path $StageImages "manifest.txt"), (($manifestLines -join "`n") + "`n"), $utf8NoBom)
+
+    $srcShaPath = Join-Path $ImageDir "SHA256SUMS"
+    if (Test-Path $srcShaPath) {
+        $shaLines = [System.Collections.Generic.List[string]]::new()
+        foreach ($ln in (Get-Content -LiteralPath $srcShaPath)) {
+            if ($ln -notmatch "\s+userdata\.img(\.gz)?$") {
+                $shaLines.Add($ln)
+            }
+        }
+        $shaLines.Add("$userdataGzSha  userdata.img.gz")
+        [System.IO.File]::WriteAllText((Join-Path $StageImages "SHA256SUMS"), (($shaLines -join "`n") + "`n"), $utf8NoBom)
+    }
+
+    $stagedPayloadBytes = (Get-ChildItem -LiteralPath $StageDir -Recurse -File | Measure-Object -Property Length -Sum).Sum
+    $stagedImagesBytes = (Get-ChildItem -LiteralPath $StageImages -Recurse -File | Measure-Object -Property Length -Sum).Sum
 
     # 3e. Generate clean visual tile PNG assets (44x44, 50x50, 150x150, 310x150)
     Add-Type -AssemblyName System.Drawing
@@ -265,6 +349,12 @@ try {
         signerThumbprint = $sig.SignerCertificate.Thumbprint
         imageBuildType = $imgKv["build_type"]
         osReadOnly = ($imgKv["os_readonly"] -eq "1")
+        userdataTemplateCompressed = "gzip"
+        userdataRawBytes = $userdataRawBytes
+        userdataGzBytes = $userdataGzBytes
+        stagedImagesBytes = $stagedImagesBytes
+        stagedPayloadBytes = $stagedPayloadBytes
+        debugCrtDllCount = 0
     }
     $outObj | ConvertTo-Json -Compress
 } finally {

@@ -1,4 +1,5 @@
 #include "VmSupervisor.h"
+#include "../core/GzipStream.h"
 #include "../core/TextUtil.h"
 #include "../core/WhpPreflight.h"
 
@@ -67,6 +68,8 @@ struct ImageManifestFlags
 {
     bool osReadOnly = false;
     bool isUserRelease = false;
+    uint64_t userdataImgBytes = 0;
+    std::string userdataImgSha256;
 };
 
 ImageManifestFlags ReadImageManifestFlags(const std::filesystem::path& imageDir)
@@ -91,6 +94,21 @@ ImageManifestFlags ReadImageManifestFlags(const std::filesystem::path& imageDir)
         else if (line == "build_type=user")
         {
             flags.isUserRelease = true;
+        }
+        else if (line.rfind("userdata_img_bytes=", 0) == 0)
+        {
+            try
+            {
+                flags.userdataImgBytes = std::stoull(line.substr(19));
+            }
+            catch (...)
+            {
+                flags.userdataImgBytes = 0;
+            }
+        }
+        else if (line.rfind("userdata_img_sha256=", 0) == 0)
+        {
+            flags.userdataImgSha256 = line.substr(20);
         }
     }
     return flags;
@@ -357,6 +375,12 @@ std::filesystem::path VmSupervisor::ActiveUserdataImgPath() const
     return m_activeUserdataImg;
 }
 
+std::string VmSupervisor::UserdataInitSource() const
+{
+    std::lock_guard lk(m_mutex);
+    return m_userdataInitSource;
+}
+
 bool VmSupervisor::IsRunning() const noexcept
 {
     std::lock_guard lk(m_mutex);
@@ -422,9 +446,40 @@ void VmSupervisor::Start()
     }
 
     const auto dataImg = m_config.diskDir / L"userdata.img";
-    if (!std::filesystem::is_regular_file(dataImg) && m_config.diskDir != m_config.imageDir)
+    m_userdataInitSource = "existing";
+    m_userdataInitElapsedMs.store(0, std::memory_order_release);
+    m_userdataInitSparseWrittenBytes.store(0, std::memory_order_release);
+    if (!std::filesystem::is_regular_file(dataImg))
     {
-        InitializeSparseUserdataIfMissing(m_config.imageDir / L"userdata.img", dataImg);
+        const auto compressedTemplate = m_config.imageDir / L"userdata.img.gz";
+        if (std::filesystem::is_regular_file(compressedTemplate))
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto res = wsa::gzip::DecompressGzipToSparseFile(
+                compressedTemplate,
+                dataImg,
+                manifestFlags.userdataImgBytes,
+                manifestFlags.userdataImgSha256);
+            const auto ms = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count());
+            m_userdataInitSource = "gzip";
+            m_userdataInitElapsedMs.store(ms, std::memory_order_release);
+            m_userdataInitSparseWrittenBytes.store(res.nonZeroBytesWritten, std::memory_order_release);
+            std::cout << "daemon_userdata_initialized path=" << dataImg.string()
+                      << " source=gzip uncompressed_bytes=" << res.uncompressedBytes
+                      << " sparse_written_bytes=" << res.nonZeroBytesWritten
+                      << " elapsed_ms=" << ms
+                      << " sha256=" << res.sha256Hex << '\n';
+        }
+        else if (m_config.diskDir != m_config.imageDir)
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            InitializeSparseUserdataIfMissing(m_config.imageDir / L"userdata.img", dataImg);
+            const auto ms = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0).count());
+            m_userdataInitSource = "copy";
+            m_userdataInitElapsedMs.store(ms, std::memory_order_release);
+        }
     }
 
     for (const auto& req : {crosvmExe, kernelPath, initrdPath, osImg, dataImg, cmdlinePath})

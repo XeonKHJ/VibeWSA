@@ -79,6 +79,7 @@
     <ClCompile Include="..\core\NetControl.cpp" />
     <ClCompile Include="..\core\GeometryTxEngine.cpp" />
     <ClCompile Include="..\core\DaemonRpc.cpp" />
+    <ClCompile Include="..\core\GzipStream.cpp" />
     <ClCompile Include="..\core\PackagePaths.cpp" />
     <ClCompile Include="..\core\WhpPreflight.cpp" />
   </ItemGroup>
@@ -97,6 +98,7 @@
     <ClInclude Include="..\core\NetControl.h" />
     <ClInclude Include="..\core\GeometryTxEngine.h" />
     <ClInclude Include="..\core\DaemonRpc.h" />
+    <ClInclude Include="..\core\GzipStream.h" />
     <ClInclude Include="..\core\PackagePaths.h" />
     <ClInclude Include="..\core\WhpPreflight.h" />
   </ItemGroup>

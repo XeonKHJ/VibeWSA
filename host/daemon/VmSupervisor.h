@@ -66,6 +66,9 @@ public:
     std::filesystem::path ActiveOsImgPath() const;
     std::filesystem::path ActiveUserdataImgPath() const;
     bool IsOsMountedReadOnly() const noexcept { return m_osReadOnly.load(std::memory_order_acquire); }
+    std::string UserdataInitSource() const;
+    uint64_t UserdataInitElapsedMs() const noexcept { return m_userdataInitElapsedMs.load(std::memory_order_acquire); }
+    uint64_t UserdataInitSparseWrittenBytes() const noexcept { return m_userdataInitSparseWrittenBytes.load(std::memory_order_acquire); }
 
     std::vector<DWORD> ListCrosvmTreePids() const;
     RamSnapshot QueryCrosvmRam() const;
@@ -86,6 +89,9 @@ private:
     HANDLE m_proc = nullptr;
     std::filesystem::path m_activeOsImg;
     std::filesystem::path m_activeUserdataImg;
+    std::string m_userdataInitSource{"existing"};
+    std::atomic<uint64_t> m_userdataInitElapsedMs{0};
+    std::atomic<uint64_t> m_userdataInitSparseWrittenBytes{0};
     std::atomic<bool> m_osReadOnly{false};
     bool m_isReleaseUserBuild = false;
     std::atomic<uint32_t> m_crosvmPid{0};
