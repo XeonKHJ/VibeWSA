@@ -79,6 +79,7 @@ final class AppOperations {
     private final InputInjector inputInjector;
     private final ClipboardController clipboardController;
     private final SharedFolderController sharedFolderController;
+    private final GmsGovernor gmsGovernor;
     private final Object proxyLock = new Object();
     private ProxyTunnel proxyTunnel;
 
@@ -90,6 +91,19 @@ final class AppOperations {
         inputInjector = new InputInjector(context);
         clipboardController = new ClipboardController(context);
         sharedFolderController = new SharedFolderController(context);
+        gmsGovernor = new GmsGovernor(context);
+    }
+
+    GmsGovernor gmsGovernor() {
+        return gmsGovernor;
+    }
+
+    JSONObject getGmsStatus(JSONObject request) {
+        return gmsGovernor.getStatus(request);
+    }
+
+    JSONObject setGmsControl(JSONObject request) throws BridgeError {
+        return gmsGovernor.handleControl(request);
     }
 
     /** Result of a successful launch. */
@@ -409,14 +423,18 @@ final class AppOperations {
         if (!activity.isEmpty()) {
             String cls = activity.startsWith(".") ? packageName + activity : activity;
             try {
-                ActivityInfo ai = pm.getActivityInfo(new ComponentName(packageName, cls), 0);
+                ActivityInfo ai = pm.getActivityInfo(
+                        new ComponentName(packageName, cls),
+                        PackageManager.MATCH_DISABLED_COMPONENTS);
                 drawable = ai.loadIcon(pm);
             } catch (PackageManager.NameNotFoundException ignored) {
             }
         }
         if (drawable == null) {
             try {
-                drawable = pm.getApplicationIcon(packageName);
+                ApplicationInfo ai = pm.getApplicationInfo(
+                        packageName, PackageManager.MATCH_DISABLED_COMPONENTS);
+                drawable = ai.loadIcon(pm);
             } catch (PackageManager.NameNotFoundException e) {
                 throw new BridgeError("PACKAGE_NOT_FOUND", "package not installed: " + packageName, false);
             }
@@ -583,10 +601,21 @@ final class AppOperations {
                 state);
     }
 
-    JSONArray listLaunchableApps() {
+    JSONArray listLaunchableApps(int protocolMinor) {
         PackageManager pm = context.getPackageManager();
         Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
-        List<ResolveInfo> resolved = pm.queryIntentActivities(launcher, PackageManager.MATCH_ALL);
+        List<ResolveInfo> resolved = new ArrayList<>(
+                pm.queryIntentActivities(launcher, PackageManager.MATCH_ALL));
+        // Keep Google Play Store visible in Launcher/Start Menu even while Stage 2 disabled (0 RAM)
+        // so clicking its shortcut transparently re-enables GMS via GmsGovernor.onWindowOpening().
+        if (gmsGovernor.isPackageInstalled(GmsGovernor.PKG_VENDING)) {
+            Intent vendingLauncher = new Intent(Intent.ACTION_MAIN)
+                    .addCategory(Intent.CATEGORY_LAUNCHER)
+                    .setPackage(GmsGovernor.PKG_VENDING);
+            resolved.addAll(pm.queryIntentActivities(
+                    vendingLauncher,
+                    PackageManager.MATCH_ALL | PackageManager.MATCH_DISABLED_COMPONENTS));
+        }
         List<JSONObject> entries = new ArrayList<>();
         Set<String> seen = new HashSet<>();
         String selfPkg = context.getPackageName();
@@ -608,7 +637,8 @@ final class AppOperations {
             long versionCode = 0L;
             boolean isSystem = false;
             try {
-                PackageInfo pi = pm.getPackageInfo(pkg, 0);
+                PackageInfo pi = pm.getPackageInfo(
+                        pkg, PackageManager.MATCH_DISABLED_COMPONENTS);
                 versionCode = pi.getLongVersionCode();
                 if (pi.applicationInfo != null) {
                     isSystem = (pi.applicationInfo.flags & ApplicationInfo.FLAG_SYSTEM) != 0
@@ -617,12 +647,19 @@ final class AppOperations {
             } catch (PackageManager.NameNotFoundException ignored) {
             }
             try {
-                entries.add(new JSONObject()
+                JSONObject item = new JSONObject()
                         .put("packageName", pkg)
                         .put("activity", act)
                         .put("label", label)
                         .put("versionCode", versionCode)
-                        .put("isSystem", isSystem));
+                        .put("isSystem", isSystem);
+                if (protocolMinor >= 11) {
+                    GmsGovernor.DetectionResult det = gmsGovernor.inspectPackage(pkg);
+                    item.put("detectedRequiresGms", det.detectedRequiresGms)
+                            .put("gmsPolicy", det.policy)
+                            .put("effectiveRequiresGms", det.effectiveRequiresGms);
+                }
+                entries.add(item);
             } catch (JSONException ignored) {
                 // Skip malformed entry.
             }

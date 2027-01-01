@@ -51,6 +51,12 @@ public:
     /** Call whenever window count changes (resets idle timer or deflates immediately). */
     void NotifyWindowActivity();
 
+    /** Optional hook invoked right before idle balloon reclaim (e.g. Stage 2 GMS disable). */
+    void SetBeforeIdleReclaimCallback(std::function<void()> cb)
+    {
+        m_beforeIdleReclaim = std::move(cb);
+    }
+
     bool IsIdleReclaimed() const noexcept
     {
         return m_reclaimed.load(std::memory_order_acquire);
@@ -59,6 +65,7 @@ public:
 private:
     VmSupervisor& m_vm;
     ActiveWindowCountFn m_activeWindowCountFn;
+    std::function<void()> m_beforeIdleReclaim;
     uint32_t m_idleReclaimSeconds;
     uint32_t m_minGuestHeadroomMb;
 

@@ -219,4 +219,10 @@ private:
         const winrt::Windows::Data::Json::JsonObject& req);
     winrt::Windows::Data::Json::JsonObject HandleNotificationsDismiss(
         const winrt::Windows::Data::Json::JsonObject& req);
+
+    // Optional GMS Lifecycle & Two-Stage Memory Governance RPCs (H3 / Protocol v1.11)
+    winrt::Windows::Data::Json::JsonObject HandleGmsStatus(
+        const winrt::Windows::Data::Json::JsonObject& req);
+    winrt::Windows::Data::Json::JsonObject HandleGmsControl(
+        const winrt::Windows::Data::Json::JsonObject& req);
 };

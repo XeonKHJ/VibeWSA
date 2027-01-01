@@ -1329,6 +1329,39 @@ wsa-ctl.exe addon enable arm64 --restart
 wsa-ctl.exe addon uninstall arm64 --restart
 ```
 
+### 15.5.2 H3：纯 Windows 可选精简 Google Play + GMS 插件与两阶段内存治理（协议 v1.11，无需 WSL）
+
+与 H2 共享只读 EROFS/`overlayfs` 扩展盘机制（安装 `arm64` 与 `gms` 时自动合并为 `LocalState\addons\active-addons.img` 而不改动 `WindowsApps\...\os.img`）。**认证边界**：开源自签虚拟化环境不支持依赖硬件强认证的 Play Integrity `MEETS_DEVICE_INTEGRITY` / `MEETS_STRONG_INTEGRITY` 与 Widevine L1。
+
+```powershell
+# 在线从官方 Google Android 17 google_apis_playstore 镜像构建最小 Pico/Core gms-addon.img（必须显式同意许可）
+wsa-ctl.exe addon install gms --accept-license --restart
+
+# 或从本地已下载的官方 PlayStore ZIP 离线构建（纯 Windows，0 WSL）
+wsa-ctl.exe addon install gms --source "$env:LOCALAPPDATA\WsaWhp\downloads\x86_64-37.2_r08.zip" --restart
+
+# 查询 GMS 状态（进程数、cgroup v2 冻结数、VmRSS / VmSwap、zram0 与上次温恢复延迟）
+wsa-ctl.exe gms status
+wsa-ctl.exe gms status --package org.example.app
+
+# 单应用 3 态持久化策略（auto | force_on | force_off）与两阶段空闲阈值（单位：秒）
+wsa-ctl.exe gms policy org.example.app force_off
+wsa-ctl.exe gms policy org.example.app auto
+wsa-ctl.exe gms config --freeze-delay 30 --disable-delay 300
+
+# 手动控制（freeze 冷冻+MADV_PAGEOUT 换出，unfreeze 温恢复，disable 0 进程 0 RAM，auto 交回自动治理）
+wsa-ctl.exe gms freeze
+wsa-ctl.exe gms unfreeze
+wsa-ctl.exe gms disable
+wsa-ctl.exe gms auto
+
+# 彻底卸载 GMS 插件并还原（不影响已安装的 arm64 插件）
+wsa-ctl.exe addon uninstall gms --restart
+
+# 运行完整 H3 验收（普通用户 Medium Integrity，0 ADB，建议先执行 wsl --shutdown）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-h3.ps1
+```
+
 ### 15.6 G6：物理硬件边界核查与复验前置检测
 
 在具备对应物理外设（固定非 DRR 120 Hz 显示器、NVIDIA/AMD 独显或双卡、实体触控/数位笔、多 DPI 双屏）的宿主机上，可先以只读方式运行普通用户硬件拓扑探测脚本（不改动显示设置），确认哪些 G6 子项具备物理测试条件：

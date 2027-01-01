@@ -151,6 +151,16 @@ BalloonSnapshot MemoryGovernor::QueryStats() const
 
 BalloonSnapshot MemoryGovernor::ReclaimIdle(uint32_t explicitTargetMb)
 {
+    if (m_beforeIdleReclaim && m_vm.IsRunning())
+    {
+        try
+        {
+            m_beforeIdleReclaim();
+        }
+        catch (...)
+        {
+        }
+    }
     std::lock_guard lk(m_opMutex);
     auto before = QueryStats();
     if (!m_vm.IsRunning())

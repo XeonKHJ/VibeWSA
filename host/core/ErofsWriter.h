@@ -104,4 +104,32 @@ private:
     std::unique_ptr<Node> m_root;
 };
 
+struct ErofsDirEntry
+{
+    std::string name;
+    uint8_t fileType{0};  // 1=reg, 2=dir, 7=symlink
+    uint64_t size{0};
+};
+
+// Pure-Windows read-only Linux EROFS v1 reader supporting compact (32B) and extended (64B) inodes,
+// FLAT_PLAIN, FLAT_INLINE, and COMPRESSED_COMPACT (2B/4B) LZ4 pclusters (used to unpack official
+// Android 17 Google APEX payloads such as com.google.android.gmssystem*.apex -> apex_payload.img).
+class ErofsImageReader
+{
+public:
+    explicit ErofsImageReader(const std::filesystem::path& imagePath);
+    ~ErofsImageReader();
+
+    ErofsImageReader(const ErofsImageReader&) = delete;
+    ErofsImageReader& operator=(const ErofsImageReader&) = delete;
+
+    std::vector<ErofsDirEntry> ListDir(const std::string& absPath) const;
+    std::vector<uint8_t> ReadFileBytes(const std::string& absPath) const;
+    void ExtractFileToDisk(const std::string& absPath, const std::filesystem::path& dstPath) const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> m_impl;
+};
+
 }  // namespace wsa::erofs

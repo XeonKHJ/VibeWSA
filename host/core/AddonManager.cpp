@@ -876,6 +876,92 @@ std::string SanitizeDownloadFileName(const std::string& url, const std::string& 
     return base;
 }
 
+bool ContainsIgnoreCase(std::string_view hay, std::string_view needle)
+{
+    if (needle.empty()) return true;
+    const std::string h = ToLowerAscii(std::string(hay));
+    const std::string n = ToLowerAscii(std::string(needle));
+    return h.find(n) != std::string::npos;
+}
+
+bool IsAllowedGmsAppDir(const std::string& dirName)
+{
+    if (StartsWith(dirName, "PrebuiltGmsCore") || StartsWith(dirName, "GmsCore"))
+    {
+        return true;
+    }
+    static const char* const kAllowed[] = {
+        "Phonesky",
+        "GoogleServicesFramework",
+        "GoogleLoginService",
+        "GooglePartnerSetup",
+        "PartnerSetupPrebuilt",
+        "GoogleOneTimeInitializer",
+        "ConfigUpdater",
+        "GoogleExtServices",
+        "AndroidPlatformServices",
+    };
+    for (const char* a : kAllowed)
+    {
+        if (dirName == a) return true;
+    }
+    return false;
+}
+
+bool IsExcludedGmsConfigName(const std::string& name)
+{
+    static const char* const kExcluded[] = {
+        "setupwizard",
+        "velvet",
+        "wellbeing",
+        "androidauto",
+        "gearhead",
+        "pixel",
+        "turbo",
+        "safetyhub",
+        "youtube",
+        "chrome",
+        "maps",
+        "photos",
+        "gmail",
+        "drive",
+        "calendar",
+        "dialer",
+        "contacts",
+        "messaging",
+        "gboard",
+        "latinime",
+    };
+    for (const char* ex : kExcluded)
+    {
+        if (ContainsIgnoreCase(name, ex)) return true;
+    }
+    return false;
+}
+
+bool IsAllowedGmsConfigFile(const std::string& name)
+{
+    if (!EndsWithIgnoreCase(name, ".xml")) return false;
+    if (IsExcludedGmsConfigName(name)) return false;
+    return ContainsIgnoreCase(name, "google")
+        || ContainsIgnoreCase(name, "gms")
+        || ContainsIgnoreCase(name, "vending")
+        || ContainsIgnoreCase(name, "phonesky")
+        || ContainsIgnoreCase(name, "play")
+        || ContainsIgnoreCase(name, "gsf");
+}
+
+bool IsAllowedGmsSharedLib(const std::string& name)
+{
+    if (!EndsWithIgnoreCase(name, ".so")) return false;
+    if (StartsWith(name, "libgoogletest")) return false;
+    return StartsWith(name, "libgmscore")
+        || StartsWith(name, "libconscrypt_gmscore")
+        || StartsWith(name, "libcronet")
+        || StartsWith(name, "libvending")
+        || StartsWith(name, "libgoogle");
+}
+
 std::string BuildDefaultBinfmtRc()
 {
     return "# WSA ARM64 binfmt_misc registration\n"
@@ -1777,6 +1863,641 @@ AddonRecord AddonManager::InstallArm64Addon(const InstallOptions& opts)
             rec.imageSizeBytes,
             "Installed arm64-addon.img (" + std::to_string(rec.fileCount) + " files, "
                 + std::to_string(proxyCount) + " proxies)");
+        return rec;
+    }
+    catch (const std::exception& e)
+    {
+        emitProgress("error", 0, 0, e.what());
+        throw;
+    }
+}
+
+AddonRecord AddonManager::InstallGmsAddon(const InstallOptions& opts)
+{
+    std::filesystem::create_directories(m_addonsDir);
+    auto emitProgress = [&](std::string stage, uint64_t done, uint64_t total, std::string detail) {
+        AddonProgress p{};
+        p.addonId = "gms";
+        p.stage = std::move(stage);
+        p.bytesDone = done;
+        p.bytesTotal = total;
+        p.percent = (total > 0) ? (100.0 * static_cast<double>(done) / static_cast<double>(total)) : 0.0;
+        p.detail = std::move(detail);
+        WriteProgress(p);
+        if (opts.onProgress) opts.onProgress(p);
+    };
+
+    TempDirGuard workGuard{m_addonsDir / Widen(".work_gms_" + MakeRandomHex8())};
+    std::filesystem::create_directories(workGuard.dir);
+    const auto stageDir = workGuard.dir / L"gms_stage";
+    std::filesystem::create_directories(stageDir);
+
+    std::filesystem::path sourcePath = opts.localSourcePath;
+    std::string sourceLabel;
+    std::map<std::string, std::string> externalProps;
+
+    try
+    {
+        if (sourcePath.empty())
+        {
+            if (!opts.acceptLicense)
+            {
+                throw std::runtime_error(
+                    "downloading official Google Play & GMS components from Google Android SDK "
+                    "(google_apis_playstore) requires explicit user consent (--accept-license); "
+                    "note that sideloaded WSA does not pass hardware-backed Play Integrity "
+                    "(MEETS_DEVICE / STRONG_INTEGRITY)");
+            }
+            emitProgress("catalog", 0, 0, "Querying official Google Android 17 PlayStore SDK catalog...");
+            const auto cat = QueryOfficialAndroid17Catalog("android-" + opts.expectedSdk);
+            sourceLabel = cat.downloadUrl;
+
+            const auto cacheDir = opts.downloadCacheDir.empty() ? (workGuard.dir / L"dl") : opts.downloadCacheDir;
+            std::filesystem::create_directories(cacheDir);
+            const std::string zipName = SanitizeDownloadFileName(cat.downloadUrl, "android-37-x86_64.zip");
+            const auto zipFile = cacheDir / Widen(zipName);
+
+            bool cachedValid = false;
+            if (std::filesystem::is_regular_file(zipFile)
+                && std::filesystem::file_size(zipFile) == cat.sizeBytes)
+            {
+                emitProgress("verifying", 0, cat.sizeBytes, "Verifying cached official archive SHA-1...");
+                if (Sha1File(zipFile) == cat.sha1Hex)
+                {
+                    cachedValid = true;
+                }
+            }
+            if (!cachedValid)
+            {
+                emitProgress("downloading", 0, cat.sizeBytes, "Downloading " + zipName + " from dl.google.com...");
+                WinHttpDownloadToFile(
+                    Widen(cat.downloadUrl),
+                    zipFile,
+                    cat.sizeBytes,
+                    cat.sha1Hex,
+                    [&](uint64_t done, uint64_t total) {
+                        emitProgress("downloading", done, total, "Downloading " + zipName);
+                    });
+            }
+            sourcePath = zipFile;
+        }
+        else
+        {
+            if (!std::filesystem::exists(sourcePath))
+            {
+                throw std::runtime_error("local GMS addon source not found: " + sourcePath.string());
+            }
+            sourceLabel = "local:" + sourcePath.filename().string();
+        }
+
+        std::filesystem::path imgOrDirPath = sourcePath;
+        if (std::filesystem::is_regular_file(sourcePath) && EndsWithIgnoreCase(sourcePath.string(), ".zip"))
+        {
+            emitProgress("extracting", 0, 100, "Inspecting official PlayStore system image ZIP...");
+            wsa::ext4::ZipArchiveReader zip(sourcePath);
+            if (const auto* bp = zip.FindSuffix("build.prop"))
+            {
+                const auto bpBytes = zip.ReadEntryBytes(*bp);
+                externalProps = ParseBuildProps(
+                    std::string_view(reinterpret_cast<const char*>(bpBytes.data()), bpBytes.size()));
+            }
+            const auto* sysEnt = zip.FindSuffix("system.img");
+            if (!sysEnt)
+            {
+                throw std::runtime_error("ZIP archive does not contain system.img: " + sourcePath.string());
+            }
+            const auto extractedImg = workGuard.dir / L"system.img";
+            zip.ExtractEntryToFile(
+                *sysEnt,
+                extractedImg,
+                [&](uint64_t done, uint64_t total) {
+                    emitProgress("extracting", done, total, "Extracting system.img from official PlayStore ZIP...");
+                });
+            imgOrDirPath = extractedImg;
+        }
+
+        emitProgress("verifying", 0, 100, "Extracting minimal Pico/Core GMS payload (excluding bloatware)...");
+        wsa::erofs::ErofsBuilder erofs("wsa_gms_addon");
+        std::vector<std::pair<std::string, std::string>> regularSums;
+        std::map<std::string, std::string> props = externalProps;
+        std::vector<std::string> extractedPackages;
+        uint32_t symlinkCount = 0;
+        uint32_t stagedCounter = 0;
+        bool hasGmsCore = false;
+        bool hasPhonesky = false;
+        bool hasGsf = false;
+
+        auto recordPackageHit = [&](const std::string& dirName) {
+            if (dirName == "Phonesky") hasPhonesky = true;
+            if (dirName == "GoogleServicesFramework") hasGsf = true;
+            extractedPackages.push_back(dirName);
+        };
+
+        auto addBytesChecked = [&](const std::string& dstAbsPath, std::vector<uint8_t> bytes, uint16_t mode) {
+            if (bytes.empty()) return;
+            const std::string h = Sha256Bytes(bytes.data(), bytes.size());
+            regularSums.emplace_back(dstAbsPath, h);
+            const std::string ctx =
+                wsa::erofs::ErofsBuilder::DefaultSelinuxContextForPath(dstAbsPath, wsa::erofs::EntryType::RegularFile);
+            erofs.AddFileBytes(dstAbsPath, std::move(bytes), mode, ctx);
+        };
+
+        auto addStagedDiskFile = [&](const std::string& dstAbsPath, const std::filesystem::path& diskPath, uint16_t mode) {
+            const std::string h = Sha256File(diskPath);
+            regularSums.emplace_back(dstAbsPath, h);
+            const std::string ctx =
+                wsa::erofs::ErofsBuilder::DefaultSelinuxContextForPath(dstAbsPath, wsa::erofs::EntryType::RegularFile);
+            erofs.AddFileFromDisk(dstAbsPath, diskPath, mode, ctx);
+        };
+
+        if (std::filesystem::is_directory(imgOrDirPath))
+        {
+            // Local staged directory mode (e.g. directory containing product/priv-app/{PrebuiltGmsCore,Phonesky,...}).
+            std::function<void(const std::filesystem::path&, const std::string&, int)> walkGmsDir =
+                [&](const std::filesystem::path& curFs, const std::string& curAbs, int depth) {
+                    if (depth > 32)
+                    {
+                        throw std::runtime_error("GMS local staging directory recursion depth exceeded");
+                    }
+                    std::vector<std::filesystem::directory_entry> items;
+                    for (const auto& de : std::filesystem::directory_iterator(curFs)) items.push_back(de);
+                    std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) {
+                        return a.path().filename().wstring() < b.path().filename().wstring();
+                    });
+                    for (const auto& de : items)
+                    {
+                        const std::string name = Narrow(de.path().filename().wstring());
+                        if (name == "oat") continue;
+                        const std::string childAbs = curAbs + "/" + name;
+                        if (de.is_directory())
+                        {
+                            if ((curAbs == "/product/priv-app" || curAbs == "/product/app"
+                                 || curAbs == "/system_ext/priv-app" || curAbs == "/system_ext/app"
+                                 || curAbs == "/system/priv-app" || curAbs == "/system/app")
+                                && !IsAllowedGmsAppDir(name))
+                            {
+                                continue;
+                            }
+                            if (curAbs == "/product/priv-app" || curAbs == "/product/app"
+                                || curAbs == "/system_ext/priv-app" || curAbs == "/system_ext/app"
+                                || curAbs == "/system/priv-app" || curAbs == "/system/app")
+                            {
+                                recordPackageHit(name);
+                            }
+                            erofs.AddDirectory(
+                                childAbs,
+                                0755,
+                                wsa::erofs::ErofsBuilder::DefaultSelinuxContextForPath(
+                                    childAbs, wsa::erofs::EntryType::Directory));
+                            walkGmsDir(de.path(), childAbs, depth + 1);
+                        }
+                        else if (de.is_regular_file())
+                        {
+                            if (name == "build.prop")
+                            {
+                                std::ifstream fin(de.path(), std::ios::binary);
+                                std::string txt(
+                                    (std::istreambuf_iterator<char>(fin)), std::istreambuf_iterator<char>());
+                                for (const auto& [k, v] : ParseBuildProps(txt)) props[k] = v;
+                                continue;
+                            }
+                            const auto fsz = de.file_size();
+                            if (childAbs.find("PrebuiltGmsCore") != std::string::npos
+                                && EndsWithIgnoreCase(name, ".apk")
+                                && childAbs.find("app_chimera") == std::string::npos)
+                            {
+                                hasGmsCore = true;
+                            }
+                            if (fsz > 1024 * 1024)
+                            {
+                                addStagedDiskFile(childAbs, de.path(), 0644);
+                            }
+                            else
+                            {
+                                std::ifstream fin(de.path(), std::ios::binary);
+                                std::vector<uint8_t> bytes(
+                                    (std::istreambuf_iterator<char>(fin)), std::istreambuf_iterator<char>());
+                                addBytesChecked(childAbs, std::move(bytes), 0644);
+                            }
+                        }
+                    }
+                };
+            for (const char* partName : {"product", "system_ext", "system"})
+            {
+                const auto sub = imgOrDirPath / Widen(partName);
+                if (std::filesystem::is_directory(sub))
+                {
+                    erofs.AddDirectory(std::string("/") + partName, 0755, "u:object_r:system_file:s0");
+                    walkGmsDir(sub, std::string("/") + partName, 0);
+                }
+            }
+        }
+        else
+        {
+            // Pure-Windows ext4 / GPT / Android LP '0PLA' super / sparse extraction!
+            struct PartSpec
+            {
+                std::string partName;
+                std::string mountRoot;
+                bool allowRawFallback;
+            };
+            const std::vector<PartSpec> partSpecs = {
+                {"product", "/product", true},
+                {"system_ext", "/system_ext", false},
+            };
+
+            int openedPartitions = 0;
+            for (const auto& ps : partSpecs)
+            {
+                std::unique_ptr<wsa::ext4::Ext4ImageReader> readerPtr;
+                try
+                {
+                    readerPtr = std::make_unique<wsa::ext4::Ext4ImageReader>(
+                        imgOrDirPath, ps.partName, ps.allowRawFallback);
+                }
+                catch (...)
+                {
+                    continue;
+                }
+                ++openedPartitions;
+                auto& reader = *readerPtr;
+
+                // Determine root prefix inside the ext4 partition (system-as-root uses /system,
+                // standalone product/system_ext partitions mount directly at /).
+                std::string prefix;
+                if (ps.partName == "system" && reader.Stat("/system/build.prop").IsFile())
+                {
+                    prefix = "/system";
+                }
+                else if (ps.partName == "product" && reader.Stat("/product/priv-app").IsDir())
+                {
+                    prefix = "/product";
+                }
+                else if (ps.partName == "system_ext" && reader.Stat("/system_ext/priv-app").IsDir())
+                {
+                    prefix = "/system_ext";
+                }
+
+                for (const std::string& bpRel : {prefix + "/etc/build.prop", prefix + "/build.prop"})
+                {
+                    if (reader.Stat(bpRel).IsFile())
+                    {
+                        const auto bpBytes = reader.ReadFile(bpRel);
+                        for (const auto& [k, v] : ParseBuildProps(
+                                 std::string_view(reinterpret_cast<const char*>(bpBytes.data()), bpBytes.size())))
+                        {
+                            props[k] = v;
+                        }
+                    }
+                }
+
+                auto copyExt4File = [&](const std::string& srcAbs, const std::string& dstAbs, uint16_t mode) {
+                    const auto st = reader.Stat(srcAbs);
+                    if (!st.IsFile() || st.size == 0) return;
+                    if (st.size > 1024ULL * 1024ULL)
+                    {
+                        const auto stagedFile = stageDir / Widen("f_" + std::to_string(++stagedCounter) + ".bin");
+                        reader.ExtractFileToDisk(srcAbs, stagedFile);
+                        addStagedDiskFile(dstAbs, stagedFile, mode);
+                    }
+                    else
+                    {
+                        addBytesChecked(dstAbs, reader.ReadFile(srcAbs), mode);
+                    }
+                };
+
+                std::function<void(const std::string&, const std::string&, int)> copyAppTree =
+                    [&](const std::string& srcDir, const std::string& dstDir, int depth) {
+                        if (depth > 16)
+                        {
+                            throw std::runtime_error("GMS app directory depth exceeded");
+                        }
+                        if (!reader.Stat(srcDir).IsDir()) return;
+                        erofs.AddDirectory(
+                            dstDir,
+                            0755,
+                            wsa::erofs::ErofsBuilder::DefaultSelinuxContextForPath(
+                                dstDir, wsa::erofs::EntryType::Directory));
+                        auto ents = reader.ListDir(srcDir);
+                        std::sort(ents.begin(), ents.end(), [](const auto& a, const auto& b) {
+                            return a.name < b.name;
+                        });
+                        for (const auto& de : ents)
+                        {
+                            // Skip prebuilt ART oat/odex/vdex so guest ART compiles cleanly against our bootclasspath.
+                            if (de.name == "oat") continue;
+                            const std::string s = srcDir + "/" + de.name;
+                            const std::string d = dstDir + "/" + de.name;
+                            const auto st = reader.Stat(s);
+                            if (st.IsDir())
+                            {
+                                // Only extract x86_64 native libs (skip arm/arm64 inside lib/ unless x86_64)
+                                if (depth >= 1 && (de.name == "arm" || de.name == "arm64" || de.name == "x86"))
+                                {
+                                    continue;
+                                }
+                                copyAppTree(s, d, depth + 1);
+                            }
+                            else if (st.IsFile())
+                            {
+                                if (d.find("PrebuiltGmsCore") != std::string::npos
+                                    && EndsWithIgnoreCase(de.name, ".apk")
+                                    && d.find("app_chimera") == std::string::npos)
+                                {
+                                    hasGmsCore = true;
+                                }
+                                copyExt4File(s, d, 0644);
+                            }
+                        }
+                    };
+
+                // 1. Allowed minimal Pico/Core GMS packages under priv-app/ and app/
+                for (const char* appBucket : {"priv-app", "app"})
+                {
+                    const std::string bucketSrc = prefix + "/" + appBucket;
+                    if (!reader.Stat(bucketSrc).IsDir()) continue;
+                    auto dirs = reader.ListDir(bucketSrc);
+                    std::sort(dirs.begin(), dirs.end(), [](const auto& a, const auto& b) {
+                        return a.name < b.name;
+                    });
+                    for (const auto& de : dirs)
+                    {
+                        if (!IsAllowedGmsAppDir(de.name)) continue;
+                        const std::string s = bucketSrc + "/" + de.name;
+                        if (!reader.Stat(s).IsDir()) continue;
+                        recordPackageHit(de.name);
+                        const std::string d = ps.mountRoot + "/" + appBucket + "/" + de.name;
+                        copyAppTree(s, d, 0);
+                    }
+                }
+
+                // 2. Partition-scoped permissions, sysconfig, and default-permissions XMLs
+                for (const char* etcSub : {"etc/permissions", "etc/sysconfig", "etc/default-permissions"})
+                {
+                    const std::string srcSub = prefix + "/" + etcSub;
+                    if (!reader.Stat(srcSub).IsDir()) continue;
+                    auto files = reader.ListDir(srcSub);
+                    std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) {
+                        return a.name < b.name;
+                    });
+                    for (const auto& de : files)
+                    {
+                        if (!IsAllowedGmsConfigFile(de.name)) continue;
+                        const std::string s = srcSub + "/" + de.name;
+                        if (!reader.Stat(s).IsFile()) continue;
+                        copyExt4File(s, ps.mountRoot + "/" + etcSub + "/" + de.name, 0644);
+                    }
+                }
+
+                // 3. Google shared framework JARs (com.google.*.jar)
+                const std::string fwSrc = prefix + "/framework";
+                if (reader.Stat(fwSrc).IsDir())
+                {
+                    auto fwFiles = reader.ListDir(fwSrc);
+                    std::sort(fwFiles.begin(), fwFiles.end(), [](const auto& a, const auto& b) {
+                        return a.name < b.name;
+                    });
+                    for (const auto& de : fwFiles)
+                    {
+                        if (StartsWith(de.name, "com.google.") && EndsWithIgnoreCase(de.name, ".jar"))
+                        {
+                            const std::string s = fwSrc + "/" + de.name;
+                            if (reader.Stat(s).IsFile())
+                            {
+                                copyExt4File(s, ps.mountRoot + "/framework/" + de.name, 0644);
+                            }
+                        }
+                    }
+                }
+
+                // 4. Optional Google shared native libs under <part>/lib64
+                const std::string libSrc = prefix + "/lib64";
+                if (reader.Stat(libSrc).IsDir())
+                {
+                    auto libFiles = reader.ListDir(libSrc);
+                    std::sort(libFiles.begin(), libFiles.end(), [](const auto& a, const auto& b) {
+                        return a.name < b.name;
+                    });
+                    for (const auto& de : libFiles)
+                    {
+                        if (!IsAllowedGmsSharedLib(de.name)) continue;
+                        const std::string s = libSrc + "/" + de.name;
+                        if (reader.Stat(s).IsFile())
+                        {
+                            copyExt4File(s, ps.mountRoot + "/lib64/" + de.name, 0644);
+                        }
+                    }
+                }
+
+                // 5. Android 17+ GMS Core APEX extraction (`product/apex/com.google.android.gmssystem*.apex`):
+                // Unpack PrebuiltGmsCore*.apk + privapp_allowlist XML + preinstalled_packages XML directly
+                // into /product/priv-app/PrebuiltGmsCore/, /product/etc/permissions/, /product/etc/sysconfig/
+                // so it mounts cleanly via existing read-only overlayfs with zero apexd/loop-device friction.
+                const std::string apexSrc = prefix + "/apex";
+                if (!hasGmsCore && ps.partName == "product" && reader.Stat(apexSrc).IsDir())
+                {
+                    auto apexFiles = reader.ListDir(apexSrc);
+                    std::sort(apexFiles.begin(), apexFiles.end(), [](const auto& a, const auto& b) {
+                        return a.name < b.name;
+                    });
+                    for (const auto& de : apexFiles)
+                    {
+                        if (!StartsWith(de.name, "com.google.android.gmssystem")
+                            || !EndsWithIgnoreCase(de.name, ".apex"))
+                        {
+                            continue;
+                        }
+                        emitProgress("extracting", 35, 100, "Unpacking GmsCore from " + de.name + "...");
+                        const auto apexPath = workGuard.dir / Widen(de.name);
+                        reader.ExtractFileToDisk(apexSrc + "/" + de.name, apexPath);
+
+                        wsa::ext4::ZipArchiveReader apexZip(apexPath);
+                        const auto* payloadEnt = apexZip.FindSuffix("apex_payload.img");
+                        if (!payloadEnt) continue;
+                        const auto payloadPath = workGuard.dir / L"gmssystem_apex_payload.img";
+                        apexZip.ExtractEntryToFile(*payloadEnt, payloadPath);
+
+                        wsa::erofs::ErofsImageReader apexFs(payloadPath);
+                        const auto apexRootEnts = apexFs.ListDir("/");
+                        auto apexHasDir = [](const std::vector<wsa::erofs::ErofsDirEntry>& ents, const char* name) {
+                            return std::any_of(ents.begin(), ents.end(), [&](const auto& e) {
+                                return e.fileType == 2 && e.name == name;
+                            });
+                        };
+
+                        // Extract priv-app/PrebuiltGmsCore*/*.apk -> /product/priv-app/PrebuiltGmsCore/PrebuiltGmsCore.apk
+                        if (apexHasDir(apexRootEnts, "priv-app"))
+                        {
+                            for (const auto& appDir : apexFs.ListDir("/priv-app"))
+                            {
+                                if (appDir.fileType != 2
+                                    || !(StartsWith(appDir.name, "PrebuiltGmsCore")
+                                         || StartsWith(appDir.name, "GmsCore")))
+                                {
+                                    continue;
+                                }
+                                const std::string dirPath = "/priv-app/" + appDir.name;
+                                for (const auto& fEnt : apexFs.ListDir(dirPath))
+                                {
+                                    if (fEnt.fileType != 1 || !EndsWithIgnoreCase(fEnt.name, ".apk")) continue;
+                                    const auto stagedApk =
+                                        stageDir / Widen("gmscore_" + std::to_string(++stagedCounter) + ".apk");
+                                    apexFs.ExtractFileToDisk(dirPath + "/" + fEnt.name, stagedApk);
+                                    addStagedDiskFile(
+                                        "/product/priv-app/PrebuiltGmsCore/PrebuiltGmsCore.apk",
+                                        stagedApk,
+                                        0644);
+                                    hasGmsCore = true;
+                                }
+                            }
+                        }
+
+                        // Extract APEX privapp allowlist & sysconfig XMLs into /product/etc/{permissions,sysconfig}
+                        if (apexHasDir(apexRootEnts, "etc"))
+                        {
+                            const auto etcEnts = apexFs.ListDir("/etc");
+                            for (const char* etcSub : {"permissions", "sysconfig"})
+                            {
+                                if (!apexHasDir(etcEnts, etcSub)) continue;
+                                const std::string subPath = std::string("/etc/") + etcSub;
+                                for (const auto& fEnt : apexFs.ListDir(subPath))
+                                {
+                                    if (fEnt.fileType != 1 || !EndsWithIgnoreCase(fEnt.name, ".xml")) continue;
+                                    addBytesChecked(
+                                        std::string("/product/etc/") + etcSub + "/" + fEnt.name,
+                                        apexFs.ReadFileBytes(subPath + "/" + fEnt.name),
+                                        0644);
+                                }
+                            }
+                        }
+                        std::error_code ec;
+                        std::filesystem::remove(payloadPath, ec);
+                        std::filesystem::remove(apexPath, ec);
+                        if (hasGmsCore) break;
+                    }
+                }
+            }
+
+            if (openedPartitions == 0)
+            {
+                throw std::runtime_error(
+                    "could not open product/system_ext/system ext4 partitions from " + imgOrDirPath.string());
+            }
+        }
+
+        // Strict completeness & SDK match checks
+        std::string srcSdk;
+        for (const char* k : {"ro.product.build.version.sdk", "ro.system.build.version.sdk", "ro.build.version.sdk"})
+        {
+            if (props.count(k) && !props[k].empty())
+            {
+                srcSdk = props[k];
+                break;
+            }
+        }
+        if (!opts.expectedSdk.empty() && !srcSdk.empty() && srcSdk != opts.expectedSdk
+            && !opts.allowSdkMismatch)
+        {
+            throw std::runtime_error(
+                "GMS source SDK " + srcSdk + " does not match expected SDK " + opts.expectedSdk);
+        }
+        if (!hasGmsCore || !hasPhonesky || !hasGsf)
+        {
+            throw std::runtime_error(
+                "incomplete GMS payload in source image (hasGmsCore=" + std::to_string(hasGmsCore)
+                + ", hasPhonesky=" + std::to_string(hasPhonesky)
+                + ", hasGsf=" + std::to_string(hasGsf)
+                + "; ensure source is an official Google google_apis_playstore image)");
+        }
+
+        std::sort(regularSums.begin(), regularSums.end());
+        std::ostringstream sumStream;
+        for (const auto& [p, h] : regularSums)
+        {
+            sumStream << h << "  " << p << "\n";
+        }
+        const std::string sumsText = sumStream.str();
+        const std::string bundleSha256 =
+            Sha256Bytes(reinterpret_cast<const uint8_t*>(sumsText.data()), sumsText.size());
+
+        const std::string gmsVer = props.count("ro.com.google.gmsversion") ? props["ro.com.google.gmsversion"] : "";
+        std::ostringstream addonProp;
+        addonProp << "ro.wsa.gms.addon=1\n";
+        if (!gmsVer.empty())
+        {
+            addonProp << "ro.com.google.gmsversion=" << gmsVer << "\n";
+        }
+        const std::string propStr = addonProp.str();
+        erofs.AddFileBytes(
+            "/addon.prop",
+            std::vector<uint8_t>(propStr.begin(), propStr.end()),
+            0644,
+            "u:object_r:system_file:s0");
+
+        emitProgress("building", 50, 100, "Building read-only EROFS gms-addon.img...");
+        const auto stagedImgPath = workGuard.dir / L"gms-addon.img.staged";
+        const std::string imgSha256 = erofs.WriteImage(stagedImgPath);
+
+        if (opts.beforeFinalize)
+        {
+            opts.beforeFinalize();
+        }
+
+        const auto outImgPath = m_addonsDir / L"gms-addon.img";
+        if (!::MoveFileExW(
+                stagedImgPath.c_str(),
+                outImgPath.c_str(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        {
+            const DWORD err = ::GetLastError();
+            throw std::runtime_error(
+                "cannot commit " + outImgPath.string() + " (err=" + std::to_string(err)
+                + "; shut down WSA first or pass --restart)");
+        }
+
+        // Save sidecar prop for multi-addon merging (e.g. arm64 + gms -> active-addons.img).
+        {
+            std::ofstream pout(m_addonsDir / L"gms.addon.prop", std::ios::binary | std::ios::trunc);
+            pout.write(propStr.data(), static_cast<std::streamsize>(propStr.size()));
+        }
+
+        AddonRecord rec{};
+        rec.id = "gms";
+        rec.installed = true;
+        rec.enabled = opts.enableAfterInstall;
+        rec.sourceSdk = srcSdk.empty() ? opts.expectedSdk : srcSdk;
+        rec.version = "android-sdk-" + rec.sourceSdk + (gmsVer.empty() ? " / gms-core" : (" / gms-" + gmsVer));
+        rec.sourceUrl = sourceLabel;
+        rec.imagePath = Narrow(outImgPath.wstring());
+        rec.imageSha256 = imgSha256;
+        rec.bundleSha256 = bundleSha256;
+        rec.imageSizeBytes = std::filesystem::file_size(outImgPath);
+        rec.fileCount = static_cast<uint32_t>(regularSums.size());
+        rec.symlinkCount = symlinkCount;
+        rec.nativeBridgeVersion = 0;
+        rec.installedUtc = CurrentUtcIso8601();
+
+        auto all = ListAddons();
+        bool replaced = false;
+        for (auto& existing : all)
+        {
+            if (existing.id == "gms")
+            {
+                existing = rec;
+                replaced = true;
+                break;
+            }
+        }
+        if (!replaced) all.push_back(rec);
+        SaveRegistry(all);
+        RebuildActiveSelectionUnlocked(all);
+
+        emitProgress(
+            "done",
+            rec.imageSizeBytes,
+            rec.imageSizeBytes,
+            "Installed gms-addon.img (" + std::to_string(rec.fileCount) + " files, "
+                + std::to_string(extractedPackages.size()) + " core packages)");
         return rec;
     }
     catch (const std::exception& e)

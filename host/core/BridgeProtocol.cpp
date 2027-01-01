@@ -413,7 +413,7 @@ std::unique_ptr<ControlClient> ControlClient::ConnectAndHelloWithRetry(
 
 std::string ControlClient::Hello(uint32_t requiredMinor, std::string_view clientName)
 {
-    const uint32_t advertisedMinor = std::max(requiredMinor, 10u);
+    const uint32_t advertisedMinor = std::max(requiredMinor, 11u);
     JsonObject payload;
     payload.SetNamedValue(L"major", JsonValue::CreateNumberValue(1));
     payload.SetNamedValue(L"minor", JsonValue::CreateNumberValue(advertisedMinor));
@@ -465,6 +465,13 @@ std::string ControlClient::Hello(uint32_t requiredMinor, std::string_view client
         m_guestNativeBridge = ToUtf8(response.GetNamedString(L"nativeBridge", L"0").c_str());
         std::cout << "bridge_supported_abis=" << m_guestSupportedAbis << '\n'
                   << "bridge_native_bridge=" << m_guestNativeBridge << '\n';
+    }
+    if (response.HasKey(L"gmsInstalled"))
+    {
+        m_guestGmsInstalled = response.GetNamedBoolean(L"gmsInstalled", false);
+        m_guestGmsState = ToUtf8(response.GetNamedString(L"gmsState", L"not_installed").c_str());
+        std::cout << "bridge_gms_installed=" << (m_guestGmsInstalled ? "true" : "false") << '\n'
+                  << "bridge_gms_state=" << m_guestGmsState << '\n';
     }
     return m_sessionId;
 }
@@ -728,6 +735,28 @@ void ControlClient::SendFastTouchMove(const FastTouchMovePacket& packet)
 JsonObject ControlClient::SetNetworkConfig(const JsonObject& payload)
 {
     return Request(kSetNetworkConfig, payload);
+}
+
+JsonObject ControlClient::GetGmsStatus(const JsonObject& request)
+{
+    const auto resp = Request(kGetGmsStatus, request, std::chrono::seconds(20));
+    if (resp.HasKey(L"gmsInstalled"))
+    {
+        m_guestGmsInstalled = resp.GetNamedBoolean(L"gmsInstalled", false);
+        m_guestGmsState = ToUtf8(resp.GetNamedString(L"gmsState", L"not_installed").c_str());
+    }
+    return resp;
+}
+
+JsonObject ControlClient::SetGmsControl(const JsonObject& request)
+{
+    const auto resp = Request(kSetGmsControl, request, std::chrono::seconds(30));
+    if (resp.HasKey(L"gmsInstalled"))
+    {
+        m_guestGmsInstalled = resp.GetNamedBoolean(L"gmsInstalled", false);
+        m_guestGmsState = ToUtf8(resp.GetNamedString(L"gmsState", L"not_installed").c_str());
+    }
+    return resp;
 }
 
 JsonObject ControlClient::GetClipboard(uint64_t knownSeq)

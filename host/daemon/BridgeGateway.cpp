@@ -123,6 +123,31 @@ void BridgeGateway::Connect(std::chrono::seconds timeout)
         m_geometryTx = std::move(geomTx);
     }
     m_ready.store(true, std::memory_order_release);
+    m_memGov.SetBeforeIdleReclaimCallback([this]() {
+        if (!IsReady() || NegotiatedMinor() < 11u)
+        {
+            return;
+        }
+        try
+        {
+            std::lock_guard lk(m_bridgeMutex);
+            if (!m_control || !m_control->GuestGmsInstalled())
+            {
+                return;
+            }
+            const auto st = m_control->GetGmsStatus();
+            const std::string cur = ToUtf8(st.GetNamedString(L"gmsState", L"").c_str());
+            if (cur != "disabled" && cur != "not_installed")
+            {
+                JsonObject req;
+                req.SetNamedValue(L"action", JsonValue::CreateStringValue(L"disable"));
+                m_control->SetGmsControl(req);
+            }
+        }
+        catch (...)
+        {
+        }
+    });
 }
 
 void BridgeGateway::Disconnect()
@@ -326,6 +351,8 @@ JsonObject BridgeGateway::HandleRpc(const JsonObject& req)
     if (cmd == "notifications_sync") return HandleNotificationsSync();
     if (cmd == "notifications_activate") return HandleNotificationsActivate(req);
     if (cmd == "notifications_dismiss") return HandleNotificationsDismiss(req);
+    if (cmd == "gms_status") return HandleGmsStatus(req);
+    if (cmd == "gms_control") return HandleGmsControl(req);
     if (cmd == "shutdown")
     {
         auto resp = MakeOk();
@@ -374,6 +401,15 @@ JsonObject BridgeGateway::HandleStatus()
             obj.SetNamedValue(
                 L"guestNativeBridge",
                 JsonValue::CreateStringValue(winrt::to_hstring(m_control->GuestNativeBridge())));
+        }
+        if (m_control && m_control->NegotiatedMinor() >= 11u)
+        {
+            obj.SetNamedValue(
+                L"guestGmsInstalled",
+                JsonValue::CreateBooleanValue(m_control->GuestGmsInstalled()));
+            obj.SetNamedValue(
+                L"guestGmsState",
+                JsonValue::CreateStringValue(winrt::to_hstring(m_control->GuestGmsState())));
         }
     }
     obj.SetNamedValue(
@@ -2156,4 +2192,89 @@ JsonObject BridgeGateway::HandleNotificationsDismiss(const JsonObject& req)
     }
     m_memGov.DeflateForActivity();
     return m_desktop->DismissNotification(key, pkg);
+}
+
+JsonObject BridgeGateway::HandleGmsStatus(const JsonObject& req)
+{
+    if (!IsReady()) return MakeErr("daemon bridge is not ready yet");
+    if (NegotiatedMinor() < 11u) return MakeErr("guest protocol < 1.11 does not support GMS governance");
+    JsonObject guestReq;
+    if (req.HasKey(L"includeApps"))
+    {
+        guestReq.SetNamedValue(
+            L"includeApps", JsonValue::CreateBooleanValue(req.GetNamedBoolean(L"includeApps", false)));
+    }
+    if (req.HasKey(L"packageName"))
+    {
+        guestReq.SetNamedValue(
+            L"packageName", JsonValue::CreateStringValue(req.GetNamedString(L"packageName", L"")));
+    }
+    JsonObject resp;
+    {
+        std::lock_guard lk(m_bridgeMutex);
+        resp = m_control->GetGmsStatus(guestReq);
+    }
+    const auto ram = m_vm.QueryCrosvmRam();
+    resp.SetNamedValue(L"ok", JsonValue::CreateBooleanValue(true));
+    resp.SetNamedValue(L"hostWorkingSetMb", JsonValue::CreateNumberValue(ram.workingSetMb));
+    resp.SetNamedValue(L"hostPrivateMb", JsonValue::CreateNumberValue(ram.privateCommitMb));
+    return resp;
+}
+
+JsonObject BridgeGateway::HandleGmsControl(const JsonObject& req)
+{
+    if (!IsReady()) return MakeErr("daemon bridge is not ready yet");
+    if (NegotiatedMinor() < 11u) return MakeErr("guest protocol < 1.11 does not support GMS governance");
+    JsonObject guestReq;
+    std::string action;
+    if (req.HasKey(L"action"))
+    {
+        action = ToUtf8(req.GetNamedString(L"action", L"").c_str());
+        guestReq.SetNamedValue(
+            L"action", JsonValue::CreateStringValue(winrt::to_hstring(action)));
+    }
+    if (req.HasKey(L"packageName"))
+    {
+        guestReq.SetNamedValue(
+            L"packageName", JsonValue::CreateStringValue(req.GetNamedString(L"packageName", L"")));
+    }
+    if (req.HasKey(L"policy"))
+    {
+        guestReq.SetNamedValue(
+            L"policy", JsonValue::CreateStringValue(req.GetNamedString(L"policy", L"")));
+    }
+    if (req.HasKey(L"stage1FreezeDelaySec"))
+    {
+        guestReq.SetNamedValue(
+            L"stage1FreezeDelaySec",
+            JsonValue::CreateNumberValue(req.GetNamedNumber(L"stage1FreezeDelaySec", 30.0)));
+    }
+    if (req.HasKey(L"stage2DisableDelaySec"))
+    {
+        guestReq.SetNamedValue(
+            L"stage2DisableDelaySec",
+            JsonValue::CreateNumberValue(req.GetNamedNumber(L"stage2DisableDelaySec", 300.0)));
+    }
+
+    const auto ramBefore = m_vm.QueryCrosvmRam();
+    JsonObject resp;
+    {
+        std::lock_guard lk(m_bridgeMutex);
+        resp = m_control->SetGmsControl(guestReq);
+    }
+
+    // When transitioning to Stage 1 (frozen) or Stage 2 (disabled), also trim crosvm.exe host
+    // working set via EmptyWorkingSet so swapped-out/freed pages move off physical host RAM.
+    const std::string newState = ToUtf8(resp.GetNamedString(L"gmsState", L"").c_str());
+    uint32_t trimmedProcs = 0;
+    if (action == "freeze" || action == "disable" || newState == "frozen" || newState == "disabled")
+    {
+        trimmedProcs = m_vm.TrimCrosvmWorkingSets();
+    }
+    const auto ramAfter = m_vm.QueryCrosvmRam();
+    resp.SetNamedValue(L"ok", JsonValue::CreateBooleanValue(true));
+    resp.SetNamedValue(L"hostWorkingSetBeforeMb", JsonValue::CreateNumberValue(ramBefore.workingSetMb));
+    resp.SetNamedValue(L"hostWorkingSetAfterMb", JsonValue::CreateNumberValue(ramAfter.workingSetMb));
+    resp.SetNamedValue(L"hostTrimmedProcs", JsonValue::CreateNumberValue(static_cast<double>(trimmedProcs)));
+    return resp;
 }

@@ -12,6 +12,7 @@ final class WindowRegistry {
     private static final String TAG = "WsaBridge";
 
     static final class WindowRecord {
+        final int windowId;
         final int taskId;
         final int displayId;
         final int targetUid;
@@ -24,8 +25,9 @@ final class WindowRegistry {
         int geometryVersion = 1;
         boolean focused;
 
-        WindowRecord(String packageName, AppOperations.LaunchResult result,
+        WindowRecord(int windowId, String packageName, AppOperations.LaunchResult result,
                 HardwareDisplayWindow.DisplaySpec displaySpec) {
+            this.windowId = windowId;
             this.packageName = packageName;
             taskId = result.taskId;
             displayId = result.displayId;

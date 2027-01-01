@@ -65,6 +65,7 @@ PRODUCT_VENDOR_PROPERTIES += \
 
 PRODUCT_PRODUCT_PROPERTIES += \
     ro.lockscreen.disable.default=true \
+    persist.sys.zram_enabled=1 \
     persist.wm.extensions.enabled=true \
     persist.wm.extensions.activity_embedding_guard_with_android_15=false \
     persist.settings.large_screen_opt.enabled=true

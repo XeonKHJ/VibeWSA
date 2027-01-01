@@ -1,0 +1,10 @@
+android_app {
+    name: "WsaGmsProbe",
+    srcs: ["src/**/*.java"],
+    manifest: "AndroidManifest.xml",
+    sdk_version: "current",
+    certificate: "platform",
+    dex_preopt: {
+        enabled: false,
+    },
+}

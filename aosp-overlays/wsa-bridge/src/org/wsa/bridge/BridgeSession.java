@@ -224,6 +224,15 @@ final class BridgeSession implements Runnable {
                 requireMinor(10, "NotificationAction");
                 respond(frame, operations.notificationAction(json(frame)));
                 return;
+            case Protocol.GET_GMS_STATUS:
+                requireMinor(11, "GetGmsStatus");
+                respond(frame, operations.getGmsStatus(
+                        frame.payload.length == 0 ? new JSONObject() : json(frame)));
+                return;
+            case Protocol.SET_GMS_CONTROL:
+                requireMinor(11, "SetGmsControl");
+                respond(frame, operations.setGmsControl(json(frame)));
+                return;
             default:
                 throw new BridgeError("UNKNOWN_TYPE",
                         "unknown message type 0x" + Integer.toHexString(frame.type), false);
@@ -290,7 +299,9 @@ final class BridgeSession implements Runnable {
                             "persist.wm.extensions.enabled", false))
                     .put("supportedAbis", String.join(",", Build.SUPPORTED_ABIS))
                     .put("nativeBridge", SystemProperties.get(
-                            "ro.dalvik.vm.native.bridge", "0")));
+                            "ro.dalvik.vm.native.bridge", "0"))
+                    .put("gmsInstalled", operations.gmsGovernor().isGmsInstalled())
+                    .put("gmsState", operations.gmsGovernor().currentState()));
         } catch (JSONException e) {
             throw new IllegalStateException(e);
         }

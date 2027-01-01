@@ -75,8 +75,12 @@ class Ext4ImageReader
 {
 public:
     // Opens `imagePath` and locates partition `partitionName` (e.g. "system" or "product";
-    // automatically checks both `<name>` and `<name>_a`, or mounts directly if the file is raw ext4).
-    Ext4ImageReader(const std::filesystem::path& imagePath, const std::string& partitionName = "system");
+    // automatically checks both `<name>` and `<name>_a`, or mounts directly if `allowRawFallback`
+    // is true and the file is a raw single-partition ext4 image).
+    Ext4ImageReader(
+        const std::filesystem::path& imagePath,
+        const std::string& partitionName = "system",
+        bool allowRawFallback = true);
     ~Ext4ImageReader();
 
     Ext4ImageReader(const Ext4ImageReader&) = delete;

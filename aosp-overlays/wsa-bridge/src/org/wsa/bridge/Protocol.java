@@ -1,6 +1,6 @@
 package org.wsa.bridge;
 
-/** Wire constants of the host bridge protocol, version 1.10 (docs/protocol.md). */
+/** Wire constants of the host bridge protocol, version 1.11 (docs/protocol.md). */
 final class Protocol {
     static final int VSOCK_PORT = 0x5753;
     static final int PROXY_VSOCK_PORT = 0x5755; // 22357: scoped guest->host proxy tunnel
@@ -8,7 +8,7 @@ final class Protocol {
     static final int MAGIC = 0x42415357;
     static final int HEADER_SIZE = 16;
     static final int MAJOR = 1;
-    static final int MINOR = 10;
+    static final int MINOR = 11;
 
     static final int MAX_JSON = 64 * 1024;
     static final int MAX_DATA = 1024 * 1024;
@@ -66,6 +66,8 @@ final class Protocol {
     static final int SHARED_DELETE = 0x0047;
     static final int GET_NOTIFICATIONS = 0x0050;
     static final int NOTIFICATION_ACTION = 0x0051;
+    static final int GET_GMS_STATUS = 0x0052;
+    static final int SET_GMS_CONTROL = 0x0053;
     static final int RESPONSE = 0x8000;
     static final int ERROR = 0xFFFF;
 

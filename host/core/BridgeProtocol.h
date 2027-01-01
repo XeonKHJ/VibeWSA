@@ -50,6 +50,8 @@ constexpr uint16_t kSharedGet = 0x0046;
 constexpr uint16_t kSharedDelete = 0x0047;
 constexpr uint16_t kGetNotifications = 0x0050;
 constexpr uint16_t kNotificationAction = 0x0051;
+constexpr uint16_t kGetGmsStatus = 0x0052;
+constexpr uint16_t kSetGmsControl = 0x0053;
 constexpr uint16_t kResponse = 0x8000;
 constexpr uint16_t kError = 0xffff;
 constexpr uint32_t kProxyVsockPort = 22357;
@@ -186,6 +188,10 @@ public:
     winrt::Windows::Data::Json::JsonObject GetNotifications(uint64_t afterSeq = 0);
     winrt::Windows::Data::Json::JsonObject NotificationAction(
         std::string_view action, std::string_view key, uint64_t displayId = 0);
+    winrt::Windows::Data::Json::JsonObject GetGmsStatus(
+        const winrt::Windows::Data::Json::JsonObject& request = {});
+    winrt::Windows::Data::Json::JsonObject SetGmsControl(
+        const winrt::Windows::Data::Json::JsonObject& request);
     winrt::Windows::Data::Json::JsonObject OpenApp(
         uint32_t windowId,
         std::string_view packageName,
@@ -252,6 +258,8 @@ public:
     bool GuestWindowExtensionsEnabled() const noexcept { return m_guestWindowExtensionsEnabled; }
     const std::string& GuestSupportedAbis() const noexcept { return m_guestSupportedAbis; }
     const std::string& GuestNativeBridge() const noexcept { return m_guestNativeBridge; }
+    bool GuestGmsInstalled() const noexcept { return m_guestGmsInstalled; }
+    const std::string& GuestGmsState() const noexcept { return m_guestGmsState; }
 
 private:
     std::mutex m_requestMutex;
@@ -264,6 +272,8 @@ private:
     bool m_guestWindowExtensionsEnabled = false;
     std::string m_guestSupportedAbis;
     std::string m_guestNativeBridge;
+    bool m_guestGmsInstalled = false;
+    std::string m_guestGmsState;
 
     winrt::Windows::Data::Json::JsonObject Request(
         uint16_t type,

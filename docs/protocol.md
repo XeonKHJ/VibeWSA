@@ -1,4 +1,4 @@
-# 宿主桥协议 v1.10
+# 宿主桥协议 v1.11
 
 Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBridge](../aosp-overlays/wsa-bridge/README.md)，宿主 [Wsa.Host.Bridge](../host/README.md)。本文是两端的共同规范；改协议时两端与本文同一提交更新。
 
@@ -39,12 +39,12 @@ Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBrid
 
 | type | 名称 | 方向 | 负载 | 成功响应负载 |
 |---|---|---|---|---|
-| `0x0001` | `Hello` | 宿主→来宾 | `{"major":1,"minor":N,"client":"..."}` | `{"major":1,"minor":min(N,10),"server":"...","sessionId":"<16 hex>","maxJson":65536,"maxData":1048576,"sdk":37,"fingerprint":"...","buildType":"user\|userdebug","buildTags":"dev-keys\|release-keys\|test-keys","secure":true,"debuggable":false,"selinuxEnforced":true,"adbTcpPort":-1,"characteristics":"tablet,nosdcard","largeScreenOpt":true,"windowExtensionsEnabled":true,"supportedAbis":"x86_64[,arm64-v8a]","nativeBridge":"0\|libndk_translation.so"}` |
+| `0x0001` | `Hello` | 宿主→来宾 | `{"major":1,"minor":N,"client":"..."}` | `{"major":1,"minor":min(N,11),"server":"...","sessionId":"<16 hex>","maxJson":65536,"maxData":1048576,"sdk":37,"fingerprint":"...","buildType":"user\|userdebug","buildTags":"dev-keys\|release-keys\|test-keys","secure":true,"debuggable":false,"selinuxEnforced":true,"adbTcpPort":-1,"characteristics":"tablet,nosdcard","largeScreenOpt":true,"windowExtensionsEnabled":true,"supportedAbis":"x86_64[,arm64-v8a]","nativeBridge":"0\|libndk_translation.so","gmsInstalled":bool,"gmsState":"not_installed\|disabled\|frozen\|active"}` |
 | `0x0002` | `Ping` | 宿主→来宾 | 空 | `{}` |
 | `0x0010` | `InstallBegin` | 宿主→来宾 | v1.0–v1.9：`{"packageName":"...","size":N,"sha256":"<64 hex>"}`；v1.10+：`packageName` 可省略或为 `""`（由来宾从 APK 清单自动解析） | `{}` |
 | `0x0011` | `InstallData` | 宿主→来宾 | APK 字节片段 | 无（出错时回 `Error`） |
 | `0x0012` | `InstallCommit` | 宿主→来宾 | `{}` | `{"packageName":"...","versionCode":N,"label":"..."}`（v1.10 新增 `label`） |
-| `0x0013` | `ListApps` | 宿主→来宾 | `{}`（需 `minor >= 6`） | `{"apps":[{"packageName":"...","activity":"...","label":"...","versionCode":N,"isSystem":bool},...]}`（v1.10 新增 `versionCode`/`isSystem`） |
+| `0x0013` | `ListApps` | 宿主→来宾 | `{}`（需 `minor >= 6`） | `{"apps":[{"packageName":"...","activity":"...","label":"...","versionCode":N,"isSystem":bool,"detectedRequiresGms":bool,"gmsPolicy":"auto\|force_on\|force_off","effectiveRequiresGms":bool},...]}`（v1.10 新增 `versionCode`/`isSystem`；v1.11 新增 GMS 探测与策略字段，并在禁用态仍保留 Play Store 入口） |
 | `0x0014` | `UninstallApp` | 宿主→来宾 | v1.10（需 `minor >= 10`）：`{"packageName":"..."}` | `{"packageName":"...","uninstalled":true}` |
 | `0x0015` | `GetAppIcon` | 宿主→来宾 | v1.10（需 `minor >= 10`）：`{"packageName":"...","activity":"可选","size":128}`（`size` ∈ `32..256`） | 二进制帧 `0x8015`：原始 PNG 图标字节（≤ 1 MiB） |
 | `0x0020` | `OpenApp` | 宿主→来宾 | C1：`{"windowId":W,"packageName":"...","activity":"可选"}`；可选 `stringExtras` 最多 8 项；v1.4+ WHP 零拷贝窗口：再加 `scanoutId`（1..15）、`width`、`height`（最高 4K `3840×2160`，总像素 ≤ 8,847,360）、`densityDpi` 与可选 `fps`（1..240） | C1：原响应（`displayId=0`）；v1.4+ 零拷贝窗口：再含 `scanoutId`、`width`、`height`、`densityDpi`、`fps`、`geometryVersion`、`zeroCopy:true`（`displayId!=0`） |
@@ -64,6 +64,8 @@ Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBrid
 | `0x0047` | `SharedDelete` | 宿主→来宾 | v1.9（需 `minor >= 9`）：`{"path":"..."}` | `{"path":"...","deleted":bool}` |
 | `0x0050` | `GetNotifications` | 宿主→来宾 | v1.10（需 `minor >= 10`）：`{"afterSeq":N}` | `{"listenerConnected":bool,"latestSeq":M,"activeCount":K,"hasMore":bool,"events":[{"seq":S,"action":"posted\|removed","key":"...","packageName":"...","appLabel":"...","id":I,"tag":"...","title":"...","text":"...","subText":"...","postTimeMs":T,"ongoing":bool,"hasContentIntent":bool},...]}` |
 | `0x0051` | `NotificationAction` | 宿主→来宾 | v1.10（需 `minor >= 10`）：`{"action":"activate\|dismiss","key":"...","displayId":D}` | `{"key":"...","packageName":"...","activated":bool,"intentSent":bool,"dismissed":bool,"autoCancelled":bool}` |
+| `0x0052` | `GetGmsStatus` | 宿主→来宾 | v1.11（需 `minor >= 11`）：`{}`、可选 `{"packageName":"..."}` 或 `{"includeApps":true}` | `{"gmsInstalled":bool,"gmsState":"not_installed\|disabled\|frozen\|active","manualHold":bool,"activeGmsRefCount":N,"activeGmsPackages":[...],"gmsPackages":[{"packageName":"...","installed":bool,"enabled":bool,"procCount":N,"frozenCount":N,"primaryPid":P,"rssKb":R,"swapKb":S},...],"gmsPid":P,"gmsProcCount":N,"gmsFrozenCount":F,"gmsRssKb":R,"gmsSwapKb":S,"freezerSupported":bool,"zramTotalKb":T,"zramUsedKb":U,"lastResumeLatencyMs":L,"stage1FreezeDelaySec":S1,"stage2DisableDelaySec":S2,"policies":{...}}` |
+| `0x0053` | `SetGmsControl` | 宿主→来宾 | v1.11（需 `minor >= 11`）：可选组合 `{"action":"enable\|freeze\|unfreeze\|disable\|auto\|query","packageName":"...","policy":"auto\|force_on\|force_off","stage1FreezeDelaySec":1..3600,"stage2DisableDelaySec":2..86400}` | 同 `GetGmsStatus` 返回更新后的完整状态快照（含温恢复延迟 `lastResumeLatencyMs`） |
 | `0x8000 \| type` | 响应 | 来宾→宿主 | 见上 | |
 | `0xFFFF` | `Error` | 来宾→宿主 | `{"code":"...","message":"...","fatal":bool}` | |
 
@@ -180,6 +182,16 @@ WHP 路线彻底移除来宾 `MediaCodec` H.264 编码器、私有 `VirtualDispl
 3. **Android 通知监听与点击直达窗口（`0x0050 GetNotifications`、`0x0051 NotificationAction`，需 `minor >= 10`）：**
    - 来宾 `WsaBridge` 内置 `WsaNotificationListenerService`（通过平台签名 `MANAGE_NOTIFICATION_LISTENERS` 自动授权绑定），记录应用通知发布/更新（`action="posted"`）与移除（`action="removed"`）单调递增事件流（过滤自身与空内容系统常驻占位通知）。
    - 宿主以 `afterSeq` 增量拉取 `GetNotifications`（单包 UTF-8 JSON ≤ 40 KiB，超量置 `hasMore=true` 分页）并转发为 Windows 原生 Toast 通知；用户点击 Windows Toast 时，宿主聚焦该应用已打开的 WSA 窗口（未打开则自动拉起零拷贝窗口）并携带目标窗口 `displayId` 调用 `NotificationAction({"action":"activate","key":"...","displayId":D})`，在目标 `displayId` 上直接触发通知 `contentIntent`（`PendingIntent`）；关闭通知则调用 `action="dismiss"` 同步清除来宾通知。
+
+### v1.11 可选 GMS 生命周期与两阶段渐进式内存治理扩展（H3）
+
+1. **按应用自动探测与 3 态覆盖（`0x0052 GetGmsStatus`、`0x0053 SetGmsControl`、`0x0013 ListApps` 扩展，需 `minor >= 11`）：**
+   - 当可选只读扩展盘 `gms-addon.img` 已挂载时，来宾 `WsaBridge` 在启动后默认将 GMS 核心包（`com.google.android.gms`、`com.android.vending`、`com.google.android.gsf` 等）置于 Stage 2 禁用态（0 进程、0 常驻内存），同时在 `ListApps` 与 `GetAppIcon` 中保留 Google Play Store 快捷入口；
+   - 每次 `OpenApp` 启动应用前，`GmsGovernor` 自动检查包名与 APK 清单元数据（`com.google.android.gms.version`、`com.google.firebase.*`、`com.google.android.geo.API_KEY`）、申请权限（`com.google.android.c2dm.*` / `com.google.android.gms.*` / `com.android.vending.*`）与共享库，并结合持久化的单应用 3 态覆盖策略（`auto` / `force_on` / `force_off`）判定 `effectiveRequiresGms`；
+   - 不依赖 GMS 的应用打开时不唤醒 GMS；需要 GMS 的应用递增活跃 GMS 窗口引用计数，并在启动 Activity 前自动恢复 GMS（从 `frozen` 态同步解冻 `< 100 ms`，或从 `disabled` 态启用）。
+2. **两阶段渐进式空闲内存治理：**
+   - 活跃 GMS 窗口引用计数归零后，经 `stage1FreezeDelaySec`（缺省 30 s）进入 **Stage 1（`frozen`）**：经平台签名权限 `FORCE_STOP_PACKAGES` 保护的 `ActivityManagerService.wsaManagePackageFreeze` 对 GMS 进程组执行粘性 cgroup v2 Freezer 冻结（`cgroup.freeze = 1` + Binder 冻结）及全量 `process_madvise(MADV_PAGEOUT)` 换出至来宾 `/dev/block/zram0`，并配合宿主 `EmptyWorkingSet` 裁减工作集，保留进程实现 `< 100 ms` 温恢复；
+   - 经 `stage2DisableDelaySec`（缺省 300 s）或全部 WSA 窗口关闭触发宿主空闲回收时进入 **Stage 2（`disabled`）**：自动解冻、`forceStopPackage` 并以 `COMPONENT_ENABLED_STATE_DISABLED_USER` 停用 GMS 核心包（0 进程、0 客体内存、0 后台唤醒）。
 
 ### v1.3 发行观察扩展
 

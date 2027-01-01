@@ -2718,6 +2718,11 @@ else:
                 "/product/framework",
                 "/product/etc",
                 "/product/lib64",
+                "/system_ext/priv-app",
+                "/system_ext/app",
+                "/system_ext/framework",
+                "/system_ext/etc",
+                "/system_ext/lib64",
             };
             for (const char* sub : kOverlayTargets) {
                 if (mount_ro_overlay(sub, "overlay-wsa-addon")) {
@@ -2777,5 +2782,295 @@ else:
     text = text.replace(anchor, patch, 1)
     path.write_text(text)
     print("applied init property_service WSA addon.prop patch")
+PY
+fi
+
+iam_aidl_file="$aosp_root/frameworks/base/core/java/android/app/IActivityManager.aidl"
+if [[ -f "$iam_aidl_file" ]]; then
+python3 - "$iam_aidl_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+marker = "wsaManagePackageFreeze("
+if marker in text:
+    print("IActivityManager.aidl WSA GMS freeze/compact patch is already applied")
+else:
+    anchor = "    void setPrewarmedApps(in @nullable List<String> added, in @nullable List<String> removed,\n            int userId, boolean triggerOomAdjUpdate);\n}"
+    patch = """    void setPrewarmedApps(in @nullable List<String> added, in @nullable List<String> removed,
+            int userId, boolean triggerOomAdjUpdate);
+
+    /**
+     * WSA H3 optional GMS memory governor hook (requires signature|privileged FORCE_STOP_PACKAGES).
+     * action: 0=query, 1=sticky cgroup v2 freeze, 2=synchronous unfreeze, 3=MADV_PAGEOUT compact.
+     * Returns [procCount, frozenCount, totalRssKb, totalSwapKb, primaryPid, freezerSupported].
+     * @hide
+     */
+    long[] wsaManagePackageFreeze(String packageName, int userId, int action);
+}"""
+    if text.count(anchor) != 1:
+        raise SystemExit("could not uniquely locate setPrewarmedApps end in IActivityManager.aidl")
+    path.write_text(text.replace(anchor, patch, 1))
+    print("applied IActivityManager.aidl WSA GMS freeze/compact patch")
+PY
+fi
+
+cao_java_file="$aosp_root/frameworks/base/services/core/java/com/android/server/am/CachedAppOptimizer.java"
+if [[ -f "$cao_java_file" ]]; then
+python3 - "$cao_java_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+marker = "void wsaFreezeProcessSync("
+if marker in text:
+    print("CachedAppOptimizer.java WSA GMS sync freeze/compact patch is already applied")
+else:
+    anchor = """    boolean isProcessFrozen(int pid) {
+        synchronized (mProcLock) {
+            return mFrozenProcesses.contains(pid);
+        }
+    }"""
+    patch = anchor + """
+
+    @SuppressWarnings("GuardedBy")
+    void wsaFreezeProcessSync(ProcessRecord proc) {
+        final int pid;
+        final int cgroupUid;
+        synchronized (mAm) {
+            synchronized (mProcLock) {
+                synchronized (mFreezerLock) {
+                    pid = proc.getPid();
+                    if (pid <= 0) {
+                        return;
+                    }
+                    cgroupUid = proc.getCgroupUid();
+                    final ProcessCachedOptimizerRecord opt = proc.mOptRecord;
+                    opt.setFreezeSticky(true);
+                    if (opt.isPendingFreeze() && mFreezeHandler != null) {
+                        mFreezeHandler.removeMessages(SET_FROZEN_PROCESS_MSG, proc);
+                        opt.setPendingFreeze(false);
+                    }
+                    if (opt.isFrozen() && Process.isProcessFrozen(pid, cgroupUid)) {
+                        return;
+                    }
+                }
+            }
+        }
+        // Drain pending binder transactions outside AMS locks so system_server cannot deadlock.
+        for (int attempt = 0; attempt < 4; attempt++) {
+            try {
+                if (mFreezer.freezeBinder(pid, true, 150) == 0) {
+                    break;
+                }
+            } catch (RuntimeException ignored) {
+                break;
+            }
+            SystemClock.sleep(50);
+        }
+        synchronized (mAm) {
+            synchronized (mProcLock) {
+                synchronized (mFreezerLock) {
+                    if (proc.getPid() != pid || pid <= 0) {
+                        return;
+                    }
+                    final ProcessCachedOptimizerRecord opt = proc.mOptRecord;
+                    try {
+                        mFreezer.setProcessFrozen(pid, cgroupUid, true);
+                        opt.setFreezeSticky(true);
+                        opt.setFreezeUnfreezeTime(SystemClock.uptimeMillis());
+                        opt.setUnfreezeReason(UNFREEZE_REASON_NONE);
+                        opt.setFrozen(true);
+                        opt.setHasCollectedFrozenPSS(false);
+                        mFrozenProcesses.put(pid, proc);
+                        mAm.mProcessStateController.setFrozenProcessCount(mFrozenProcesses.size());
+                    } catch (RuntimeException e) {
+                        Slog.w(TAG_AM, "wsaFreezeProcessSync failed for pid=" + pid + ": " + e);
+                    }
+                }
+            }
+        }
+    }
+
+    @SuppressWarnings("GuardedBy")
+    void wsaUnfreezeProcessSync(ProcessRecord proc) {
+        synchronized (mAm) {
+            synchronized (mProcLock) {
+                synchronized (mFreezerLock) {
+                    final ProcessCachedOptimizerRecord opt = proc.mOptRecord;
+                    opt.setFreezeSticky(false);
+                    if (opt.isPendingFreeze() && mFreezeHandler != null) {
+                        mFreezeHandler.removeMessages(SET_FROZEN_PROCESS_MSG, proc);
+                        opt.setPendingFreeze(false);
+                    }
+                    final int pid = proc.getPid();
+                    if (pid <= 0) {
+                        return;
+                    }
+                    try {
+                        mFreezer.freezeBinder(pid, false, FREEZE_BINDER_TIMEOUT_MS);
+                    } catch (RuntimeException ignored) {
+                    }
+                    try {
+                        mFreezer.setProcessFrozen(pid, proc.getCgroupUid(), false);
+                    } catch (RuntimeException e) {
+                        Slog.w(TAG_AM, "wsaUnfreezeProcessSync failed for pid=" + pid + ": " + e);
+                    }
+                    opt.setFreezeUnfreezeTime(SystemClock.uptimeMillis());
+                    opt.setUnfreezeReason(UNFREEZE_REASON_NONE);
+                    opt.setFrozen(false);
+                    mFrozenProcesses.delete(pid);
+                    mAm.mProcessStateController.setFrozenProcessCount(mFrozenProcesses.size());
+                    final UidRecord uidRec = proc.getUidRecord();
+                    if (uidRec != null && uidRec.isFrozen()) {
+                        uidRec.setFrozen(false);
+                        postUidFrozenMessage(uidRec.getUid(), false);
+                    }
+                }
+            }
+        }
+    }
+
+    void wsaCompactProcessSync(ProcessRecord proc) {
+        final int pid = proc.getPid();
+        if (pid <= 0) {
+            return;
+        }
+        try {
+            mProcessDependencies.performCompaction(COMPACT_PROFILE_FULL, pid);
+        } catch (IOException | RuntimeException e) {
+            Slog.w(TAG_AM, "wsaCompactProcessSync failed for pid=" + pid + ": " + e);
+        }
+    }"""
+    if text.count(anchor) != 1:
+        raise SystemExit("could not uniquely locate isProcessFrozen in CachedAppOptimizer.java")
+    path.write_text(text.replace(anchor, patch, 1))
+    print("applied CachedAppOptimizer.java WSA GMS sync freeze/compact patch")
+PY
+fi
+
+ams_java_file="$aosp_root/frameworks/base/services/core/java/com/android/server/am/ActivityManagerService.java"
+if [[ -f "$ams_java_file" ]]; then
+python3 - "$ams_java_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+marker = "mCachedAppOptimizer.wsaFreezeProcessSync("
+if marker in text:
+    print("ActivityManagerService.java WSA GMS freeze/compact patch is already applied")
+else:
+    anchor = """    @Override
+    public boolean isProcessFrozen(int pid) {
+        enforceCallingPermission(permission.DUMP, "isProcessFrozen()");
+        return mCachedAppOptimizer.isProcessFrozen(pid);
+    }"""
+    patch = anchor + """
+
+    @Override
+    public long[] wsaManagePackageFreeze(String packageName, int userId, int action) {
+        enforceCallingPermission(android.Manifest.permission.FORCE_STOP_PACKAGES,
+                "wsaManagePackageFreeze()");
+        final boolean freezerSupported = mCachedAppOptimizer.useFreezer();
+        if (packageName == null || packageName.isEmpty()) {
+            return new long[] {0L, 0L, 0L, 0L, 0L, freezerSupported ? 1L : 0L};
+        }
+        final long callingId = Binder.clearCallingIdentity();
+        try {
+            final ArrayList<ProcessRecord> targets = new ArrayList<>();
+            synchronized (this) {
+                synchronized (mProcLock) {
+                    final ArrayList<ProcessRecord> lru = mProcessList.getLruProcessesLOSP();
+                    for (int i = lru.size() - 1; i >= 0; i--) {
+                        final ProcessRecord proc = lru.get(i);
+                        if (proc == null || proc.userId != userId || proc.getPid() <= 0) {
+                            continue;
+                        }
+                        final boolean match =
+                                packageName.equals(proc.info != null ? proc.info.packageName : null)
+                                        || (proc.getPkgList() != null
+                                                && proc.getPkgList().containsKey(packageName));
+                        if (!match) {
+                            continue;
+                        }
+                        targets.add(proc);
+                    }
+                }
+            }
+            for (int i = 0; i < targets.size(); i++) {
+                final ProcessRecord proc = targets.get(i);
+                if (action == 1) {
+                    mCachedAppOptimizer.wsaFreezeProcessSync(proc);
+                } else if (action == 2) {
+                    mCachedAppOptimizer.wsaUnfreezeProcessSync(proc);
+                } else if (action == 3) {
+                    mCachedAppOptimizer.wsaCompactProcessSync(proc);
+                }
+            }
+            long procCount = 0L;
+            long frozenCount = 0L;
+            long totalRssKb = 0L;
+            long totalSwapKb = 0L;
+            long primaryPid = 0L;
+            for (int i = 0; i < targets.size(); i++) {
+                final ProcessRecord proc = targets.get(i);
+                final int pid = proc.getPid();
+                if (pid <= 0) {
+                    continue;
+                }
+                procCount++;
+                if (primaryPid == 0L || packageName.equals(proc.processName)) {
+                    primaryPid = pid;
+                }
+                try {
+                    if (android.os.Process.isProcessFrozen(pid, proc.getCgroupUid())) {
+                        frozenCount++;
+                    }
+                } catch (RuntimeException ignored) {
+                }
+                try (java.io.BufferedReader br = new java.io.BufferedReader(
+                        new java.io.FileReader("/proc/" + pid + "/status"))) {
+                    String ln;
+                    while ((ln = br.readLine()) != null) {
+                        if (ln.startsWith("VmRSS:")) {
+                            totalRssKb += wsaParseProcStatusKb(ln);
+                        } else if (ln.startsWith("VmSwap:")) {
+                            totalSwapKb += wsaParseProcStatusKb(ln);
+                        }
+                    }
+                } catch (java.io.IOException ignored) {
+                }
+            }
+            return new long[] {
+                procCount,
+                frozenCount,
+                totalRssKb,
+                totalSwapKb,
+                primaryPid,
+                freezerSupported ? 1L : 0L
+            };
+        } finally {
+            Binder.restoreCallingIdentity(callingId);
+        }
+    }
+
+    private static long wsaParseProcStatusKb(String line) {
+        final int colon = line.indexOf(':');
+        if (colon < 0) return 0L;
+        final String[] parts = line.substring(colon + 1).trim().split("\\\\s+");
+        if (parts.length == 0) return 0L;
+        try {
+            return Long.parseLong(parts[0]);
+        } catch (NumberFormatException e) {
+            return 0L;
+        }
+    }"""
+    if text.count(anchor) != 1:
+        raise SystemExit("could not uniquely locate isProcessFrozen in ActivityManagerService.java")
+    path.write_text(text.replace(anchor, patch, 1))
+    print("applied ActivityManagerService.java WSA GMS freeze/compact patch")
 PY
 fi

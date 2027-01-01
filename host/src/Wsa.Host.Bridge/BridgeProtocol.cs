@@ -8,7 +8,7 @@ public static class BridgeProtocol
     public const uint Magic = 0x42415357;
     public const int HeaderSize = 16;
     public const int Major = 1;
-    public const int Minor = 10;
+    public const int Minor = 11;
     public const int MaxJson = 64 * 1024;
     public const int MaxData = 1024 * 1024;
     public const int SharedGetHeaderSize = 20;
@@ -42,6 +42,8 @@ public static class BridgeProtocol
     public const ushort SharedDelete = 0x0047;
     public const ushort GetNotifications = 0x0050;
     public const ushort NotificationAction = 0x0051;
+    public const ushort GetGmsStatus = 0x0052;
+    public const ushort SetGmsControl = 0x0053;
     public const ushort Response = 0x8000;
     public const ushort Error = 0xFFFF;
 

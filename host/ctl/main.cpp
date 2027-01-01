@@ -81,8 +81,12 @@ void PrintUsage()
         << "  preflight [--simulate-whp-missing] [--open-optional-features]  check WHP HypervisorPlatform & package paths\n"
         << "  addon status [--addons-dir PATH]          show installed/enabled pure-Windows read-only addons\n"
         << "  addon catalog                             query official Google Android 17 x86_64 SDK catalog\n"
-        << "  addon install arm64 [--accept-license] [--source PATH] [--no-enable] [--restart]\n"
+        << "  addon install <arm64|gms> [--accept-license] [--source PATH] [--no-enable] [--restart]\n"
         << "  addon enable|disable|uninstall <id> [--addons-dir PATH] [--restart]\n"
+        << "  gms status [--apps] [--package PKG]       show GMS state, PID, RSS/swap, zram & auto-detect\n"
+        << "  gms enable|freeze|unfreeze|disable|auto   control GMS two-stage memory governance (v1.11)\n"
+        << "  gms policy <pkg> <auto|force_on|force_off> set per-app 3-state GMS override\n"
+        << "  gms config [--freeze-delay S] [--disable-delay S]  configure Stage 1/2 idle timers\n"
         << "  shutdown                   gracefully shut down Android VM and stop wsa-daemon\n";
 }
 
@@ -1384,12 +1388,12 @@ int wmain(int argc, wchar_t** argv)
             {
                 if (idx >= argc)
                 {
-                    throw std::invalid_argument("addon install requires <id> (currently: arm64)");
+                    throw std::invalid_argument("addon install requires <id> (arm64 | gms)");
                 }
                 const std::string id = Narrow(argv[idx++]);
-                if (id != "arm64")
+                if (id != "arm64" && id != "gms")
                 {
-                    throw std::invalid_argument("unsupported addon id for H2: " + id + " (supported: arm64)");
+                    throw std::invalid_argument("unsupported addon id: " + id + " (supported: arm64, gms)");
                 }
                 wsa::addon::InstallOptions iopt{};
                 bool doRestart = false;
@@ -1445,7 +1449,7 @@ int wmain(int argc, wchar_t** argv)
                     stoppedDaemon = shutdownRunningDaemonIfRequested(doRestart);
                 };
                 wsa::addon::AddonManager mgr(addonsDir);
-                const auto rec = mgr.InstallArm64Addon(iopt);
+                const auto rec = (id == "gms") ? mgr.InstallGmsAddon(iopt) : mgr.InstallArm64Addon(iopt);
                 const bool restartedDaemon = restartDaemonIfNeeded(stoppedDaemon);
 
                 JsonObject out;
@@ -1558,6 +1562,113 @@ int wmain(int argc, wchar_t** argv)
             else
             {
                 throw std::invalid_argument("unknown addon subcommand: " + sub);
+            }
+        }
+        else if (cmd == "gms")
+        {
+            if (idx >= argc)
+            {
+                std::cerr << "gms requires subcommand: status|enable|freeze|unfreeze|disable|auto|policy|config\n";
+                return 2;
+            }
+            const std::string sub = Narrow(argv[idx++]);
+            if (sub == "status")
+            {
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"gms_status"));
+                while (idx < argc)
+                {
+                    const std::wstring_view opt = argv[idx++];
+                    if (opt == L"--apps")
+                    {
+                        req.SetNamedValue(L"includeApps", JsonValue::CreateBooleanValue(true));
+                    }
+                    else if (opt == L"--package" && idx < argc)
+                    {
+                        req.SetNamedValue(
+                            L"packageName",
+                            JsonValue::CreateStringValue(winrt::hstring(argv[idx++])));
+                    }
+                    else
+                    {
+                        throw std::invalid_argument("unknown gms status option: " + Narrow(opt));
+                    }
+                }
+                timeout = std::chrono::seconds(20);
+            }
+            else if (sub == "enable" || sub == "freeze" || sub == "unfreeze"
+                     || sub == "disable" || sub == "auto")
+            {
+                if (idx < argc)
+                {
+                    throw std::invalid_argument("unexpected extra argument for gms " + sub);
+                }
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"gms_control"));
+                req.SetNamedValue(
+                    L"action", JsonValue::CreateStringValue(winrt::to_hstring(sub)));
+                timeout = std::chrono::seconds(35);
+            }
+            else if (sub == "policy")
+            {
+                if (idx + 1 >= argc)
+                {
+                    std::cerr << "gms policy requires <package> <auto|force_on|force_off>\n";
+                    return 2;
+                }
+                const std::string pkg = Narrow(argv[idx++]);
+                const std::string pol = Narrow(argv[idx++]);
+                if (idx < argc)
+                {
+                    throw std::invalid_argument("unexpected extra argument for gms policy");
+                }
+                if (pol != "auto" && pol != "force_on" && pol != "force_off")
+                {
+                    throw std::invalid_argument(
+                        "gms policy must be auto, force_on, or force_off (got: " + pol + ")");
+                }
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"gms_control"));
+                req.SetNamedValue(
+                    L"packageName", JsonValue::CreateStringValue(winrt::to_hstring(pkg)));
+                req.SetNamedValue(
+                    L"policy", JsonValue::CreateStringValue(winrt::to_hstring(pol)));
+                timeout = std::chrono::seconds(20);
+            }
+            else if (sub == "config")
+            {
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"gms_control"));
+                bool any = false;
+                while (idx < argc)
+                {
+                    const std::wstring_view opt = argv[idx++];
+                    if (opt == L"--freeze-delay" && idx < argc)
+                    {
+                        const int s1 = std::stoi(Narrow(argv[idx++]));
+                        req.SetNamedValue(
+                            L"stage1FreezeDelaySec", JsonValue::CreateNumberValue(s1));
+                        any = true;
+                    }
+                    else if (opt == L"--disable-delay" && idx < argc)
+                    {
+                        const int s2 = std::stoi(Narrow(argv[idx++]));
+                        req.SetNamedValue(
+                            L"stage2DisableDelaySec", JsonValue::CreateNumberValue(s2));
+                        any = true;
+                    }
+                    else
+                    {
+                        throw std::invalid_argument("unknown gms config option: " + Narrow(opt));
+                    }
+                }
+                if (!any)
+                {
+                    std::cerr << "gms config requires --freeze-delay SEC and/or --disable-delay SEC\n";
+                    return 2;
+                }
+                timeout = std::chrono::seconds(20);
+            }
+            else
+            {
+                std::cerr << "unknown gms subcommand: " << sub << '\n';
+                return 2;
             }
         }
         else if (cmd == "toast-activate")

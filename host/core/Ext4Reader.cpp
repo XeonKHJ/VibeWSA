@@ -351,14 +351,14 @@ private:
 };
 
 std::vector<ByteRange> LocatePartitionRanges(
-    const RandomAccessBlockStream& stream, const std::string& partitionName)
+    const RandomAccessBlockStream& stream, const std::string& partitionName, bool allowRawFallback)
 {
     const size_t probeLen = static_cast<size_t>(std::min<uint64_t>(stream.Size(), 4ULL * 1024 * 1024));
     std::vector<uint8_t> head(probeLen);
     stream.ReadExactAt(0, head.data(), probeLen);
 
     // 1. Direct raw ext4 image?
-    if (probeLen >= 0x43A && ReadLe16(head.data() + 0x438) == 0xEF53U)
+    if (allowRawFallback && probeLen >= 0x43A && ReadLe16(head.data() + 0x438) == 0xEF53U)
     {
         return {{0, stream.Size()}};
     }
@@ -471,11 +471,11 @@ std::vector<ByteRange> LocatePartitionRanges(
                     throw std::runtime_error("corrupt Android LP extent sector count");
                 }
                 const uint64_t extBytes = numSectors * 512ULL;
-                if (targetType == 0)  // LP_TARGET_TYPE_ZERO
+                if (targetType == 1)  // LP_TARGET_TYPE_ZERO (0 = LP_TARGET_TYPE_LINEAR, 1 = LP_TARGET_TYPE_ZERO)
                 {
                     ranges.push_back({UINT64_MAX, extBytes});
                 }
-                else
+                else if (targetType == 0)  // LP_TARGET_TYPE_LINEAR
                 {
                     if (targetData > (stream.Size() - superOff) / 512ULL
                         || extBytes > (stream.Size() - superOff) - targetData * 512ULL)
@@ -483,6 +483,11 @@ std::vector<ByteRange> LocatePartitionRanges(
                         throw std::runtime_error("Android LP extent exceeds super image bounds");
                     }
                     ranges.push_back({superOff + targetData * 512ULL, extBytes});
+                }
+                else
+                {
+                    throw std::runtime_error(
+                        "unsupported Android LP extent target_type=" + std::to_string(targetType));
                 }
             }
             if (!ranges.empty())
@@ -1159,12 +1164,12 @@ struct Ext4ImageReader::Impl
 };
 
 Ext4ImageReader::Ext4ImageReader(
-    const std::filesystem::path& imagePath, const std::string& partitionName)
+    const std::filesystem::path& imagePath, const std::string& partitionName, bool allowRawFallback)
     : m_impl(std::make_unique<Impl>())
 {
     auto file = std::make_shared<WinReadOnlyFile>(imagePath);
     auto stream = std::make_shared<RandomAccessBlockStream>(std::move(file));
-    auto ranges = LocatePartitionRanges(*stream, partitionName);
+    auto ranges = LocatePartitionRanges(*stream, partitionName, allowRawFallback);
     m_impl->part = std::make_unique<PartitionSliceStream>(std::move(stream), std::move(ranges));
 
     uint8_t sb[1024]{};

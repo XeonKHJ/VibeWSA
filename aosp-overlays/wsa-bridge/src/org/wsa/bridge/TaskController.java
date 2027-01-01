@@ -31,7 +31,7 @@ final class TaskController {
             throw new BridgeError(
                     "NOT_IMPLEMENTED", "ListApps requires negotiated protocol minor 6", false);
         }
-        JSONArray apps = operations.listLaunchableApps();
+        JSONArray apps = operations.listLaunchableApps(protocolMinor);
         try {
             return new JSONObject().put("apps", apps);
         } catch (JSONException e) {
@@ -60,13 +60,20 @@ final class TaskController {
         HardwareDisplayWindow.DisplaySpec displaySpec =
                 displayCoordinator.parseDisplaySpecForOpen(request, protocolMinor);
         Map<String, String> extras = stringExtras(request, protocolMinor);
-        AppOperations.LaunchResult result =
-                operations.launch(windowId, packageName, activity, displaySpec, extras);
+        operations.gmsGovernor().onWindowOpening(windowId, packageName);
+        AppOperations.LaunchResult result;
+        try {
+            result = operations.launch(windowId, packageName, activity, displaySpec, extras);
+        } catch (BridgeError | RuntimeException e) {
+            operations.gmsGovernor().onWindowClosed(windowId);
+            throw e;
+        }
         WindowRegistry.WindowRecord record =
-                new WindowRegistry.WindowRecord(packageName, result, displaySpec);
+                new WindowRegistry.WindowRecord(windowId, packageName, result, displaySpec);
         try {
             registry.register(windowId, record);
         } catch (BridgeError e) {
+            operations.gmsGovernor().onWindowClosed(windowId);
             if (result.displayWindow != null) {
                 result.displayWindow.close();
             }
@@ -127,6 +134,7 @@ final class TaskController {
             if (record.displayWindow != null) {
                 record.displayWindow.close();
             }
+            operations.gmsGovernor().onWindowClosed(record.windowId);
         }
         return removed;
     }

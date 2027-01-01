@@ -100,6 +100,12 @@ public:
     // with `security.selinux` xattrs and `/addon.prop`.
     AddonRecord InstallArm64Addon(const InstallOptions& opts);
 
+    // Installs minimal Pico/Core `gms` (H3: Google Play Store + GmsCore + GSF + minimal permissions/
+    // sysconfig, excluding Velvet/Wellbeing/AndroidAuto/SetupWizard/bloatware) from official Google
+    // Android SDK `google_apis_playstore` online repository (requires `acceptLicense=true`) or a local
+    // `.zip` / `system.img` / `product.img` / staging directory into `gms-addon.img`.
+    AddonRecord InstallGmsAddon(const InstallOptions& opts);
+
     // Enables or disables an already-installed addon and updates active addon selection.
     AddonRecord SetAddonEnabled(const std::string& id, bool enabled);
 
