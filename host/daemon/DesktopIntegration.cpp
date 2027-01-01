@@ -1497,8 +1497,15 @@ JsonObject DesktopIntegration::DismissNotification(
     {
         try
         {
-            ToastNotificationManager::History().Remove(
-                HashHex16(key), HashHex16(pkg), kSubsystemAumid);
+            if (wsa::pkg::IsRunningPackaged())
+            {
+                ToastNotificationManager::History().Remove(HashHex16(key), HashHex16(pkg));
+            }
+            else
+            {
+                ToastNotificationManager::History().Remove(
+                    HashHex16(key), HashHex16(pkg), kSubsystemAumid);
+            }
         }
         catch (...)
         {
@@ -1525,8 +1532,16 @@ void DesktopIntegration::RecordToastActivation(std::string_view key, std::string
     {
         try
         {
-            ToastNotificationManager::History().Remove(
-                HashHex16(key), HashHex16(packageName), kSubsystemAumid);
+            if (wsa::pkg::IsRunningPackaged())
+            {
+                ToastNotificationManager::History().Remove(
+                    HashHex16(key), HashHex16(packageName));
+            }
+            else
+            {
+                ToastNotificationManager::History().Remove(
+                    HashHex16(key), HashHex16(packageName), kSubsystemAumid);
+            }
         }
         catch (...)
         {

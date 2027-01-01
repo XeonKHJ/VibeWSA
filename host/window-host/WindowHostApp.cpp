@@ -1778,27 +1778,84 @@ void WindowHostApp::StartPackagedEntryMode()
             cmdLine += L"launcher";
         }
 
+        SECURITY_ATTRIBUTES pipeSa{};
+        pipeSa.nLength = sizeof(pipeSa);
+        pipeSa.bInheritHandle = TRUE;
+        HANDLE hReadOut = nullptr;
+        HANDLE hWriteOut = nullptr;
+        const bool hasPipe = (::CreatePipe(&hReadOut, &hWriteOut, &pipeSa, 0) != FALSE);
+        if (hasPipe)
+        {
+            ::SetHandleInformation(hReadOut, HANDLE_FLAG_INHERIT, 0);
+        }
+
         STARTUPINFOW si{};
         si.cb = sizeof(si);
+        if (hasPipe)
+        {
+            si.dwFlags = STARTF_USESTDHANDLES;
+            si.hStdInput = ::GetStdHandle(STD_INPUT_HANDLE);
+            si.hStdOutput = hWriteOut;
+            si.hStdError = hWriteOut;
+        }
         PROCESS_INFORMATION pi{};
         DWORD exitCode = 1;
+        std::string capturedOutput;
         if (!ctlExe.empty()
             && ::CreateProcessW(
                 ctlExe.c_str(),
                 cmdLine.data(),
                 nullptr,
                 nullptr,
-                FALSE,
+                hasPipe ? TRUE : FALSE,
                 CREATE_NO_WINDOW,
                 nullptr,
                 ctlExe.parent_path().c_str(),
                 &si,
                 &pi))
         {
-            ::WaitForSingleObject(pi.hProcess, 240000);
-            ::GetExitCodeProcess(pi.hProcess, &exitCode);
+            if (hasPipe)
+            {
+                ::CloseHandle(hWriteOut);
+                hWriteOut = nullptr;
+                std::thread reader([hReadOut, &capturedOutput] {
+                    char buf[4096];
+                    DWORD got = 0;
+                    while (::ReadFile(hReadOut, buf, sizeof(buf), &got, nullptr) && got > 0)
+                    {
+                        if (capturedOutput.size() < 16384)
+                        {
+                            capturedOutput.append(buf, got);
+                        }
+                    }
+                });
+                const DWORD waitRes = ::WaitForSingleObject(pi.hProcess, 240000);
+                if (waitRes == WAIT_TIMEOUT)
+                {
+                    ::TerminateProcess(pi.hProcess, 1);
+                    exitCode = 124;
+                }
+                else
+                {
+                    ::GetExitCodeProcess(pi.hProcess, &exitCode);
+                }
+                reader.join();
+                ::CloseHandle(hReadOut);
+                hReadOut = nullptr;
+            }
+            else
+            {
+                ::WaitForSingleObject(pi.hProcess, 240000);
+                ::GetExitCodeProcess(pi.hProcess, &exitCode);
+            }
             ::CloseHandle(pi.hThread);
             ::CloseHandle(pi.hProcess);
+        }
+        else
+        {
+            if (hWriteOut) ::CloseHandle(hWriteOut);
+            if (hReadOut) ::CloseHandle(hReadOut);
+            capturedOutput = "cannot launch wsa-ctl.exe (err=" + std::to_string(::GetLastError()) + ")";
         }
 
         if (exitCode == 0)
@@ -1826,13 +1883,64 @@ void WindowHostApp::StartPackagedEntryMode()
             {
                 m_exitCodeOut->store(static_cast<int>(exitCode), std::memory_order_release);
             }
+            std::string extractedErr;
+            std::istringstream iss(capturedOutput);
+            std::string line;
+            while (std::getline(iss, line))
+            {
+                while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+                {
+                    line.pop_back();
+                }
+                if (line.empty()) continue;
+                if (line.front() == '{')
+                {
+                    try
+                    {
+                        const auto jo = JsonObject::Parse(winrt::to_hstring(line));
+                        const auto errStr = ToUtf8(jo.GetNamedString(L"error", L"").c_str());
+                        if (!errStr.empty())
+                        {
+                            extractedErr = errStr;
+                            continue;
+                        }
+                    }
+                    catch (...)
+                    {
+                    }
+                }
+                extractedErr = line;
+            }
+            std::wstring errHeading = !apkPath.empty()
+                ? (L"APK 安装失败 (rc=" + std::to_wstring(exitCode) + L")")
+                : (!toastUri.empty()
+                       ? (L"打开通知失败 (rc=" + std::to_wstring(exitCode) + L")")
+                       : (L"WSA 启动失败 (rc=" + std::to_wstring(exitCode) + L")"));
+            std::wstring errDetail;
+            if (!extractedErr.empty())
+            {
+                errDetail = Widen(extractedErr);
+                if (extractedErr.find("INSTALL_FAILED_NO_MATCHING_ABIS") != std::string::npos)
+                {
+                    errDetail += L"\n\n提示：该 APK 仅包含 ARM (arm64-v8a) 原生库，当前安装的系统镜像未启用 ARM64 转译。";
+                }
+            }
+            else
+            {
+                errDetail = L"请检查 LocalState\\logs\\ 目录中的守护进程日志。";
+            }
             if (m_uiDispatcher)
             {
-                m_uiDispatcher.TryEnqueue([ring, titleText, detailText, exitCode]() mutable {
-                    ring.IsActive(false);
-                    titleText.Text(L"WSA 启动失败 (rc=" + std::to_wstring(exitCode) + L")");
-                    detailText.Text(L"请检查 LocalState\\logs\\ 目录中的守护进程日志。");
-                });
+                m_uiDispatcher.TryEnqueue(
+                    [bootWin, ring, titleText, detailText, errHeading, errDetail]() mutable {
+                        ring.IsActive(false);
+                        ring.Visibility(Visibility::Collapsed);
+                        titleText.Text(errHeading);
+                        titleText.Foreground(
+                            SolidColorBrush(Windows::UI::ColorHelper::FromArgb(255, 248, 113, 113)));
+                        detailText.Text(errDetail);
+                        ResizeWindowClientDips(bootWin, 580, 270);
+                    });
             }
         }
     }).detach();
