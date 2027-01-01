@@ -1268,6 +1268,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-g5.ps1
 
 # H1（MSIX 安装包瘦身与运行时洁净化：0 Debug CRT、userdata.img.gz 流式稀疏解压、WindowsApps < 3.2 GiB、坏包拦截与升级保数据）验收
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-h1.ps1
+
+# H2（纯 Windows 可选只读扩展盘架构 LocalState\addons\ + EROFS/overlayfs 与在线 ARM64 转译插件，零 WSL 运行时依赖）验收
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-h2.ps1
 ```
 
 ### 15.5 本地/侧载 MSIX 打包、签名、安装、原地升级与卸载（G5 / H1，100% 只读 `os.img` + 压缩 `userdata.img.gz`）
@@ -1303,6 +1306,27 @@ wsa-window-host.exe --simulate-whp-missing
 
 # 彻底卸载并清理 LocalState 与开始菜单快捷方式：
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\msix\uninstall-wsa-msix.ps1
+```
+
+### 15.5.1 H2：纯 Windows 可选只读扩展盘与在线 ARM64 转译插件管理（无需 WSL）
+
+纯 `x86_64` MSIX 安装后，无需 WSL 即可通过 `wsa-ctl addon` 在 Windows 侧直接管理位于 `LocalState\addons\`（跨 MSIX 升级自动保留）的可选只读 EROFS 扩展盘（通过 PCI `00:03.0` → `/oem` → 第二阶段只读 `overlayfs` 生效，不改写 `WindowsApps\...\os.img`）：
+
+```powershell
+# 查询官方 Google Android 17 x86_64 SDK 目录（自动复用宿主系统代理）与当前扩展状态
+wsa-ctl.exe addon catalog
+wsa-ctl.exe addon status
+
+# 在线下载官方镜像并构建 arm64-addon.img（必须显式同意许可，--restart 在校验构建完毕后自动停机应用并重启守护进程）
+wsa-ctl.exe addon install arm64 --accept-license --restart
+
+# 或从本地已下载的官方 ZIP / system.img 提取构建（完全离线、零 WSL 依赖）
+wsa-ctl.exe addon install arm64 --source "$env:LOCALAPPDATA\WsaWhp\downloads\api37_2_system.img" --restart
+
+# 临时停用（保留磁盘镜像）、重新启用或彻底卸载还原纯 x86_64
+wsa-ctl.exe addon disable arm64 --restart
+wsa-ctl.exe addon enable arm64 --restart
+wsa-ctl.exe addon uninstall arm64 --restart
 ```
 
 ### 15.6 G6：物理硬件边界核查与复验前置检测

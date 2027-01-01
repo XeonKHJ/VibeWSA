@@ -214,6 +214,19 @@ std::filesystem::path DefaultIconCacheDir()
     return DefaultStateDir() / L"icons";
 }
 
+std::filesystem::path DefaultAddonsDir()
+{
+    if (IsRunningPackaged())
+    {
+        const auto lf = PackagedLocalFolder();
+        if (!lf.empty())
+        {
+            return lf / L"addons";
+        }
+    }
+    return DefaultStateDir() / L"addons";
+}
+
 std::filesystem::path ResolveStableExePath(
     const wchar_t* exeName, const std::filesystem::path& fallbackPath)
 {

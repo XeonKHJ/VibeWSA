@@ -25,6 +25,8 @@ JsonObject MakeOk()
 {
     JsonObject obj;
     obj.SetNamedValue(L"ok", JsonValue::CreateBooleanValue(true));
+    obj.SetNamedValue(
+        L"daemonPid", JsonValue::CreateNumberValue(static_cast<double>(::GetCurrentProcessId())));
     return obj;
 }
 
@@ -412,6 +414,20 @@ JsonObject BridgeGateway::HandleStatus()
     obj.SetNamedValue(
         L"userdataInitSparseWrittenBytes",
         JsonValue::CreateNumberValue(static_cast<double>(m_vm.UserdataInitSparseWrittenBytes())));
+    obj.SetNamedValue(
+        L"addonsDir",
+        JsonValue::CreateStringValue(winrt::hstring(m_vm.Config().addonsDir.wstring())));
+    obj.SetNamedValue(
+        L"activeAddonImgPath",
+        JsonValue::CreateStringValue(winrt::hstring(m_vm.ActiveAddonImgPath().wstring())));
+    {
+        JsonArray activeAddons;
+        for (const auto& aid : m_vm.ActiveAddonIds())
+        {
+            activeAddons.Append(JsonValue::CreateStringValue(winrt::hstring(Widen(aid))));
+        }
+        obj.SetNamedValue(L"activeAddons", activeAddons);
+    }
     obj.SetNamedValue(
         L"audioEnabled", JsonValue::CreateBooleanValue(m_vm.Config().enableAudio));
     obj.SetNamedValue(

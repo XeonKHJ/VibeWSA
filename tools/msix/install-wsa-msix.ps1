@@ -27,20 +27,22 @@ if ($sig.Status -ne [System.Management.Automation.SignatureStatus]::Valid) {
 }
 
 # Gracefully stop any running default-pipe wsa-daemon so open handles inside WindowsApps release cleanly
-if (Get-Process -Name "wsa-daemon" -ErrorAction SilentlyContinue) {
-    $aliasCtl = Join-Path $env:LOCALAPPDATA "Microsoft\WindowsApps\wsa-ctl.exe"
-    $repoCtl = Join-Path ([System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\.."))) "host\ctl\bin\Release\x64\wsa-ctl.exe"
-    foreach ($ctl in @($aliasCtl, $repoCtl)) {
-        if (Test-Path -LiteralPath $ctl) {
-            try {
-                & $ctl shutdown 2>$null | Out-Null
-                $global:LASTEXITCODE = 0
-                break
-            } catch {
+if (Get-Process -Name "wsa-daemon","crosvm","wsa-window-host" -ErrorAction SilentlyContinue) {
+    if (Get-Process -Name "wsa-daemon" -ErrorAction SilentlyContinue) {
+        $aliasCtl = Join-Path $env:LOCALAPPDATA "Microsoft\WindowsApps\wsa-ctl.exe"
+        $repoCtl = Join-Path ([System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\.."))) "host\ctl\bin\Release\x64\wsa-ctl.exe"
+        foreach ($ctl in @($aliasCtl, $repoCtl)) {
+            if (Test-Path -LiteralPath $ctl) {
+                try {
+                    & $ctl shutdown 2>$null | Out-Null
+                    $global:LASTEXITCODE = 0
+                    break
+                } catch {
+                }
             }
         }
     }
-    $waitDeadline = [DateTime]::UtcNow.AddSeconds(15)
+    $waitDeadline = [DateTime]::UtcNow.AddSeconds(45)
     while ([DateTime]::UtcNow -lt $waitDeadline) {
         $alive = @(Get-Process -Name "wsa-daemon","crosvm","wsa-window-host" -ErrorAction SilentlyContinue)
         if ($alive.Count -eq 0) { break }

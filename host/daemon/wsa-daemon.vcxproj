@@ -80,6 +80,9 @@
     <ClCompile Include="..\core\GeometryTxEngine.cpp" />
     <ClCompile Include="..\core\DaemonRpc.cpp" />
     <ClCompile Include="..\core\GzipStream.cpp" />
+    <ClCompile Include="..\core\ErofsWriter.cpp" />
+    <ClCompile Include="..\core\Ext4Reader.cpp" />
+    <ClCompile Include="..\core\AddonManager.cpp" />
     <ClCompile Include="..\core\PackagePaths.cpp" />
     <ClCompile Include="..\core\WhpPreflight.cpp" />
   </ItemGroup>
@@ -99,6 +102,9 @@
     <ClInclude Include="..\core\GeometryTxEngine.h" />
     <ClInclude Include="..\core\DaemonRpc.h" />
     <ClInclude Include="..\core\GzipStream.h" />
+    <ClInclude Include="..\core\ErofsWriter.h" />
+    <ClInclude Include="..\core\Ext4Reader.h" />
+    <ClInclude Include="..\core\AddonManager.h" />
     <ClInclude Include="..\core\PackagePaths.h" />
     <ClInclude Include="..\core\WhpPreflight.h" />
   </ItemGroup>

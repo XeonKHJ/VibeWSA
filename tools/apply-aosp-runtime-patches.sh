@@ -2558,3 +2558,224 @@ else:
 PY
 fi
 done
+
+# H2/H3: Optional read-only WSA addon disk (PCI 00:03.0 EROFS -> /oem in first_stage_mount,
+# then read-only overlayfs onto non-exec /system/{lib64,etc} & /product/{priv-app,app,framework,etc,lib64}
+# plus read-only MS_BIND for /system/bin/arm64 in SecondStageMain as u:r:init:s0 BEFORE PropertyInit()).
+# Strictly gated on kernel cmdline `androidboot.wsa_addon=1` so stock boots incur zero change/delay.
+fsm_android_file="$aosp_root/system/core/init/first_stage_mount_android.cpp"
+if [[ -f "$fsm_android_file" ]]; then
+python3 - "$fsm_android_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+
+marker = "MountWsaOptionalAddonErofs();"
+if marker in text:
+    print("init first_stage_mount_android WSA addon EROFS patch is already applied")
+else:
+    inc_anchor = '#include <android-base/strings.h>\n'
+    inc_patch = '''#include <android-base/file.h>
+#include <android-base/logging.h>
+#include <android-base/strings.h>
+#include <dirent.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <unistd.h>
+#include <chrono>
+#include <cstdio>
+#include <thread>
+'''
+    if text.count(inc_anchor) != 1:
+        raise SystemExit("could not uniquely locate strings.h include in first_stage_mount_android.cpp")
+    text = text.replace(inc_anchor, inc_patch, 1)
+
+    fn_anchor = "void FirstStageMountAndroid::MountOverlays() {\n"
+    fn_patch = '''static void MountWsaOptionalAddonErofs() {
+    std::string cmdline;
+    if (!android::base::ReadFileToString("/proc/cmdline", &cmdline) ||
+        cmdline.find("androidboot.wsa_addon=1") == std::string::npos) {
+        return;
+    }
+
+    // Locate optional VirtIO block device at PCI 0000:00:03.0 (ro EROFS addon image).
+    std::string dev_name;
+    unsigned int dev_major = 0;
+    unsigned int dev_minor = 0;
+    for (int attempt = 0; attempt < 250 && dev_major == 0; ++attempt) {
+        const std::string pci_dir = "/sys/bus/pci/devices/0000:00:03.0";
+        DIR* dp = opendir(pci_dir.c_str());
+        if (dp) {
+            struct dirent* ent = nullptr;
+            while ((ent = readdir(dp)) != nullptr) {
+                if (strncmp(ent->d_name, "virtio", 6) != 0) continue;
+                std::string blk_root = pci_dir + "/" + ent->d_name + "/block";
+                DIR* bdp = opendir(blk_root.c_str());
+                if (!bdp) continue;
+                struct dirent* bent = nullptr;
+                while ((bent = readdir(bdp)) != nullptr) {
+                    if (bent->d_name[0] == '.') continue;
+                    std::string dev_file = blk_root + "/" + bent->d_name + "/dev";
+                    std::string dev_str;
+                    if (android::base::ReadFileToString(dev_file, &dev_str)) {
+                        unsigned int maj = 0, min = 0;
+                        if (sscanf(dev_str.c_str(), "%u:%u", &maj, &min) == 2 && maj > 0) {
+                            dev_name = bent->d_name;
+                            dev_major = maj;
+                            dev_minor = min;
+                            break;
+                        }
+                    }
+                }
+                closedir(bdp);
+                if (dev_major > 0) break;
+            }
+            closedir(dp);
+        }
+        if (dev_major == 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+    }
+
+    if (dev_major == 0) {
+        LOG(ERROR) << "WSA_WHP_ADDON_MISSING: androidboot.wsa_addon=1 set but PCI 0000:00:03.0 block device not found";
+        return;
+    }
+
+    const char* blk_node = "/dev/block/wsa_addon";
+    unlink(blk_node);
+    if (mknod(blk_node, S_IFBLK | 0600, makedev(dev_major, dev_minor)) != 0) {
+        PLOG(ERROR) << "WSA_WHP_ADDON_ERR: mknod " << blk_node << " failed";
+        return;
+    }
+
+    if (mount(blk_node, "/oem", "erofs", MS_RDONLY | MS_NOATIME, "") != 0) {
+        PLOG(ERROR) << "WSA_WHP_ADDON_ERR: mount erofs " << dev_name << " -> /oem failed";
+        unlink(blk_node);
+        return;
+    }
+    unlink(blk_node);
+    LOG(INFO) << "WSA_WHP_ADDON_EROFS_MOUNTED dev=" << dev_name << " target=/oem";
+}
+
+void FirstStageMountAndroid::MountOverlays() {
+    MountWsaOptionalAddonErofs();
+'''
+    if text.count(fn_anchor) != 1:
+        raise SystemExit("could not uniquely locate MountOverlays in first_stage_mount_android.cpp")
+    text = text.replace(fn_anchor, fn_patch, 1)
+    path.write_text(text)
+    print("applied init first_stage_mount_android WSA addon EROFS patch")
+PY
+fi
+
+init_cpp_file="$aosp_root/system/core/init/init.cpp"
+if [[ -f "$init_cpp_file" ]]; then
+python3 - "$init_cpp_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+
+marker = "MountWsaSecondStageAddonOverlays();"
+if marker in text:
+    print("init.cpp WSA second-stage addon overlayfs patch is already applied")
+else:
+    anchor = "    PropertyInit();\n"
+    patch = '''    // H2/H3: Mount optional read-only addon overlays from /oem as u:r:init:s0 (after SELinux
+    // enforcement & kernel->init transition, BEFORE PropertyInit and LoadBootScripts).
+    {
+        auto MountWsaSecondStageAddonOverlays = []() {
+            if (access("/oem/addon.prop", R_OK) != 0) {
+                return;
+            }
+            auto is_dir_path = [](const char* p) -> bool {
+                struct stat st{};
+                return stat(p, &st) == 0 && S_ISDIR(st.st_mode);
+            };
+            auto mount_ro_overlay = [&](const char* sub, const char* tag) -> bool {
+                std::string upper = std::string("/oem") + sub;
+                if (!is_dir_path(upper.c_str()) || !is_dir_path(sub)) {
+                    return false;
+                }
+                std::string opts = "lowerdir=" + upper + ":" + sub;
+                if (mount(tag, sub, "overlay", MS_RDONLY | MS_NOATIME, opts.c_str()) != 0) {
+                    PLOG(ERROR) << "WSA_WHP_ADDON_ERR: overlay mount " << opts << " -> " << sub << " failed";
+                    return false;
+                }
+                return true;
+            };
+            int mounted_count = 0;
+            static constexpr const char* kOverlayTargets[] = {
+                "/system/lib64",
+                "/system/etc",
+                "/product/priv-app",
+                "/product/app",
+                "/product/framework",
+                "/product/etc",
+                "/product/lib64",
+            };
+            for (const char* sub : kOverlayTargets) {
+                if (mount_ro_overlay(sub, "overlay-wsa-addon")) {
+                    ++mounted_count;
+                }
+            }
+            bool bin_arm64_bound = false;
+            if (is_dir_path("/oem/system/bin/arm64") && is_dir_path("/system/bin/arm64")) {
+                if (mount("/oem/system/bin/arm64", "/system/bin/arm64", nullptr, MS_BIND | MS_RDONLY, nullptr) == 0) {
+                    bin_arm64_bound = true;
+                } else {
+                    PLOG(ERROR) << "WSA_WHP_ADDON_ERR: bind mount /oem/system/bin/arm64 -> /system/bin/arm64 failed";
+                }
+            }
+            LOG(INFO) << "WSA_WHP_ADDON_OVERLAYS_ACTIVE count=" << mounted_count
+                      << " bin_arm64_bound=" << (bin_arm64_bound ? 1 : 0);
+        };
+        MountWsaSecondStageAddonOverlays();
+    }
+
+    PropertyInit();
+'''
+    if text.count(anchor) != 1:
+        raise SystemExit("could not uniquely locate PropertyInit() in init.cpp")
+    text = text.replace(anchor, patch, 1)
+    path.write_text(text)
+    print("applied init.cpp WSA second-stage addon overlayfs patch")
+PY
+fi
+
+prop_svc_file="$aosp_root/system/core/init/property_service.cpp"
+if [[ -f "$prop_svc_file" ]]; then
+python3 - "$prop_svc_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+text = path.read_text()
+
+marker = 'access("/oem/addon.prop", R_OK)'
+if marker in text:
+    print("init property_service WSA addon.prop patch is already applied")
+else:
+    anchor = '    load_properties_from_partition("product", /* support_legacy_path_until */ 30);\n'
+    patch = '''    load_properties_from_partition("product", /* support_legacy_path_until */ 30);
+
+    if (access("/oem/addon.prop", R_OK) == 0) {
+        LOG(INFO) << "Loading WSA optional addon properties from /oem/addon.prop";
+        if (auto res = load_properties_from_file("/oem/addon.prop", nullptr, &properties);
+            !res.has_value()) {
+            LOG(WARNING) << res.error();
+        }
+    }
+'''
+    if text.count(anchor) != 1:
+        raise SystemExit("could not uniquely locate product build.prop load in property_service.cpp")
+    text = text.replace(anchor, patch, 1)
+    path.write_text(text)
+    print("applied init property_service WSA addon.prop patch")
+PY
+fi

@@ -1,3 +1,4 @@
+#include "../core/AddonManager.h"
 #include "../core/DaemonRpc.h"
 #include "../core/PackagePaths.h"
 #include "../core/TextUtil.h"
@@ -78,6 +79,10 @@ void PrintUsage()
         << "  notifications dismiss <key>       dismiss notification on both Windows and Android\n"
         << "  toast-activate <wsa-toast://...>  URI handler invoked when clicking a Windows 11 Toast\n"
         << "  preflight [--simulate-whp-missing] [--open-optional-features]  check WHP HypervisorPlatform & package paths\n"
+        << "  addon status [--addons-dir PATH]          show installed/enabled pure-Windows read-only addons\n"
+        << "  addon catalog                             query official Google Android 17 x86_64 SDK catalog\n"
+        << "  addon install arm64 [--accept-license] [--source PATH] [--no-enable] [--restart]\n"
+        << "  addon enable|disable|uninstall <id> [--addons-dir PATH] [--restart]\n"
         << "  shutdown                   gracefully shut down Android VM and stop wsa-daemon\n";
 }
 
@@ -1157,6 +1162,402 @@ int wmain(int argc, wchar_t** argv)
             {
                 std::cerr << "unknown notifications subcommand: " << sub << '\n';
                 return 2;
+            }
+        }
+        else if (cmd == "addon")
+        {
+            if (idx >= argc)
+            {
+                std::cerr << "addon requires subcommand: status | catalog | install <id> | enable <id> | disable <id> | uninstall <id>\n";
+                return 2;
+            }
+            const std::string sub = Narrow(argv[idx++]);
+            std::filesystem::path addonsDir = wsa::pkg::DefaultAddonsDir();
+            bool explicitAddonsDir = false;
+
+            auto recordToJson = [](const wsa::addon::AddonRecord& r) {
+                JsonObject o;
+                o.SetNamedValue(L"id", JsonValue::CreateStringValue(winrt::hstring(Widen(r.id))));
+                o.SetNamedValue(L"installed", JsonValue::CreateBooleanValue(r.installed));
+                o.SetNamedValue(L"enabled", JsonValue::CreateBooleanValue(r.enabled));
+                o.SetNamedValue(L"version", JsonValue::CreateStringValue(winrt::hstring(Widen(r.version))));
+                o.SetNamedValue(L"sourceSdk", JsonValue::CreateStringValue(winrt::hstring(Widen(r.sourceSdk))));
+                o.SetNamedValue(L"sourceUrl", JsonValue::CreateStringValue(winrt::hstring(Widen(r.sourceUrl))));
+                o.SetNamedValue(L"imagePath", JsonValue::CreateStringValue(winrt::hstring(Widen(r.imagePath))));
+                o.SetNamedValue(L"imageSha256", JsonValue::CreateStringValue(winrt::hstring(Widen(r.imageSha256))));
+                o.SetNamedValue(L"bundleSha256", JsonValue::CreateStringValue(winrt::hstring(Widen(r.bundleSha256))));
+                o.SetNamedValue(L"imageSizeBytes", JsonValue::CreateNumberValue(static_cast<double>(r.imageSizeBytes)));
+                o.SetNamedValue(L"fileCount", JsonValue::CreateNumberValue(static_cast<double>(r.fileCount)));
+                o.SetNamedValue(L"symlinkCount", JsonValue::CreateNumberValue(static_cast<double>(r.symlinkCount)));
+                o.SetNamedValue(
+                    L"nativeBridgeVersion",
+                    JsonValue::CreateNumberValue(static_cast<double>(r.nativeBridgeVersion)));
+                o.SetNamedValue(
+                    L"installedUtc", JsonValue::CreateStringValue(winrt::hstring(Widen(r.installedUtc))));
+                return o;
+            };
+
+            auto queryLiveDaemonStatus = [&]() -> JsonObject {
+                DaemonRpcClient probe(pipePath);
+                if (!probe.Ping(std::chrono::milliseconds(500)))
+                {
+                    return nullptr;
+                }
+                try
+                {
+                    JsonObject stReq;
+                    stReq.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"status"));
+                    return probe.Call(stReq, std::chrono::seconds(5));
+                }
+                catch (...)
+                {
+                    return nullptr;
+                }
+            };
+
+            auto shutdownRunningDaemonIfRequested = [&](bool doRestart) -> bool {
+                if (!doRestart) return false;
+                DaemonRpcClient probe(pipePath);
+                if (!probe.Ping(std::chrono::milliseconds(500))) return false;
+                HANDLE hDaemon = nullptr;
+                HANDLE hCrosvm = nullptr;
+                try
+                {
+                    JsonObject stReq;
+                    stReq.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"status"));
+                    const auto st = probe.Call(stReq, std::chrono::seconds(5));
+                    const DWORD dPid = static_cast<DWORD>(st.GetNamedNumber(L"daemonPid", 0.0));
+                    const DWORD cPid = static_cast<DWORD>(st.GetNamedNumber(L"crosvmPid", 0.0));
+                    if (dPid != 0) hDaemon = ::OpenProcess(SYNCHRONIZE, FALSE, dPid);
+                    if (cPid != 0) hCrosvm = ::OpenProcess(SYNCHRONIZE, FALSE, cPid);
+                }
+                catch (...)
+                {
+                }
+                try
+                {
+                    JsonObject sdReq;
+                    sdReq.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"shutdown"));
+                    probe.Call(sdReq, std::chrono::seconds(30));
+                }
+                catch (...)
+                {
+                }
+                if (hDaemon)
+                {
+                    ::WaitForSingleObject(hDaemon, 35000);
+                    ::CloseHandle(hDaemon);
+                }
+                if (hCrosvm)
+                {
+                    ::WaitForSingleObject(hCrosvm, 35000);
+                    ::CloseHandle(hCrosvm);
+                }
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                while (std::chrono::steady_clock::now() < deadline)
+                {
+                    if (!probe.Ping(std::chrono::milliseconds(300)))
+                    {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                        return true;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                }
+                return true;
+            };
+            auto restartDaemonIfNeeded = [&](bool stoppedDaemon) -> bool {
+                if (!stoppedDaemon) return false;
+                if (pipePath != DaemonRpcClient::DefaultPipePath()) return false;
+                EnsureDaemonRunningIfDefaultPipe(pipePath);
+                DaemonRpcClient probe(pipePath);
+                return probe.Ping(std::chrono::milliseconds(2000));
+            };
+
+            if (sub == "catalog")
+            {
+                std::string apiPrefix = "android-37";
+                while (idx < argc)
+                {
+                    const std::wstring_view opt = argv[idx++];
+                    if (opt == L"--api" && idx < argc)
+                    {
+                        apiPrefix = Narrow(argv[idx++]);
+                    }
+                    else
+                    {
+                        throw std::invalid_argument("unknown addon catalog option: " + Narrow(opt));
+                    }
+                }
+                const auto cat = wsa::addon::AddonManager::QueryOfficialAndroid17Catalog(apiPrefix);
+                JsonObject o;
+                o.SetNamedValue(L"ok", JsonValue::CreateBooleanValue(true));
+                o.SetNamedValue(L"packagePath", JsonValue::CreateStringValue(winrt::hstring(Widen(cat.packagePath))));
+                o.SetNamedValue(L"downloadUrl", JsonValue::CreateStringValue(winrt::hstring(Widen(cat.downloadUrl))));
+                o.SetNamedValue(L"sizeBytes", JsonValue::CreateNumberValue(static_cast<double>(cat.sizeBytes)));
+                o.SetNamedValue(L"sha1", JsonValue::CreateStringValue(winrt::hstring(Widen(cat.sha1Hex))));
+                o.SetNamedValue(L"apiLevel", JsonValue::CreateStringValue(winrt::hstring(Widen(cat.apiLevel))));
+                std::cout << ToUtf8(o.Stringify().c_str()) << '\n';
+                return 0;
+            }
+            else if (sub == "status")
+            {
+                while (idx < argc)
+                {
+                    const std::wstring_view opt = argv[idx++];
+                    if (opt == L"--addons-dir" && idx < argc)
+                    {
+                        addonsDir = argv[idx++];
+                        explicitAddonsDir = true;
+                    }
+                    else
+                    {
+                        throw std::invalid_argument("unknown addon status option: " + Narrow(opt));
+                    }
+                }
+                const auto liveSt = queryLiveDaemonStatus();
+                if (!explicitAddonsDir && liveSt != nullptr && liveSt.HasKey(L"addonsDir"))
+                {
+                    const auto d = std::wstring(liveSt.GetNamedString(L"addonsDir", L"").c_str());
+                    if (!d.empty()) addonsDir = d;
+                }
+                wsa::addon::AddonManager mgr(addonsDir);
+                const auto list = mgr.ListAddons();
+                const auto sel = mgr.ResolveActiveAddonImage();
+
+                JsonObject out;
+                out.SetNamedValue(L"ok", JsonValue::CreateBooleanValue(true));
+                out.SetNamedValue(L"addonsDir", JsonValue::CreateStringValue(winrt::hstring(addonsDir.wstring())));
+                out.SetNamedValue(L"hasActiveAddon", JsonValue::CreateBooleanValue(sel.hasActiveAddon));
+                out.SetNamedValue(
+                    L"activeImagePath",
+                    JsonValue::CreateStringValue(winrt::hstring(sel.activeImagePath.wstring())));
+                out.SetNamedValue(
+                    L"activeImageSha256",
+                    JsonValue::CreateStringValue(winrt::hstring(Widen(sel.activeImageSha256))));
+                JsonArray arr;
+                for (const auto& r : list) arr.Append(recordToJson(r));
+                out.SetNamedValue(L"addons", arr);
+
+                JsonArray cfgIds;
+                for (const auto& aid : sel.activeIds)
+                {
+                    cfgIds.Append(JsonValue::CreateStringValue(winrt::hstring(Widen(aid))));
+                }
+                out.SetNamedValue(L"configuredActiveIds", cfgIds);
+
+                bool restartRequired = false;
+                if (liveSt != nullptr)
+                {
+                    out.SetNamedValue(L"daemonRunning", JsonValue::CreateBooleanValue(true));
+                    std::vector<std::string> attached;
+                    JsonArray attArr;
+                    if (liveSt.HasKey(L"activeAddons"))
+                    {
+                        for (const auto& v : liveSt.GetNamedArray(L"activeAddons"))
+                        {
+                            const std::string s = Narrow(v.GetString().c_str());
+                            attached.push_back(s);
+                            attArr.Append(JsonValue::CreateStringValue(winrt::hstring(Widen(s))));
+                        }
+                    }
+                    std::sort(attached.begin(), attached.end());
+                    auto cfgSorted = sel.activeIds;
+                    std::sort(cfgSorted.begin(), cfgSorted.end());
+                    restartRequired = (attached != cfgSorted);
+                    out.SetNamedValue(L"attachedAddons", attArr);
+                    out.SetNamedValue(
+                        L"liveSupportedAbis",
+                        JsonValue::CreateStringValue(liveSt.GetNamedString(L"guestSupportedAbis", L"")));
+                    out.SetNamedValue(
+                        L"liveNativeBridge",
+                        JsonValue::CreateStringValue(liveSt.GetNamedString(L"guestNativeBridge", L"")));
+                }
+                else
+                {
+                    out.SetNamedValue(L"daemonRunning", JsonValue::CreateBooleanValue(false));
+                }
+                out.SetNamedValue(L"restartRequired", JsonValue::CreateBooleanValue(restartRequired));
+                std::cout << ToUtf8(out.Stringify().c_str()) << '\n';
+                return 0;
+            }
+            else if (sub == "install")
+            {
+                if (idx >= argc)
+                {
+                    throw std::invalid_argument("addon install requires <id> (currently: arm64)");
+                }
+                const std::string id = Narrow(argv[idx++]);
+                if (id != "arm64")
+                {
+                    throw std::invalid_argument("unsupported addon id for H2: " + id + " (supported: arm64)");
+                }
+                wsa::addon::InstallOptions iopt{};
+                bool doRestart = false;
+                while (idx < argc)
+                {
+                    const std::wstring_view opt = argv[idx++];
+                    if (opt == L"--addons-dir" && idx < argc)
+                    {
+                        addonsDir = argv[idx++];
+                        explicitAddonsDir = true;
+                    }
+                    else if (opt == L"--accept-license")
+                    {
+                        iopt.acceptLicense = true;
+                    }
+                    else if (opt == L"--source" && idx < argc)
+                    {
+                        iopt.localSourcePath = argv[idx++];
+                    }
+                    else if (opt == L"--cache-dir" && idx < argc)
+                    {
+                        iopt.downloadCacheDir = argv[idx++];
+                    }
+                    else if (opt == L"--expected-sdk" && idx < argc)
+                    {
+                        iopt.expectedSdk = Narrow(argv[idx++]);
+                    }
+                    else if (opt == L"--allow-sdk-mismatch")
+                    {
+                        iopt.allowSdkMismatch = true;
+                    }
+                    else if (opt == L"--no-enable")
+                    {
+                        iopt.enableAfterInstall = false;
+                    }
+                    else if (opt == L"--restart")
+                    {
+                        doRestart = true;
+                    }
+                    else
+                    {
+                        throw std::invalid_argument("unknown addon install option: " + Narrow(opt));
+                    }
+                }
+                const auto liveSt = queryLiveDaemonStatus();
+                if (!explicitAddonsDir && liveSt != nullptr && liveSt.HasKey(L"addonsDir"))
+                {
+                    const auto d = std::wstring(liveSt.GetNamedString(L"addonsDir", L"").c_str());
+                    if (!d.empty()) addonsDir = d;
+                }
+                bool stoppedDaemon = false;
+                iopt.beforeFinalize = [&]() {
+                    stoppedDaemon = shutdownRunningDaemonIfRequested(doRestart);
+                };
+                wsa::addon::AddonManager mgr(addonsDir);
+                const auto rec = mgr.InstallArm64Addon(iopt);
+                const bool restartedDaemon = restartDaemonIfNeeded(stoppedDaemon);
+
+                JsonObject out;
+                out.SetNamedValue(L"ok", JsonValue::CreateBooleanValue(true));
+                out.SetNamedValue(L"addon", recordToJson(rec));
+                out.SetNamedValue(L"daemonStoppedForApply", JsonValue::CreateBooleanValue(stoppedDaemon));
+                out.SetNamedValue(L"daemonRestarted", JsonValue::CreateBooleanValue(restartedDaemon));
+                out.SetNamedValue(
+                    L"restartRequired", JsonValue::CreateBooleanValue(liveSt != nullptr && !stoppedDaemon));
+                std::cout << ToUtf8(out.Stringify().c_str()) << '\n';
+                return 0;
+            }
+            else if (sub == "enable" || sub == "disable")
+            {
+                if (idx >= argc)
+                {
+                    throw std::invalid_argument("addon " + sub + " requires <id>");
+                }
+                const std::string id = Narrow(argv[idx++]);
+                bool doRestart = false;
+                while (idx < argc)
+                {
+                    const std::wstring_view opt = argv[idx++];
+                    if (opt == L"--addons-dir" && idx < argc)
+                    {
+                        addonsDir = argv[idx++];
+                        explicitAddonsDir = true;
+                    }
+                    else if (opt == L"--restart")
+                    {
+                        doRestart = true;
+                    }
+                    else
+                    {
+                        throw std::invalid_argument("unknown addon " + sub + " option: " + Narrow(opt));
+                    }
+                }
+                const auto liveSt = queryLiveDaemonStatus();
+                if (!explicitAddonsDir && liveSt != nullptr && liveSt.HasKey(L"addonsDir"))
+                {
+                    const auto d = std::wstring(liveSt.GetNamedString(L"addonsDir", L"").c_str());
+                    if (!d.empty()) addonsDir = d;
+                }
+                wsa::addon::AddonManager mgr(addonsDir);
+                if (!mgr.GetAddon(id).installed)
+                {
+                    throw std::runtime_error("addon '" + id + "' is not installed");
+                }
+                const bool stoppedDaemon = shutdownRunningDaemonIfRequested(doRestart);
+                const auto rec = mgr.SetAddonEnabled(id, sub == "enable");
+                const bool restartedDaemon = restartDaemonIfNeeded(stoppedDaemon);
+
+                JsonObject out;
+                out.SetNamedValue(L"ok", JsonValue::CreateBooleanValue(true));
+                out.SetNamedValue(L"addon", recordToJson(rec));
+                out.SetNamedValue(L"daemonStoppedForApply", JsonValue::CreateBooleanValue(stoppedDaemon));
+                out.SetNamedValue(L"daemonRestarted", JsonValue::CreateBooleanValue(restartedDaemon));
+                out.SetNamedValue(
+                    L"restartRequired", JsonValue::CreateBooleanValue(liveSt != nullptr && !stoppedDaemon));
+                std::cout << ToUtf8(out.Stringify().c_str()) << '\n';
+                return 0;
+            }
+            else if (sub == "uninstall")
+            {
+                if (idx >= argc)
+                {
+                    throw std::invalid_argument("addon uninstall requires <id>");
+                }
+                const std::string id = Narrow(argv[idx++]);
+                bool doRestart = false;
+                while (idx < argc)
+                {
+                    const std::wstring_view opt = argv[idx++];
+                    if (opt == L"--addons-dir" && idx < argc)
+                    {
+                        addonsDir = argv[idx++];
+                        explicitAddonsDir = true;
+                    }
+                    else if (opt == L"--restart")
+                    {
+                        doRestart = true;
+                    }
+                    else
+                    {
+                        throw std::invalid_argument("unknown addon uninstall option: " + Narrow(opt));
+                    }
+                }
+                const auto liveSt = queryLiveDaemonStatus();
+                if (!explicitAddonsDir && liveSt != nullptr && liveSt.HasKey(L"addonsDir"))
+                {
+                    const auto d = std::wstring(liveSt.GetNamedString(L"addonsDir", L"").c_str());
+                    if (!d.empty()) addonsDir = d;
+                }
+                wsa::addon::AddonManager mgr(addonsDir);
+                const bool wasInstalled = mgr.GetAddon(id).installed;
+                const bool stoppedDaemon = wasInstalled ? shutdownRunningDaemonIfRequested(doRestart) : false;
+                mgr.UninstallAddon(id);
+                const bool restartedDaemon = restartDaemonIfNeeded(stoppedDaemon);
+
+                JsonObject out;
+                out.SetNamedValue(L"ok", JsonValue::CreateBooleanValue(true));
+                out.SetNamedValue(L"uninstalled", JsonValue::CreateStringValue(winrt::hstring(Widen(id))));
+                out.SetNamedValue(L"daemonStoppedForApply", JsonValue::CreateBooleanValue(stoppedDaemon));
+                out.SetNamedValue(L"daemonRestarted", JsonValue::CreateBooleanValue(restartedDaemon));
+                out.SetNamedValue(
+                    L"restartRequired", JsonValue::CreateBooleanValue(liveSt != nullptr && !stoppedDaemon));
+                std::cout << ToUtf8(out.Stringify().c_str()) << '\n';
+                return 0;
+            }
+            else
+            {
+                throw std::invalid_argument("unknown addon subcommand: " + sub);
             }
         }
         else if (cmd == "toast-activate")

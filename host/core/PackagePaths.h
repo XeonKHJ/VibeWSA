@@ -20,6 +20,7 @@ std::filesystem::path DefaultImageDir();
 std::filesystem::path DefaultDiskDir();
 std::filesystem::path DefaultLogDir();
 std::filesystem::path DefaultIconCacheDir();
+std::filesystem::path DefaultAddonsDir();
 std::filesystem::path DefaultStateDir();
 
 // Returns %LOCALAPPDATA%\Microsoft\WindowsApps\<exeName> (version-stable AppExecutionAlias)

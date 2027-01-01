@@ -28,6 +28,7 @@ struct DaemonOptions
     std::filesystem::path runtimeDir;
     std::filesystem::path imageDir;
     std::filesystem::path diskDir;
+    std::filesystem::path addonsDir;
     std::filesystem::path logDir;
     std::filesystem::path sharedDir;
     std::filesystem::path startMenuDir;
@@ -213,6 +214,7 @@ DaemonOptions ParseArgs(int argc, wchar_t** argv)
         if (a == L"--runtime-dir") opt.runtimeDir = needVal(i, a);
         else if (a == L"--image-dir") opt.imageDir = needVal(i, a);
         else if (a == L"--disk-dir") opt.diskDir = needVal(i, a);
+        else if (a == L"--addons-dir") opt.addonsDir = needVal(i, a);
         else if (a == L"--log-dir") opt.logDir = needVal(i, a);
         else if (a == L"--shared-dir") opt.sharedDir = needVal(i, a);
         else if (a == L"--start-menu-dir") opt.startMenuDir = needVal(i, a);
@@ -254,6 +256,7 @@ DaemonOptions ParseArgs(int argc, wchar_t** argv)
                 << "  --runtime-dir PATH           WHP runtime dir (crosvm.exe + gfxstream_backend.dll)\n"
                 << "  --image-dir PATH             packaged aosp_whp_x86_64 image dir\n"
                 << "  --disk-dir PATH              optional writable sparse os.img + userdata.img dir\n"
+                << "  --addons-dir PATH            optional read-only addon EROFS directory (default LocalState\\addons)\n"
                 << "  --log-dir PATH               VM & daemon log directory\n"
                 << "  --shared-dir PATH            scoped host shared folder (default %USERPROFILE%\\Downloads\\WSA)\n"
                 << "  --window-host PATH           path to wsa-window-host.exe\n"
@@ -306,10 +309,14 @@ int wmain(int argc, wchar_t** argv)
 
     try
     {
+        const bool isDefaultPipeEarly = (opt.daemonPipe == DaemonRpcClient::DefaultPipePath());
         VmConfig vmCfg;
         vmCfg.runtimeDir = opt.runtimeDir;
         vmCfg.imageDir = opt.imageDir;
         vmCfg.diskDir = opt.diskDir.empty() ? opt.imageDir : opt.diskDir;
+        vmCfg.addonsDir = !opt.addonsDir.empty()
+            ? opt.addonsDir
+            : (isDefaultPipeEarly ? wsa::pkg::DefaultAddonsDir() : (opt.logDir / L"addons"));
         vmCfg.logDir = opt.logDir;
         vmCfg.cpus = opt.cpus;
         vmCfg.memMb = opt.memMb;

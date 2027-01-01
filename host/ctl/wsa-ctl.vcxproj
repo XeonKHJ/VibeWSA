@@ -49,7 +49,7 @@
     <Link>
       <SubSystem>Console</SubSystem>
       <EntryPointSymbol>wmainCRTStartup</EntryPointSymbol>
-      <AdditionalDependencies>windowsapp.lib;shell32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>windowsapp.lib;shell32.lib;bcrypt.lib;ole32.lib;winhttp.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
@@ -67,12 +67,20 @@
   <ItemGroup>
     <ClCompile Include="main.cpp" />
     <ClCompile Include="..\core\DaemonRpc.cpp" />
+    <ClCompile Include="..\core\GzipStream.cpp" />
+    <ClCompile Include="..\core\ErofsWriter.cpp" />
+    <ClCompile Include="..\core\Ext4Reader.cpp" />
+    <ClCompile Include="..\core\AddonManager.cpp" />
     <ClCompile Include="..\core\PackagePaths.cpp" />
     <ClCompile Include="..\core\WhpPreflight.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\core\TextUtil.h" />
     <ClInclude Include="..\core\DaemonRpc.h" />
+    <ClInclude Include="..\core\GzipStream.h" />
+    <ClInclude Include="..\core\ErofsWriter.h" />
+    <ClInclude Include="..\core\Ext4Reader.h" />
+    <ClInclude Include="..\core\AddonManager.h" />
     <ClInclude Include="..\core\PackagePaths.h" />
     <ClInclude Include="..\core\WhpPreflight.h" />
   </ItemGroup>

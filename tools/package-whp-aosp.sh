@@ -237,6 +237,15 @@ build_image_bin="$out_root/host/linux-x86/bin/build_image"
 cp -a -- "$shared_sys_inter/system" "$work_dir/sys_root"
 cp -a -- "$prod_inter/product" "$work_dir/prod_root"
 
+# Ensure optional H2/H3 addon mountpoint stubs exist in base read-only EROFS partitions
+mkdir -p \
+  "$work_dir/sys_root/system/bin/arm64" \
+  "$work_dir/prod_root/priv-app" \
+  "$work_dir/prod_root/app" \
+  "$work_dir/prod_root/framework" \
+  "$work_dir/prod_root/etc" \
+  "$work_dir/prod_root/lib64"
+
 staged_sys_build_type="$(sed -n 's/^ro.build.type=//p' "$work_dir/sys_root/system/build.prop" | head -n 1)"
 [[ "$staged_sys_build_type" == "$build_type" ]] || {
   echo "Stale aosp_shared_system_image intermediate: ro.build.type=$staged_sys_build_type != $build_type" >&2

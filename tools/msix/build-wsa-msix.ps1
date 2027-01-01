@@ -188,28 +188,47 @@ try {
     $userdataRawBytes = (Get-Item -LiteralPath $srcUserdata).Length
     $stagedUserdataGz = Join-Path $StageImages "userdata.img.gz"
 
-    $shaRaw = [System.Security.Cryptography.SHA256]::Create()
-    $inFs = [System.IO.File]::OpenRead($srcUserdata)
-    $outFs = [System.IO.File]::Create($stagedUserdataGz)
-    $gzStream = New-Object System.IO.Compression.GZipStream($outFs, [System.IO.Compression.CompressionLevel]::Optimal, $true)
-    try {
-        $buf = New-Object byte[] (4 * 1024 * 1024)
-        while ($true) {
-            $n = $inFs.Read($buf, 0, $buf.Length)
-            if ($n -le 0) { break }
-            [void]$shaRaw.TransformBlock($buf, 0, $n, $null, 0)
-            $gzStream.Write($buf, 0, $n)
-        }
-        [void]$shaRaw.TransformFinalBlock($buf, 0, 0)
-    } finally {
-        $gzStream.Dispose()
-        $outFs.Dispose()
-        $inFs.Dispose()
-    }
-    $computedUserdataSha = ([BitConverter]::ToString($shaRaw.Hash).Replace("-", "").ToLowerInvariant())
-    $shaRaw.Dispose()
+    # Always hash userdata.img on disk first so stale/modified source images can NEVER hit a stale cache
+    # or bypass manifest.txt integrity verification.
+    $computedUserdataSha = (Get-FileHash -LiteralPath $srcUserdata -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($imgKv.ContainsKey("userdata_img_sha256") -and $imgKv["userdata_img_sha256"] -ne $computedUserdataSha) {
         throw "userdata.img SHA-256 mismatch against manifest.txt: manifest=$($imgKv['userdata_img_sha256']), actual=$computedUserdataSha"
+    }
+
+    $cacheDir = Join-Path $FullOutDir ".cache"
+    $cacheGz = Join-Path $cacheDir ("userdata_" + $computedUserdataSha + ".img.gz")
+    $cachedGzUsed = $false
+    if ((Test-Path -LiteralPath $cacheGz) -and ((Get-Item -LiteralPath $cacheGz).Length -gt 0)) {
+        Copy-Item -LiteralPath $cacheGz -Destination $stagedUserdataGz -Force
+        $cachedGzUsed = $true
+    }
+
+    if (-not $cachedGzUsed) {
+        $inFs = [System.IO.File]::OpenRead($srcUserdata)
+        $outFs = [System.IO.File]::Create($stagedUserdataGz)
+        $gzStream = New-Object System.IO.Compression.GZipStream($outFs, [System.IO.Compression.CompressionLevel]::Optimal, $true)
+        try {
+            $buf = New-Object byte[] (4 * 1024 * 1024)
+            while ($true) {
+                $n = $inFs.Read($buf, 0, $buf.Length)
+                if ($n -le 0) { break }
+                $gzStream.Write($buf, 0, $n)
+            }
+        } finally {
+            $gzStream.Dispose()
+            $outFs.Dispose()
+            $inFs.Dispose()
+        }
+        New-Item -ItemType Directory -Force -Path $cacheDir | Out-Null
+        $cacheTmp = "$cacheGz.tmp.$PID"
+        try {
+            Copy-Item -LiteralPath $stagedUserdataGz -Destination $cacheTmp -Force
+            Move-Item -LiteralPath $cacheTmp -Destination $cacheGz -Force
+        } finally {
+            if (Test-Path -LiteralPath $cacheTmp) {
+                Remove-Item -LiteralPath $cacheTmp -Force -ErrorAction SilentlyContinue
+            }
+        }
     }
     $userdataGzBytes = (Get-Item -LiteralPath $stagedUserdataGz).Length
     $userdataGzSha = (Get-FileHash -LiteralPath $stagedUserdataGz -Algorithm SHA256).Hash.ToLowerInvariant()

@@ -1,4 +1,5 @@
 #include "VmSupervisor.h"
+#include "../core/AddonManager.h"
 #include "../core/GzipStream.h"
 #include "../core/TextUtil.h"
 #include "../core/WhpPreflight.h"
@@ -375,6 +376,18 @@ std::filesystem::path VmSupervisor::ActiveUserdataImgPath() const
     return m_activeUserdataImg;
 }
 
+std::filesystem::path VmSupervisor::ActiveAddonImgPath() const
+{
+    std::lock_guard lk(m_mutex);
+    return m_activeAddonImg;
+}
+
+std::vector<std::string> VmSupervisor::ActiveAddonIds() const
+{
+    std::lock_guard lk(m_mutex);
+    return m_activeAddonIds;
+}
+
 std::string VmSupervisor::UserdataInitSource() const
 {
     std::lock_guard lk(m_mutex);
@@ -492,10 +505,31 @@ void VmSupervisor::Start()
 
     m_activeOsImg = osImg;
     m_activeUserdataImg = dataImg;
+    m_activeAddonImg.clear();
+    m_activeAddonIds.clear();
+    if (!m_config.addonsDir.empty())
+    {
+        try
+        {
+            wsa::addon::AddonManager addonMgr(m_config.addonsDir);
+            const auto sel = addonMgr.ResolveActiveAddonImage();
+            if (sel.hasActiveAddon && std::filesystem::is_regular_file(sel.activeImagePath))
+            {
+                m_activeAddonImg = sel.activeImagePath;
+                m_activeAddonIds = sel.activeIds;
+            }
+        }
+        catch (const std::exception& e)
+        {
+            std::cerr << "daemon_addon_resolve_warn: " << e.what() << '\n';
+        }
+    }
     m_osReadOnly.store(mountOsReadOnly, std::memory_order_release);
     std::cout << "daemon_vm_disks os_img=" << osImg.string()
               << " os_ro=" << (mountOsReadOnly ? "true" : "false")
-              << " userdata_img=" << dataImg.string() << '\n';
+              << " userdata_img=" << dataImg.string()
+              << " addon_img=" << (m_activeAddonImg.empty() ? "none" : m_activeAddonImg.string())
+              << '\n';
 
     if (!m_job)
     {
@@ -520,10 +554,19 @@ void VmSupervisor::Start()
     {
         cmd << L" --params " << QuoteArg(tok);
     }
+    if (!m_activeAddonImg.empty())
+    {
+        cmd << L" --params androidboot.wsa_addon=1";
+    }
     const std::wstring osRoOpt = mountOsReadOnly ? L",ro=true,sparse=false" : L"";
     cmd << L" --block " << QuoteArg(L"path=" + osImg.wstring() + osRoOpt + L",pci-address=00:01.0")
-        << L" --block " << QuoteArg(L"path=" + dataImg.wstring() + L",pci-address=00:02.0")
-        << L" --host-guid " << Widen(m_hostGuid)
+        << L" --block " << QuoteArg(L"path=" + dataImg.wstring() + L",pci-address=00:02.0");
+    if (!m_activeAddonImg.empty())
+    {
+        cmd << L" --block "
+            << QuoteArg(L"path=" + m_activeAddonImg.wstring() + L",ro=true,sparse=false,pci-address=00:03.0");
+    }
+    cmd << L" --host-guid " << Widen(m_hostGuid)
         << L" --vsock cid=3";
     if (m_config.enableAudio)
     {

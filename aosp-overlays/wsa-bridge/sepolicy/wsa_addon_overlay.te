@@ -1,0 +1,97 @@
+# H2/H3: Allow second-stage init (u:r:init:s0) to mount optional read-only EROFS addon
+# subtrees from /oem onto non-exec system/product library & config directories via overlayfs
+# (and bind-mount /oem/system/bin/arm64 onto /system/bin/arm64).
+# Because system/sepolicy/private/domain.te already grants `allow domain init:fd use;`,
+# overlayfs mounter credentials (init) only require read/map (and execute on shared libs)
+# across non-exec types, with zero exec_type conflicts and zero neverallow violations.
+
+allow init {
+    system_file
+    system_lib_file
+}:dir mounton;
+
+allow init {
+    system_file
+    system_lib_file
+    system_bootstrap_lib_file
+    system_linker_config_file
+    system_aconfig_storage_file
+    system_event_log_tags_file
+    system_font_fallback_file
+    system_group_file
+    system_passwd_file
+    system_perfetto_config_file
+    system_seccomp_policy_file
+    system_security_cacerts_file
+    cgroup_desc_file
+    file_contexts_file
+    hwservice_contexts_file
+    keystore2_key_contexts_file
+    mac_perms_file
+    property_contexts_file
+    seapp_contexts_file
+    sepolicy_file
+    service_contexts_file
+    task_profiles_file
+    tee_service_contexts_file
+    vm_profiles_file
+}:dir r_dir_perms;
+
+allow init {
+    system_file
+    system_lib_file
+    system_bootstrap_lib_file
+    system_linker_config_file
+    system_aconfig_storage_file
+    system_event_log_tags_file
+    system_font_fallback_file
+    system_group_file
+    system_passwd_file
+    system_perfetto_config_file
+    system_seccomp_policy_file
+    system_security_cacerts_file
+    cgroup_desc_file
+    file_contexts_file
+    hwservice_contexts_file
+    keystore2_key_contexts_file
+    mac_perms_file
+    property_contexts_file
+    seapp_contexts_file
+    sepolicy_file
+    service_contexts_file
+    task_profiles_file
+    tee_service_contexts_file
+    vm_profiles_file
+}:lnk_file r_file_perms;
+
+allow init {
+    system_file
+    system_lib_file
+    system_bootstrap_lib_file
+    system_linker_config_file
+    system_aconfig_storage_file
+    system_event_log_tags_file
+    system_font_fallback_file
+    system_group_file
+    system_passwd_file
+    system_perfetto_config_file
+    system_seccomp_policy_file
+    system_security_cacerts_file
+    cgroup_desc_file
+    file_contexts_file
+    hwservice_contexts_file
+    keystore2_key_contexts_file
+    mac_perms_file
+    property_contexts_file
+    seapp_contexts_file
+    sepolicy_file
+    service_contexts_file
+    task_profiles_file
+    tee_service_contexts_file
+    vm_profiles_file
+}:file { r_file_perms map };
+
+allow init {
+    system_lib_file
+    system_bootstrap_lib_file
+}:file execute;

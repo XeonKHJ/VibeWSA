@@ -21,6 +21,7 @@ struct VmConfig
     std::filesystem::path runtimeDir;
     std::filesystem::path imageDir;
     std::filesystem::path diskDir;
+    std::filesystem::path addonsDir;
     std::filesystem::path logDir;
     uint32_t cpus = 4;
     uint32_t memMb = 4096;
@@ -65,6 +66,8 @@ public:
     const VmConfig& Config() const noexcept { return m_config; }
     std::filesystem::path ActiveOsImgPath() const;
     std::filesystem::path ActiveUserdataImgPath() const;
+    std::filesystem::path ActiveAddonImgPath() const;
+    std::vector<std::string> ActiveAddonIds() const;
     bool IsOsMountedReadOnly() const noexcept { return m_osReadOnly.load(std::memory_order_acquire); }
     std::string UserdataInitSource() const;
     uint64_t UserdataInitElapsedMs() const noexcept { return m_userdataInitElapsedMs.load(std::memory_order_acquire); }
@@ -89,6 +92,8 @@ private:
     HANDLE m_proc = nullptr;
     std::filesystem::path m_activeOsImg;
     std::filesystem::path m_activeUserdataImg;
+    std::filesystem::path m_activeAddonImg;
+    std::vector<std::string> m_activeAddonIds;
     std::string m_userdataInitSource{"existing"};
     std::atomic<uint64_t> m_userdataInitElapsedMs{0};
     std::atomic<uint64_t> m_userdataInitSparseWrittenBytes{0};
