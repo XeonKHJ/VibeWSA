@@ -2,7 +2,7 @@
 
 **状态：WHP + `crosvm` + `virtio-gpu / gfxstream` 跨进程零拷贝 WinUI 3 全路线里程碑（A1–A3、PoC 1–4、B1–B2、C1–C3、D1、E1、F1–F5 及 v2 G1–G5，协议 v1.10 / `WsaBridge 0.10.0` + `virtio-snd` 原生 WASAPI 音频 + Windows 桌面集成 + 原生平板大屏双栏模式 + ARM64 `libndk_translation` 二进制转译与三方同源性能基准 + 100% 只读 `os.img` 分离与本地/侧载 MSIX 安装包工程化）已全部通过实机验收与独立 Review 闭环（2026-12-31）；G6 真实物理硬件边界核查已于本机实测留证并按规范记为阻塞（缺 NVIDIA/AMD 双卡、实体触控/数位笔、多 DPI 双屏与关闭 DRR 的固定 120 Hz DWM 条件），保留未勾选状态；历史 Hyper-V Gen 2 A1–D1 里程碑归档于 `milestone/hyperv-gen2-d1-pass`。**
 
-**下一项：接入对应物理硬件（固定 120 Hz 非 DRR 显示器、NVIDIA/AMD 独显或双卡机、实体触控/数位笔、多 DPI 双屏）后按 `tools\probe-whp-g6-hardware.ps1` 与 [复现手册](reproduce.md#156-g6物理硬件边界核查与复验前置检测) 补测 G6。**
+**下一项：执行 v3 实施计划（H1–H5），首个待实施任务为 [H1（MSIX 安装包瘦身与运行时洁净化）](implementation.md#h-发行瘦身插件化扩展生态设置中心与多媒体外设直通v3)；G6 物理硬件边界核查待接入对应物理设备后按 `tools\probe-whp-g6-hardware.ps1` 与 [复现手册](reproduce.md#156-g6物理硬件边界核查与复验前置检测) 补测。**
 
 | 项目 | 当前记录 |
 |---|---|

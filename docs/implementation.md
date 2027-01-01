@@ -144,3 +144,35 @@ A2 已提供 [测试夹具](../aosp-overlays/wsa-tests/README.md)。未裁剪的
   - **阻塞（DRR / 60 Hz 态）**：关闭 DRR 后的物理固定 120 Hz 显示器 DWM 锁相实测（当前实测 `dwmComposeHz=60`，不强改宿主显示设置）；
   - **阻塞（缺独显/双卡）**：NVIDIA / AMD 独立显卡及核显+独显双卡机实机跨卡 `AdapterLuid` 自动重绑与热路径复验（当前仅单卡 `Intel(R) Arc(TM) 140V GPU`）；
   - **阻塞（缺触控屏/数位笔与多屏）**：实体多点触控屏 / 数位笔硬件手势体验（当前 `SM_DIGITIZER=0`、`GetPointerDevices=0`）与跨不同缩放比多显示器拖动复验（当前仅 1 块活动显示器）。
+
+---
+
+## H. 发行瘦身、插件化扩展生态、设置中心与多媒体外设直通（v3）
+
+> 在 A1–G5 已验证的 WHP + 跨进程 GPU 零拷贝 + MSIX 只读系统盘基线之上，按低风险、逐项可验收顺序推进 v3 五项计划。全程保持普通用户（Medium Integrity）、0 ADB、SELinux `Enforcing`、0 H.264/CPU 像素拷贝，严禁向 Git 仓库提交任何闭源二进制、Google APK、签名私钥或镜像产物；每项完成后均须经用户本次指定的独立 Review 模型完成代码合规与模拟真实人类实机操作闭环审查。
+
+- [ ] **H1：MSIX 安装包瘦身与运行时洁净化（Release `r8Brain.dll` + 压缩 `userdata.img.gz` 模板）。** 依赖：G5。验收：H1 专项验收（0 Debug CRT DLL、安装后 `WindowsApps` 体积 `< 3.2 GiB`、首次冷启流式解压稀疏 `userdata.img`、原地升级保数据）+ G2 音频回归 + G5 打包回归 + 独立 Review 闭环 PASS。
+  - **消除运行时 Debug CRT 依赖**：在 `tools/whp/build-whp-runtime.ps1` 与 `runtime-patches/crosvm/` 中固化从开源 `r8brain-free-src`（校验锁定版本 SHA-256）以 Release 编译 `r8Brain.dll` / `r8Brain.lib` 并链接入 `crosvm.exe`，彻底清除 `ucrtbased.dll` 与 `vcruntime140d.dll`，使运行时与 MSIX `runtime\` 实现 **0 个 Debug CRT DLL**；
+  - **MSIX 压缩 `userdata.img.gz` 模板与首次流式稀疏解压**：`tools/msix/build-wsa-msix.ps1` 将空白 `userdata.img` 模板无损流式压缩为 `images\userdata.img.gz` 并写入元数据摘要；`VmSupervisor::InitializeSparseUserdataIfMissing` 兼容识别 `userdata.img.gz`（同时向后兼容未压缩 `userdata.img`），首次启动时流式解压并跳过全零块写入带 `FSCTL_SET_SPARSE` 的 `LocalState\disks\userdata.img`（含原子 `.init_tmp` 重命名与校验），将安装后 `WindowsApps` 实际磁盘占用从 `~6.9 GiB` 降至 `~2.7 GiB`。
+
+- [ ] **H2：纯 Windows 可选只读扩展盘架构（`LocalState\addons\` + `overlayfs`）与在线 ARM64 转译插件。** 依赖：H1。验收：H2 专项验收（无 WSL 纯净 `x86_64` MSIX 拒绝纯 ARM64 APK → 纯 Windows 下载构建 `arm64-addon.img` 并重启生效 → 运行纯 `arm64-v8a` 探针与交互应用 → 一键卸载还原纯 `x86_64`）+ C1 / G5 回归 + 独立 Review 闭环 PASS。
+  - **来宾早期只读扩展盘与 `overlayfs` 挂载**：在 `aosp_whp_x86_64` 的 `BoardConfig.mk`、`init.wsa_whp.rc` 与 SEPolicy 增配可选只读第 3 块 VirtIO 块设备（`00:03.0`，只读挂载不改写不可变 `WindowsApps\...\os.img`），在 `zygote` 与 `PackageManagerService` 启动前将其 `system/` 与 `product/` 子树通过 GKI `overlayfs` 只读叠加至 `/system` 与 `/product`，并动态加载扩展属性与 `binfmt_misc`；
+  - **零 WSL 依赖的纯 Windows 扩展管理器与 `wsa-ctl addon`**：在 `host/core/` 与 `wsa-daemon` 实现纯 Windows 在线下载（自动复用宿主系统代理、显式用户确认、SHA-256 校验）、官方 Google Android SDK `x86_64-37.x` 镜像解析提取与带 `security.selinux` 扩展属性的只读 `LocalState\addons\arm64-addon.img` 确定性打包，暴露 `wsa-ctl addon {status,install,enable,disable,uninstall}`，且扩展盘位于 `LocalState\addons\` 跨 MSIX 升级自动保留。
+
+- [ ] **H3：可选精简 Google Play + GMS 插件、按应用自动识别启停与空闲换出磁盘内存治理（协议 v1.11）。** 依赖：H2。验收：H3 专项验收（纯 Windows 安装/卸载 `gms-addon.img`、Play Store 零拷贝拉起、无 GMS 应用保持禁用、需 GMS 应用自动唤醒与引用计数、两阶段冷冻换出 `< 100 ms` 温恢复与自动停用 0 RAM 量化对比、单应用 3 态覆盖）+ C1（v1.11）回归 + 独立 Review 闭环 PASS。
+  - **纯 Windows 官方来源精简 GMS 扩展盘（零闭源入库）**：复用 H2 扩展盘架构，支持在用户显式同意下从官方 Google Android SDK `google_apis_playstore`（`API 37 x86_64`）目录在线提取最小 Pico/Core 集（`PrebuiltGmsCore`、`Phonesky`、`GoogleServicesFramework` 及最小 `privapp-permissions` / `sysconfig`，剔除 `Velvet`/Wellbeing/AndroidAuto/SetupWizard 等冗余组件）封装为 `LocalState\addons\gms-addon.img`（并与 `arm64-addon.img` 兼容合并挂载），支持一键完整卸载；如实记录 Play Integrity（`MEETS_DEVICE` / `STRONG_INTEGRITY`）认证边界；
+  - **按应用自动探测与两阶段渐进式内存治理**：`WsaBridge`（协议 v1.11）在启动应用前扫描 APK 元数据（`com.google.android.gms.version`、GMS 权限与 Google 包名）并结合单应用 3 态持久化策略（`auto` / `force_on` / `force_off`）与活跃 GMS 窗口引用计数控制启停：
+    1. **阶段 1（空闲 ~30 s）**：通过 Android **cgroup v2 Freezer** 冷冻 `GmsCore` 进程组 + 来宾 `zram` 磁盘回写 / `process_madvise(MADV_PAGEOUT)` 与宿主 `EmptyWorkingSet` 将匿名页换出至磁盘，保留主进程存活以实现 `< 100 ms` 温恢复；
+    2. **阶段 2（深度空闲或无活跃窗口）**：自动 `pm disable` 停用 `GmsCore` / `Phonesky`（0 进程、0 常驻内存、0 后台唤醒）并触发宿主工作集回收。
+
+- [ ] **H4：原生 WinUI 3「WSA 设置中心」界面。** 依赖：H3。验收：H4 专项验收（托盘/启动器/开始菜单/`wsa-ctl settings` 多入口打开、4 大分页高 DPI 暗色主题离屏视觉校验、实时开关/插件管理/单应用 GMS 策略/内存与桌面配置闭环生效与持久化）+ 独立 Review 闭环 PASS。
+  - 在 `host/window-host/` 内置多页 `NavigationView` 暗色主题高 DPI 自适应设置中心：
+    1. **扩展插件**：ARM64 与 Google Play 状态、一键下载安装/启用/停用/卸载、实时进度与磁盘占用；
+    2. **应用与 GMS 策略**：已装应用列表、逐应用 `自动 / 始终启用 / 始终禁用` GMS 切换、启动与卸载；
+    3. **性能与内存**：CPU 核心数、内存上限、空闲回收与 GMS 冷冻/停用阈值、宿主/来宾内存与显存实时遥测及一键回收；
+    4. **桌面与系统**：平板/手机默认窗口模式、共享目录路径与打开按钮、网络与代理状态、音频端点状态与热重绑、一键导出诊断日志包。
+
+- [ ] **H5：硬件视频解码加速（DXVA/D3D11VA → Android MediaCodec）与 Windows 摄像头 / 手柄直通。** 依赖：H3。验收：H5 专项验收（1080p/4K 硬件解码零掉帧与软/硬解 CPU 量化对比、Media Foundation 摄像头虚拟 Camera2 链路与真实外设/合成源兜底、XInput/DirectInput 手柄跨窗口隔离注入与模拟控制器实测）+ C1 / F3 / G5 回归 + 独立 Review 闭环 PASS（若本机缺物理摄像头/物理手柄，须按规范如实记录硬件边界）。
+  - **硬件视频解码直通**：构建 D3D11VA/DXVA 硬件解码桥接至 Android MediaCodec / Codec2（面向 H.264/HEVC/VP9/AV1 播放场景，严守主窗口合成路径零 H.264 编码与零 CPU 拷贝原则），量化对比软解与硬解 CPU 占用及丢帧率；
+  - **Windows 摄像头直通**：基于宿主 Media Foundation 采集枚举经同用户私有通道接入来宾虚拟 Camera2 HAL（含无物理摄像头时的合成测试帧回退与真实摄像头探测）；
+  - **Windows 手柄直通**：在 `wsa-daemon` / `wsa-window-host` 轮询 XInput/DirectInput 经宿主桥协议注入 `WsaBridge` `SOURCE_GAMEPAD` / `SOURCE_JOYSTICK`（按窗口隔离、零串窗），提供自动化模拟手柄验收与物理手柄实测探测。
