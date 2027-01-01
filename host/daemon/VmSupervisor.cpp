@@ -364,6 +364,107 @@ std::wstring VmSupervisor::ProxyVsockPipe() const
     return L"\\\\.\\pipe\\" + Widen(m_hostGuid) + L"\\vsock-22357";
 }
 
+std::wstring VmSupervisor::MediaCtrlPipe() const
+{
+    return L"\\\\.\\pipe\\" + Widen(m_hostGuid) + L"\\wsa-media-ctrl";
+}
+
+bool VmSupervisor::QueryMediaBridgeControl(
+    const std::string& jsonReq,
+    std::string& jsonRespOut,
+    uint32_t timeoutMs) const
+{
+    jsonRespOut.clear();
+    const std::wstring pipePath = MediaCtrlPipe();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    HANDLE h = INVALID_HANDLE_VALUE;
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        h = ::CreateFileW(
+            pipePath.c_str(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            nullptr);
+        if (h != INVALID_HANDLE_VALUE) break;
+        const DWORD err = ::GetLastError();
+        if (err == ERROR_PIPE_BUSY)
+        {
+            ::WaitNamedPipeW(pipePath.c_str(), 100);
+        }
+        else
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    }
+    if (h == INVALID_HANDLE_VALUE) return false;
+
+    HANDLE evt = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!evt)
+    {
+        ::CloseHandle(h);
+        return false;
+    }
+
+    std::string line = jsonReq;
+    if (line.empty() || line.back() != '\n') line.push_back('\n');
+
+    OVERLAPPED wov{};
+    wov.hEvent = evt;
+    DWORD written = 0;
+    bool ok = ::WriteFile(h, line.data(), static_cast<DWORD>(line.size()), &written, &wov) != FALSE;
+    if (!ok && ::GetLastError() == ERROR_IO_PENDING)
+    {
+        if (::WaitForSingleObject(evt, timeoutMs) == WAIT_OBJECT_0)
+        {
+            ok = ::GetOverlappedResult(h, &wov, &written, FALSE) != FALSE;
+        }
+        else
+        {
+            ::CancelIoEx(h, &wov);
+        }
+    }
+
+    std::string resp;
+    if (ok)
+    {
+        char buf[2048];
+        while (resp.size() < 65536 && resp.find('\n') == std::string::npos)
+        {
+            ::ResetEvent(evt);
+            OVERLAPPED rov{};
+            rov.hEvent = evt;
+            DWORD got = 0;
+            BOOL rok = ::ReadFile(h, buf, sizeof(buf), &got, &rov);
+            if (!rok)
+            {
+                if (::GetLastError() == ERROR_IO_PENDING)
+                {
+                    if (::WaitForSingleObject(evt, timeoutMs) != WAIT_OBJECT_0 ||
+                        !::GetOverlappedResult(h, &rov, &got, FALSE))
+                    {
+                        ::CancelIoEx(h, &rov);
+                        break;
+                    }
+                }
+                else
+                {
+                    break;
+                }
+            }
+            if (got == 0) break;
+            resp.append(buf, got);
+        }
+    }
+    ::CloseHandle(evt);
+    ::CloseHandle(h);
+    while (!resp.empty() && (resp.back() == '\n' || resp.back() == '\r')) resp.pop_back();
+    jsonRespOut = std::move(resp);
+    return !jsonRespOut.empty();
+}
+
 std::filesystem::path VmSupervisor::ActiveOsImgPath() const
 {
     std::lock_guard lk(m_mutex);
@@ -543,6 +644,70 @@ void VmSupervisor::Start()
         }
     }
 
+    // Launch isolated H5 media bridge (D3D11VA hardware decoder + Media Foundation camera)
+    // in the same Job Object before crosvm starts so vsock-22358 / vsock-22359 pipes are ready.
+    if (!m_config.mediaBridgeExe.empty() && std::filesystem::is_regular_file(m_config.mediaBridgeExe))
+    {
+        std::wostringstream mbCmd;
+        mbCmd << QuoteArg(m_config.mediaBridgeExe.wstring())
+              << L" --host-guid " << Widen(m_hostGuid)
+              << L" --camera-mode " << Widen(m_config.cameraMode.empty() ? "auto" : m_config.cameraMode)
+              << L" --parent-pid " << ::GetCurrentProcessId();
+        std::wstring mbCmdStr = mbCmd.str();
+
+        SECURITY_ATTRIBUTES mbSa{};
+        mbSa.nLength = sizeof(mbSa);
+        mbSa.bInheritHandle = TRUE;
+        HANDLE hMbLog = ::CreateFileW(
+            (m_config.logDir / L"media-bridge.log").c_str(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            &mbSa,
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+
+        STARTUPINFOW mbSi{};
+        mbSi.cb = sizeof(mbSi);
+        mbSi.dwFlags = STARTF_USESTDHANDLES;
+        mbSi.hStdInput = INVALID_HANDLE_VALUE;
+        mbSi.hStdOutput = hMbLog;
+        mbSi.hStdError = hMbLog;
+
+        PROCESS_INFORMATION mbPi{};
+        if (::CreateProcessW(
+                m_config.mediaBridgeExe.c_str(),
+                mbCmdStr.data(),
+                nullptr,
+                nullptr,
+                TRUE,
+                CREATE_NO_WINDOW | CREATE_SUSPENDED,
+                nullptr,
+                m_config.mediaBridgeExe.parent_path().c_str(),
+                &mbSi,
+                &mbPi))
+        {
+            if (m_job)
+            {
+                ::AssignProcessToJobObject(m_job, mbPi.hProcess);
+            }
+            ::ResumeThread(mbPi.hThread);
+            ::CloseHandle(mbPi.hThread);
+            m_mediaProc = mbPi.hProcess;
+            m_mediaBridgePid.store(mbPi.dwProcessId, std::memory_order_release);
+            std::string probeResp;
+            QueryMediaBridgeControl("{\"cmd\":\"status\"}", probeResp, 2500);
+            std::cout << "daemon_media_bridge_started pid=" << mbPi.dwProcessId
+                      << " camera_mode=" << m_config.cameraMode << '\n';
+        }
+        else
+        {
+            std::cerr << "daemon_media_bridge_warn: CreateProcessW failed err="
+                      << ::GetLastError() << '\n';
+        }
+        if (hMbLog != INVALID_HANDLE_VALUE) ::CloseHandle(hMbLog);
+    }
+
     std::wostringstream cmd;
     cmd << QuoteArg(crosvmExe.wstring())
         << L" run-mp --hypervisor whpx"
@@ -686,19 +851,37 @@ void VmSupervisor::Start()
 int VmSupervisor::Stop(std::chrono::seconds timeout)
 {
     HANDLE procToWait = nullptr;
+    HANDLE mediaProcToWait = nullptr;
     HANDLE jobToClose = nullptr;
     DWORD pid = 0;
     {
         std::lock_guard lk(m_mutex);
         procToWait = m_proc;
         m_proc = nullptr;
+        mediaProcToWait = m_mediaProc;
+        m_mediaProc = nullptr;
         jobToClose = m_job;
         m_job = nullptr;
         pid = m_crosvmPid.exchange(0, std::memory_order_acq_rel);
+        m_mediaBridgePid.store(0, std::memory_order_release);
         m_running.store(false, std::memory_order_release);
+    }
+    if (mediaProcToWait)
+    {
+        std::string dummy;
+        QueryMediaBridgeControl("{\"cmd\":\"shutdown\"}", dummy, 800);
     }
     if (!procToWait)
     {
+        if (mediaProcToWait)
+        {
+            if (::WaitForSingleObject(mediaProcToWait, 2000) != WAIT_OBJECT_0)
+            {
+                ::TerminateProcess(mediaProcToWait, 0);
+                ::WaitForSingleObject(mediaProcToWait, 1000);
+            }
+            ::CloseHandle(mediaProcToWait);
+        }
         if (jobToClose) ::CloseHandle(jobToClose);
         return 0;
     }
@@ -768,6 +951,15 @@ int VmSupervisor::Stop(std::chrono::seconds timeout)
         }
     }
     ::CloseHandle(procToWait);
+    if (mediaProcToWait)
+    {
+        if (::WaitForSingleObject(mediaProcToWait, 2000) != WAIT_OBJECT_0)
+        {
+            ::TerminateProcess(mediaProcToWait, 0);
+            ::WaitForSingleObject(mediaProcToWait, 1000);
+        }
+        ::CloseHandle(mediaProcToWait);
+    }
     if (jobToClose)
     {
         ::TerminateJobObject(jobToClose, 0);

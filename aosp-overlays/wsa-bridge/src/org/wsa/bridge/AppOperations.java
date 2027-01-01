@@ -601,6 +601,55 @@ final class AppOperations {
                 state);
     }
 
+    void injectFastGamepad(int displayId, int targetUid, int controllerId,
+            float axisX, float axisY, float axisZ, float axisRz,
+            float axisLTrigger, float axisRTrigger, float axisHatX, float axisHatY) {
+        inputInjector.injectFastGamepad(
+                displayId,
+                targetUid,
+                controllerId,
+                axisX,
+                axisY,
+                axisZ,
+                axisRz,
+                axisLTrigger,
+                axisRTrigger,
+                axisHatX,
+                axisHatY);
+    }
+
+    boolean isCameraSupported() {
+        return context.getPackageManager().hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY);
+    }
+
+    JSONArray listHwVideoDecoders() {
+        JSONArray out = new JSONArray();
+        // Parse /vendor/etc/media_codecs.xml directly so wsa_bridge_app does not invoke
+        // MediaCodecList -> mediaserver_service (media.player), avoiding unnecessary SELinux AVC denials.
+        java.io.File xmlFile = new java.io.File("/vendor/etc/media_codecs.xml");
+        if (!xmlFile.isFile()) {
+            return out;
+        }
+        try (java.io.BufferedReader br = new java.io.BufferedReader(
+                new java.io.FileReader(xmlFile, java.nio.charset.StandardCharsets.UTF_8))) {
+            java.util.regex.Pattern pat =
+                    java.util.regex.Pattern.compile("name=\"(c2\\.wsa\\.[^\"]+)\"");
+            java.util.LinkedHashSet<String> seen = new java.util.LinkedHashSet<>();
+            String line;
+            while ((line = br.readLine()) != null) {
+                java.util.regex.Matcher m = pat.matcher(line);
+                while (m.find()) {
+                    seen.add(m.group(1));
+                }
+            }
+            for (String name : seen) {
+                out.put(name);
+            }
+        } catch (java.io.IOException ignored) {
+        }
+        return out;
+    }
+
     JSONArray listLaunchableApps(int protocolMinor) {
         PackageManager pm = context.getPackageManager();
         Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);

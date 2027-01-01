@@ -1,1 +1,10 @@
 allow hal_bootctl_default frp_block_device:blk_file getattr;
+
+# H5: Allow vendor Codec2 (D3D11VA bridge) and Camera2 HAL (Windows MF bridge)
+# to connect over local AF_VSOCK to host wsa-media-bridge.exe (CID=2, ports 22358/22359).
+# (hal_camera_default already carries unconstrained_vsock_violators from Cuttlefish sepolicy.)
+starting_at_board_api(202504, `
+typeattribute mediacodec unconstrained_vsock_violators;
+')
+allow mediacodec self:vsock_socket create_socket_perms_no_ioctl;
+allow hal_camera_default self:vsock_socket create_socket_perms_no_ioctl;

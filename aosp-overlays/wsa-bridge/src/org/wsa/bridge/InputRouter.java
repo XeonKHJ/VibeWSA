@@ -30,6 +30,9 @@ final class InputRouter {
         if ("touch".equals(kind) && protocolMinor < 7) {
             throw BridgeError.badRequest("input kind touch requires protocol minor 7");
         }
+        if ("gamepad".equals(kind) && protocolMinor < 12) {
+            throw BridgeError.badRequest("input kind gamepad requires protocol minor 12");
+        }
         int windowId = TaskController.windowId(request);
         WindowRegistry.WindowRecord record;
         int width;
@@ -141,6 +144,34 @@ final class InputRouter {
                         metaState,
                         buf,
                         record.inputState);
+                return;
+            }
+            if (kind == Protocol.FAST_INPUT_GAMEPAD) {
+                if (protocolMinor < 12 || payload.length != Protocol.FAST_GAMEPAD_SIZE) {
+                    return;
+                }
+                int controllerId = buf.get() & 0xff;
+                buf.getShort(); // reserved
+                float axisX = buf.getFloat();
+                float axisY = buf.getFloat();
+                float axisZ = buf.getFloat();
+                float axisRz = buf.getFloat();
+                float axisLTrigger = buf.getFloat();
+                float axisRTrigger = buf.getFloat();
+                float axisHatX = buf.getFloat();
+                float axisHatY = buf.getFloat();
+                operations.injectFastGamepad(
+                        record.displayId,
+                        record.targetUid,
+                        controllerId,
+                        axisX,
+                        axisY,
+                        axisZ,
+                        axisRz,
+                        axisLTrigger,
+                        axisRTrigger,
+                        axisHatX,
+                        axisHatY);
                 return;
             }
             if (payload.length != Protocol.FAST_INPUT_SIZE) {

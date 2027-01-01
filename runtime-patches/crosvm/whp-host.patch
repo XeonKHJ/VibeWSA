@@ -68,7 +68,7 @@ index cabf446..08ea377 100644
          backend.stop_queue(idx)?;
      }
 diff --git a/devices/device_virtio_vsock/src/sys/windows/vsock.rs b/devices/device_virtio_vsock/src/sys/windows/vsock.rs
-index f0e76d7..003270f 100644
+index f0e76d7..6207d00 100644
 --- a/devices/device_virtio_vsock/src/sys/windows/vsock.rs
 +++ b/devices/device_virtio_vsock/src/sys/windows/vsock.rs
 @@ -11,7 +11,10 @@ use std::io::Read;
@@ -82,16 +82,61 @@ index f0e76d7..003270f 100644
  
  use anyhow::anyhow;
  use anyhow::Context;
-@@ -105,7 +108,7 @@ const KB: usize = 1024;
+@@ -105,13 +108,16 @@ const KB: usize = 1024;
  /// Size of the buffer we read into from the host side named pipe. Note that data flows from the
  /// host pipe -> this buffer -> rx queue.
  /// This should be large enough to facilitate fast transmission of host data, see b/232950349.
 -const TEMP_READ_BUF_SIZE_BYTES: usize = 4 * KB;
-+const TEMP_READ_BUF_SIZE_BYTES: usize = 3 * KB;
++const TEMP_READ_BUF_SIZE_BYTES: usize = 64 * KB;
++
++/// Maximum virtio-vsock payload bytes placed in a single guest RX descriptor (4096B - 44B header).
++const MAX_VSOCK_RX_CHUNK_BYTES: usize = 3968;
  
  /// In the case where the host side named pipe does not have a specified buffer size, we'll default
  /// to telling the guest that this is the amount of extra RX space available (e.g. buf_alloc).
-@@ -411,6 +414,10 @@ struct Worker {
+ /// This should be larger than the volume of data that the guest will generally send at one time to
+ /// minimize credit update packtes (see MIN_FREE_BUFFER_PCT below).
+-const DEFAULT_BUF_ALLOC_BYTES: usize = 128 * KB;
++const DEFAULT_BUF_ALLOC_BYTES: usize = 512 * KB;
+ 
+ /// Minimum free buffer threshold to notify the peer with a credit update
+ /// message. This is in case we are ingesting many messages without an
+@@ -399,18 +405,42 @@ struct VsockConnection {
+     // Total free-running count of transmitted bytes.
+     tx_cnt: usize,
+ 
+-    // State tracking for full buffer condition. Currently just used for logging. If the peer's
+-    // buffer does not have space for a maximum-sized message (TEMP_READ_BUF_SIZE_BYTES), this
+-    // gets set to `true`. Once there's enough space in the buffer, this gets unset.
++    // State tracking for full buffer condition. If the peer's buffer does not have space for a
++    // full armed read, this gets set to `true` and process_rx_queue parks the connection until
++    // credit advances, then wakes via connection_event.
+     is_buffer_full: bool,
+ }
+ 
++impl VsockConnection {
++    fn max_armed_read_len_for(peer_buf_alloc: usize) -> usize {
++        if peer_buf_alloc >= MAX_VSOCK_RX_CHUNK_BYTES {
++            peer_buf_alloc.min(TEMP_READ_BUF_SIZE_BYTES)
++        } else {
++            MAX_VSOCK_RX_CHUNK_BYTES
++        }
++    }
++
++    fn max_armed_read_len(&self) -> usize {
++        Self::max_armed_read_len_for(self.peer_buf_alloc)
++    }
++
++    fn peer_free_buf_size(&self) -> usize {
++        // 32-bit wraparound arithmetic per virtio-vsock spec (survives >4 GiB streams).
++        let in_flight = (self.tx_cnt as u32).wrapping_sub(self.peer_recv_cnt as u32) as usize;
++        self.peer_buf_alloc.saturating_sub(in_flight)
++    }
++}
++
+ struct Worker {
+     _mem: GuestMemory,
+     host_guid: Option<String>,
      guest_cid: u64,
      // Map of host port to a VsockConnection.
      connections: VsockConnectionMap,
@@ -102,7 +147,7 @@ index f0e76d7..003270f 100644
      connection_event: Event,
      device_event_queue_tx: mpsc::Sender<virtio_vsock_event>,
      device_event_queue_rx: Option<mpsc::Receiver<virtio_vsock_event>>,
-@@ -437,6 +444,8 @@ impl Worker {
+@@ -437,6 +467,8 @@ impl Worker {
              host_guid,
              guest_cid,
              connections: existing_connections.unwrap_or_default(),
@@ -111,7 +156,24 @@ index f0e76d7..003270f 100644
              connection_event: Event::new().unwrap(),
              device_event_queue_tx,
              device_event_queue_rx: Some(device_event_queue_rx),
-@@ -516,11 +525,50 @@ impl Worker {
+@@ -459,8 +491,14 @@ impl Worker {
+             let futures = FuturesUnordered::new();
+             // This needs to be its own scope since it holds a RwLock on `self.connections`.
+             {
+-                let connections = self.connections.read_lock().await;
+-                for (port, connection) in connections.iter() {
++                let mut connections = self.connections.lock().await;
++                for (port, connection) in connections.iter_mut() {
++                    let min_needed = connection.max_armed_read_len();
++                    if connection.peer_free_buf_size() < min_needed {
++                        connection.is_buffer_full = true;
++                        continue;
++                    }
++                    connection.is_buffer_full = false;
+                     let h_evt = connection
+                         .overlapped
+                         .get_h_event_ref()
+@@ -516,11 +554,50 @@ impl Worker {
  
              for port in ports {
                  if port.host == CONNECTION_EVENT_PORT_NUM {
@@ -163,19 +225,25 @@ index f0e76d7..003270f 100644
                      continue 'connections_changed;
                  }
                  let mut connections = self.connections.lock().await;
-@@ -539,8 +587,9 @@ impl Worker {
+@@ -539,14 +616,10 @@ impl Worker {
                  // read from the host pipe. If not, we should continue to
                  // process other sockets as each socket has an independent
                  // buffer.
 -                let peer_free_buf_size =
 -                    connection.peer_buf_alloc - (connection.tx_cnt - connection.peer_recv_cnt);
-+                let peer_free_buf_size = connection
-+                    .peer_buf_alloc
-+                    .saturating_sub(connection.tx_cnt.saturating_sub(connection.peer_recv_cnt));
-                 if peer_free_buf_size < TEMP_READ_BUF_SIZE_BYTES {
+-                if peer_free_buf_size < TEMP_READ_BUF_SIZE_BYTES {
++                let peer_free_buf_size = connection.peer_free_buf_size();
++                let min_needed = connection.max_armed_read_len();
++                if peer_free_buf_size < min_needed {
                      if !connection.is_buffer_full {
-                         warn!(
-@@ -581,8 +630,36 @@ impl Worker {
+-                        warn!(
+-                            "vsock: port {}: Peer has insufficient free buffer space ({} bytes available)",
+-                            port, peer_free_buf_size
+-                        );
+                         connection.is_buffer_full = true;
+                     }
+                     continue;
+@@ -581,71 +654,175 @@ impl Worker {
                  let data_size = match pipe_connection.get_overlapped_result(&mut *overlapped) {
                      Ok(size) => size as usize,
                      Err(e) => {
@@ -214,7 +282,140 @@ index f0e76d7..003270f 100644
                          continue 'connections_changed;
                      }
                  };
-@@ -639,13 +716,41 @@ impl Worker {
+ 
+-                let response_header = virtio_vsock_hdr {
+-                    src_cid: 2.into(),              // Host CID
+-                    dst_cid: self.guest_cid.into(), // Guest CID
+-                    src_port: Le32::from(port.host),
+-                    dst_port: guest_port,
+-                    len: Le32::from(data_size as u32),
+-                    type_: TYPE_STREAM_SOCKET.into(),
+-                    op: vsock_op::VIRTIO_VSOCK_OP_RW.into(),
+-                    buf_alloc: Le32::from(connection.buf_alloc as u32),
+-                    fwd_cnt: Le32::from(connection.recv_cnt as u32),
+-                    ..Default::default()
+-                };
+-
+                 connection.prev_recv_cnt = connection.recv_cnt;
+ 
+-                // We have to only write to the queue once, so we construct a new buffer
+-                // with the concatenated header and data.
+                 const HEADER_SIZE: usize = std::mem::size_of::<virtio_vsock_hdr>();
+-                let data_read = &buffer[..data_size];
+-                let mut header_and_data = vec![0u8; HEADER_SIZE + data_size];
+-                header_and_data[..HEADER_SIZE].copy_from_slice(response_header.as_bytes());
+-                header_and_data[HEADER_SIZE..].copy_from_slice(data_read);
+-                {
++                let mut pkt_buf = [0u8; HEADER_SIZE + MAX_VSOCK_RX_CHUNK_BYTES];
++                let mut stopped = false;
++                if data_size > 0 {
+                     let mut recv_queue_lock = recv_queue.lock().await;
+-                    let write_fut = self
+-                        .write_bytes_to_queue(
+-                            &mut recv_queue_lock,
+-                            &mut rx_queue_evt,
+-                            &header_and_data[..],
+-                        )
+-                        .fuse();
+-                    pin_mut!(write_fut);
+-                    // If `stop_rx` is fired but the virt queue is full, this loop will break
+-                    // without draining the `header_and_data`.
+-                    select_biased! {
+-                        _write = write_fut => {},
+-                        _ = stop_rx => {
+-                            break;
++                    let mut pushed: usize = 0;
++                    let mut offset: usize = 0;
++                    while offset < data_size {
++                        let mut desc_chain = if let Some(d) = recv_queue_lock.pop() {
++                            d
++                        } else {
++                            // Notify guest before waiting so it refills RX descriptors (avoids deadlock).
++                            if pushed > 0 {
++                                recv_queue_lock.trigger_interrupt();
++                                pushed = 0;
++                            }
++                            match recv_queue_lock
++                                .next_async_interruptable(&mut rx_queue_evt, &mut stop_rx)
++                                .await
++                            {
++                                Ok(Some(d)) => d,
++                                Ok(None) => {
++                                    stopped = true;
++                                    break;
++                                }
++                                Err(e) => {
++                                    error!("vsock: failed to read rx descriptor {}", e);
++                                    return Err(VsockError::AwaitQueue(e));
++                                }
++                            }
++                        };
++                        let avail_payload = desc_chain
++                            .writer
++                            .available_bytes()
++                            .saturating_sub(HEADER_SIZE);
++                        if avail_payload == 0 {
++                            error!(
++                                "vsock: rx descriptor too small ({} bytes)",
++                                desc_chain.writer.available_bytes()
++                            );
++                            if pushed > 0 {
++                                recv_queue_lock.trigger_interrupt();
++                            }
++                            return Err(VsockError::WriteQueue(std::io::Error::new(
++                                std::io::ErrorKind::WriteZero,
++                                "rx descriptor too small for vsock header",
++                            )));
++                        }
++                        let chunk_len = (data_size - offset)
++                            .min(avail_payload)
++                            .min(MAX_VSOCK_RX_CHUNK_BYTES);
++                        let response_header = virtio_vsock_hdr {
++                            src_cid: 2.into(),              // Host CID
++                            dst_cid: self.guest_cid.into(), // Guest CID
++                            src_port: Le32::from(port.host),
++                            dst_port: guest_port,
++                            len: Le32::from(chunk_len as u32),
++                            type_: TYPE_STREAM_SOCKET.into(),
++                            op: vsock_op::VIRTIO_VSOCK_OP_RW.into(),
++                            buf_alloc: Le32::from(connection.buf_alloc as u32),
++                            fwd_cnt: Le32::from(connection.recv_cnt as u32),
++                            ..Default::default()
++                        };
++                        pkt_buf[..HEADER_SIZE].copy_from_slice(response_header.as_bytes());
++                        pkt_buf[HEADER_SIZE..HEADER_SIZE + chunk_len]
++                            .copy_from_slice(&buffer[offset..offset + chunk_len]);
++                        if let Err(e) = desc_chain
++                            .writer
++                            .write_all(&pkt_buf[..HEADER_SIZE + chunk_len])
++                        {
++                            error!("vsock: failed to write {} bytes to rx queue: {:?}", chunk_len, e);
++                            if pushed > 0 {
++                                recv_queue_lock.trigger_interrupt();
++                            }
++                            return Err(VsockError::WriteQueue(e));
+                         }
++                        recv_queue_lock.add_used(desc_chain);
++                        pushed += 1;
++                        offset += chunk_len;
++                        connection.tx_cnt = connection.tx_cnt.wrapping_add(chunk_len);
++                    }
++                    if pushed > 0 {
++                        recv_queue_lock.trigger_interrupt();
+                     }
+                 }
+-
+-                connection.tx_cnt += data_size;
++                if stopped {
++                    break;
++                }
+ 
+                 // Start reading again so we receive the message and
+                 // event signal immediately.
++                let next_read_len = VsockConnection::max_armed_read_len_for(connection.peer_buf_alloc);
+ 
+                 // SAFETY:
+                 // Unsafe because the read could happen at any time
                  // after this function is called. We ensure safety
                  // by allocating the buffer and overlapped struct
                  // on the heap.
@@ -224,7 +425,7 @@ index f0e76d7..003270f 100644
 -                        Err(e) => {
 -                            error!("vsock: port {}: Failed to read from pipe {}", port, e);
 +                let rearms_ok = unsafe {
-+                    pipe_connection.read_overlapped(&mut buffer[..], &mut *overlapped)
++                    pipe_connection.read_overlapped(&mut buffer[..next_read_len], &mut *overlapped)
 +                };
 +                if let Err(e) = rearms_ok {
 +                    info!("vsock: port {}: host pipe closed on re-read ({}), sending OP_SHUTDOWN", port, e);
@@ -261,7 +462,44 @@ index f0e76d7..003270f 100644
                  }
              }
          }
-@@ -1107,10 +1212,64 @@ impl Worker {
+@@ -783,13 +936,18 @@ impl Worker {
+                 let mut buffer = Box::new([0u8; TEMP_READ_BUF_SIZE_BYTES]);
+                 info!("vsock: port {}: created client pipe", port);
+ 
++                let initial_read_len = VsockConnection::max_armed_read_len_for(
++                    header.buf_alloc.to_native() as usize,
++                );
++
+                 // SAFETY:
+                 // Unsafe because the read could happen at any time
+                 // after this function is called. We ensure safety
+                 // by allocating the buffer and overlapped struct
+                 // on the heap.
+                 unsafe {
+-                    match pipe_connection.read_overlapped(&mut buffer[..], &mut overlapped_wrapper)
++                    match pipe_connection
++                        .read_overlapped(&mut buffer[..initial_read_len], &mut overlapped_wrapper)
+                     {
+                         Ok(()) => {}
+                         Err(e) => {
+@@ -845,9 +1003,15 @@ impl Worker {
+         {
+             let mut connections = self.connections.lock().await;
+             if let Some(connection) = connections.get_mut(&port) {
+-                // Update peer buffer/recv counters
++                // Update peer buffer/recv counters and wake rx worker if it was credit-parked
+                 connection.peer_recv_cnt = header.fwd_cnt.to_native() as usize;
+                 connection.peer_buf_alloc = header.buf_alloc.to_native() as usize;
++                if connection.is_buffer_full
++                    && connection.peer_free_buf_size() >= connection.max_armed_read_len()
++                {
++                    connection.is_buffer_full = false;
++                    let _ = self.connection_event.signal();
++                }
+ 
+                 let pipe = &mut connection.pipe;
+                 // We have to provide a OVERLAPPED struct to write to the pipe.
+@@ -1107,10 +1271,68 @@ impl Worker {
                  );
              }
              vsock_op::VIRTIO_VSOCK_OP_RESPONSE => {
@@ -271,8 +509,12 @@ index f0e76d7..003270f 100644
 +                    let mut overlapped_wrapper =
 +                        Box::new(OverlappedWrapper::new(/* include_event= */ true).unwrap());
 +                    let mut buffer = Box::new([0u8; TEMP_READ_BUF_SIZE_BYTES]);
++                    let initial_read_len = VsockConnection::max_armed_read_len_for(
++                        header.buf_alloc.to_native() as usize,
++                    );
 +                    let read_res = unsafe {
-+                        pipe_connection.read_overlapped(&mut buffer[..], &mut overlapped_wrapper)
++                        pipe_connection
++                            .read_overlapped(&mut buffer[..initial_read_len], &mut overlapped_wrapper)
 +                    };
 +                    if let Err(e) = read_res {
 +                        info!("vsock: port {}: host pipe closed before guest response ({})", port, e);
@@ -328,7 +570,31 @@ index f0e76d7..003270f 100644
              }
              vsock_op::VIRTIO_VSOCK_OP_SHUTDOWN => {
                  // While the header provides flags to specify tx/rx-specific shutdown,
-@@ -1397,6 +1556,80 @@ impl Worker {
+@@ -1187,6 +1409,12 @@ impl Worker {
+                 if let Some(connection) = connections.get_mut(&port) {
+                     connection.peer_recv_cnt = header.fwd_cnt.to_native() as usize;
+                     connection.peer_buf_alloc = header.buf_alloc.to_native() as usize;
++                    if connection.is_buffer_full
++                        && connection.peer_free_buf_size() >= connection.max_armed_read_len()
++                    {
++                        connection.is_buffer_full = false;
++                        let _ = self.connection_event.signal();
++                    }
+                 } else {
+                     error!("vsock: port {}: got credit update on unknown port", port);
+                     is_open = false;
+@@ -1218,7 +1446,9 @@ impl Worker {
+         let port = PortPair::from_tx_header(&header);
+         connections.get_mut(&port).map(|connection| {
+             let threshold: usize = (MIN_FREE_BUFFER_PCT * connection.buf_alloc as f64) as usize;
+-            connection.buf_alloc - (connection.recv_cnt - connection.prev_recv_cnt) < threshold
++            let unacked = (connection.recv_cnt as u32)
++                .wrapping_sub(connection.prev_recv_cnt as u32) as usize;
++            connection.buf_alloc.saturating_sub(unacked) < threshold
+         })
+     }
+ 
+@@ -1397,6 +1627,80 @@ impl Worker {
          Ok(queue)
      }
  
@@ -409,7 +675,7 @@ index f0e76d7..003270f 100644
      fn run(
          mut self,
          rx_queue: Queue,
-@@ -1404,6 +1637,9 @@ impl Worker {
+@@ -1404,6 +1708,9 @@ impl Worker {
          event_queue: Queue,
          kill_evt: Event,
      ) -> Result<Option<(PausedQueues, VsockConnectionMap)>> {
@@ -419,7 +685,7 @@ index f0e76d7..003270f 100644
          let rx_queue_evt = rx_queue
              .event()
              .try_clone()
-@@ -1521,6 +1757,11 @@ impl Worker {
+@@ -1521,6 +1828,11 @@ impl Worker {
              })
          };
  

@@ -1,6 +1,7 @@
 #include "BridgeGateway.h"
 #include "ClipboardSync.h"
 #include "DesktopIntegration.h"
+#include "GamepadMonitor.h"
 #include "MemoryGovernor.h"
 #include "NetworkMonitor.h"
 #include "SharedFolderSync.h"
@@ -35,6 +36,8 @@ struct DaemonOptions
     std::filesystem::path startMenuDir;
     std::filesystem::path iconCacheDir;
     std::filesystem::path windowHostExe;
+    std::filesystem::path mediaBridgeExe;
+    std::string cameraMode = "auto";
     std::wstring daemonPipe = DaemonRpcClient::DefaultPipePath();
     uint32_t cpus = 4;
     uint32_t memMb = 4096;
@@ -196,6 +199,34 @@ std::filesystem::path DefaultWindowHostExe()
     return sibling;
 }
 
+std::filesystem::path DefaultMediaBridgeExe()
+{
+    if (wsa::pkg::IsRunningPackaged())
+    {
+        const auto inst = wsa::pkg::PackagedInstalledLocation();
+        if (!inst.empty() && std::filesystem::is_regular_file(inst / L"wsa-media-bridge.exe"))
+        {
+            return inst / L"wsa-media-bridge.exe";
+        }
+    }
+    wchar_t selfPath[MAX_PATH]{};
+    ::GetModuleFileNameW(nullptr, selfPath, static_cast<DWORD>(std::size(selfPath)));
+    const auto selfDir = std::filesystem::path(selfPath).parent_path();
+    const auto sibling = selfDir / L"wsa-media-bridge.exe";
+    if (std::filesystem::is_regular_file(sibling))
+    {
+        return sibling;
+    }
+    const auto repoSibling =
+        selfDir / L".." / L".." / L".." / L".." / L"media-bridge" / L"bin" / L"Release" / L"x64"
+        / L"wsa-media-bridge.exe";
+    if (std::filesystem::is_regular_file(repoSibling))
+    {
+        return std::filesystem::weakly_canonical(repoSibling);
+    }
+    return {};
+}
+
 DaemonOptions ParseArgs(int argc, wchar_t** argv)
 {
     DaemonOptions opt;
@@ -205,6 +236,7 @@ DaemonOptions ParseArgs(int argc, wchar_t** argv)
     opt.logDir = wsa::pkg::DefaultLogDir();
     opt.sharedDir = SharedFolderSync::DefaultHostSharedDir();
     opt.windowHostExe = DefaultWindowHostExe();
+    opt.mediaBridgeExe = DefaultMediaBridgeExe();
 
     auto needVal = [&](int& i, std::wstring_view flag) -> std::wstring {
         if (i + 1 >= argc)
@@ -230,6 +262,16 @@ DaemonOptions ParseArgs(int argc, wchar_t** argv)
         else if (a == L"--start-menu-dir") opt.startMenuDir = needVal(i, a);
         else if (a == L"--icon-cache-dir") opt.iconCacheDir = needVal(i, a);
         else if (a == L"--window-host") opt.windowHostExe = needVal(i, a);
+        else if (a == L"--media-bridge") opt.mediaBridgeExe = needVal(i, a);
+        else if (a == L"--camera-mode")
+        {
+            opt.cameraMode = Narrow(needVal(i, a));
+            if (opt.cameraMode != "auto" && opt.cameraMode != "physical" &&
+                opt.cameraMode != "synthetic" && opt.cameraMode != "disabled")
+            {
+                throw std::invalid_argument("--camera-mode must be auto|physical|synthetic|disabled");
+            }
+        }
         else if (a == L"--daemon-pipe") opt.daemonPipe = needVal(i, a);
         else if (a == L"--cpus")
         {
@@ -358,6 +400,8 @@ int wmain(int argc, wchar_t** argv)
             ? opt.addonsDir
             : (isDefaultPipeEarly ? wsa::pkg::DefaultAddonsDir() : (opt.logDir / L"addons"));
         vmCfg.logDir = opt.logDir;
+        vmCfg.mediaBridgeExe = opt.mediaBridgeExe;
+        vmCfg.cameraMode = opt.cameraMode;
         vmCfg.cpus = opt.cpus;
         vmCfg.memMb = opt.memMb;
         vmCfg.enableAudio = opt.enableAudio;
@@ -459,6 +503,15 @@ int wmain(int argc, wchar_t** argv)
         DesktopIntegration desktop(std::move(deskOpt), std::move(deskCbs));
         gateway.SetDesktopIntegration(&desktop);
 
+        GamepadMonitor gamepad(
+            [&gateway](uint32_t winId, uint8_t cid, int32_t kc, bool down) {
+                gateway.DispatchGamepadButton(winId, cid, kc, down);
+            },
+            [&gateway](uint32_t winId, const GamepadAxesState& axes) {
+                gateway.DispatchGamepadAxes(winId, axes, true);
+            });
+        gateway.SetGamepadMonitor(&gamepad);
+
         // Start RPC server early so `wsa-ctl status` can observe boot progress
         DaemonRpcServer rpc(opt.daemonPipe, [&gateway](const auto& req) {
             return gateway.HandleRpc(req);
@@ -485,6 +538,11 @@ int wmain(int argc, wchar_t** argv)
             desktop.Start();
             std::cout << "daemon_g3_desktop_started shortcuts_dir="
                       << desktop.ShortcutsDir().string() << '\n';
+        }
+        if (gateway.NegotiatedMinor() >= 12u)
+        {
+            gamepad.Start();
+            std::cout << "daemon_h5_gamepad_started\n";
         }
         memGov.Start();
         std::cout << "daemon_ready crosvm_pid=" << vm.CrosvmPid()
@@ -556,6 +614,7 @@ int wmain(int argc, wchar_t** argv)
             tray->Stop();
         }
         memGov.Stop();
+        gamepad.Stop();
         desktop.Stop();
         sharedSync.Stop();
         clipSync.Stop();

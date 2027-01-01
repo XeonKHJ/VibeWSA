@@ -126,9 +126,13 @@ try {
         Copy-Item -LiteralPath $srcPri -Destination (Join-Path $StageDir "resources.pri") -Force
     }
 
-    # 3b. wsa-daemon.exe & wsa-ctl.exe at package root
+    # 3b. wsa-daemon.exe, wsa-ctl.exe & wsa-media-bridge.exe at package root
     Copy-Item -LiteralPath $DaemonExe -Destination (Join-Path $StageDir "wsa-daemon.exe") -Force
     Copy-Item -LiteralPath $CtlExe -Destination (Join-Path $StageDir "wsa-ctl.exe") -Force
+    $MediaBridgeExe = Join-Path $RepoRoot "host\media-bridge\bin\Release\x64\wsa-media-bridge.exe"
+    if (Test-Path -LiteralPath $MediaBridgeExe) {
+        Copy-Item -LiteralPath $MediaBridgeExe -Destination (Join-Path $StageDir "wsa-media-bridge.exe") -Force
+    }
 
     # 3c. WHP runtime (crosvm.exe + Release runtime DLLs; strictly forbid Debug CRT DLLs!)
     $StageRuntime = Join-Path $StageDir "runtime"

@@ -1,0 +1,9 @@
+android_app {
+    name: "WsaMediaInputProbe",
+    srcs: ["src/**/*.java"],
+    manifest: "AndroidManifest.xml",
+    sdk_version: "current",
+    dex_preopt: {
+        enabled: false,
+    },
+}

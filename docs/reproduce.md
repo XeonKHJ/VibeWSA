@@ -1207,7 +1207,7 @@ AOSP_SOURCE_ROOT=~/aosp/src \
 bash tools/package-whp-aosp.sh
 ```
 
-### 15.3 构建 Windows 原生宿主组件（`wsa-daemon`、`wsa-ctl`、`wsa-window-host`、`wsa-bench-host`、`wsa-hostctl`）
+### 15.3 构建 Windows 原生宿主组件（`wsa-daemon`、`wsa-ctl`、`wsa-window-host`、`wsa-media-bridge`、`wsa-bench-host`、`wsa-hostctl`）
 
 **[Windows 普通用户 Developer PowerShell]**
 
@@ -1215,6 +1215,7 @@ bash tools/package-whp-aosp.sh
 dotnet build host\src\wsa-hostctl\wsa-hostctl.csproj -c Release
 msbuild host\daemon\wsa-daemon.vcxproj /p:Configuration=Release /p:Platform=x64 /m
 msbuild host\ctl\wsa-ctl.vcxproj /p:Configuration=Release /p:Platform=x64 /m
+msbuild host\media-bridge\wsa-media-bridge.vcxproj /p:Configuration=Release /p:Platform=x64 /m
 msbuild host\window-host\wsa-window-host.vcxproj /t:Restore,Build /p:Configuration=Release /p:Platform=x64 /m
 msbuild host\bench\wsa-bench-host.vcxproj /p:Configuration=Release /p:Platform=x64 /m
 ```
@@ -1271,6 +1272,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-h1.ps1
 
 # H2（纯 Windows 可选只读扩展盘架构 LocalState\addons\ + EROFS/overlayfs 与在线 ARM64 转译插件，零 WSL 运行时依赖）验收
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-h2.ps1
+
+# H5（D3D11VA/DXVA 硬件视频解码、Windows 摄像头直通与 XInput/DirectInput 游戏手柄双窗零串扰）验收
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-h5.ps1
 ```
 
 ### 15.5 本地/侧载 MSIX 打包、签名、安装、原地升级与卸载（G5 / H1，100% 只读 `os.img` + 压缩 `userdata.img.gz`）
@@ -1382,6 +1386,31 @@ wsa-ctl.exe diagnostics export .\wsa-diagnostics.zip
 
 # 运行完整 H4 验收（普通用户 Medium Integrity，0 ADB，建议先执行 wsl --shutdown）
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-h4.ps1
+```
+
+### 15.5.4 H5：D3D11VA 硬件视频解码、Windows 摄像头与游戏手柄直通（协议 v1.12）
+
+`wsa-daemon` 启动时自动拉起独立隔离进程 `wsa-media-bridge.exe`（负责承载 Media Foundation / D3D11VA / DXVA 解码与按需摄像头采集，使 `wsa-window-host.exe`、`crosvm.exe`、`gfxstream_backend.dll` 等核心显示/运行时 PE 严格保持 `0` 个 MF/H.264 导入），并通过 `AF_VSOCK` 端口 `22358`（视频解码 Codec2 AIDL `c2.wsa.{avc,hevc,vp9,av1}.decoder`）与 `22359`（虚拟 Camera2 AIDL HAL）向来宾提供服务；手柄轮询（XInput / DirectInput）在 `wsa-daemon` 中走宿主桥协议 v1.12（`kind="gamepad"` / `FastInput kind=4`）且严格按获焦窗口隔离。
+
+```powershell
+# 查询或重置硬件视频解码与摄像头状态（含 D3D11VA Surface 计数、平均宿主解码耗时与物理摄像头列表）
+wsa-ctl.exe media status
+wsa-ctl.exe media reset-stats
+
+# 查询或热切摄像头模式（auto：有实体且授权则直通、否则回退合成；physical；synthetic；disabled）
+wsa-ctl.exe camera status
+wsa-ctl.exe camera set-mode auto
+wsa-ctl.exe camera set-mode synthetic
+wsa-ctl.exe camera set-mode disabled
+
+# 查询 XInput/DirectInput 手柄状态，或通过宿主桥向指定获焦窗口测试注入按键/摇杆/焦点切换
+wsa-ctl.exe gamepad status
+wsa-ctl.exe focus 1 true
+wsa-ctl.exe gamepad button 1 a tap
+wsa-ctl.exe gamepad axes 1 --lx 0.75 --ly -0.50 --lt 0.80 --fast
+
+# 运行完整 H5 验收（普通用户 Medium Integrity，0 ADB，自动校验 PE 零 MF 导入、H.264 1080p/4K + HEVC 1080p 软硬解对比、Camera2 合成/物理/禁用态抗风暴与双窗手柄零串扰；建议先执行 wsl --shutdown）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools\probe-whp-h5.ps1
 ```
 
 ### 15.6 G6：物理硬件边界核查与复验前置检测

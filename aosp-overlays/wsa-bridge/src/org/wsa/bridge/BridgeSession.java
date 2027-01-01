@@ -301,7 +301,9 @@ final class BridgeSession implements Runnable {
                     .put("nativeBridge", SystemProperties.get(
                             "ro.dalvik.vm.native.bridge", "0"))
                     .put("gmsInstalled", operations.gmsGovernor().isGmsInstalled())
-                    .put("gmsState", operations.gmsGovernor().currentState()));
+                    .put("gmsState", operations.gmsGovernor().currentState())
+                    .put("cameraSupported", operations.isCameraSupported())
+                    .put("hwVideoDecoders", operations.listHwVideoDecoders()));
         } catch (JSONException e) {
             throw new IllegalStateException(e);
         }

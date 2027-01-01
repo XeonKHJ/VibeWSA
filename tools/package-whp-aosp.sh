@@ -465,7 +465,7 @@ if [[ "$include_dev_tools" == 1 && -f "$adb_exe" && -f "$adb_win_api" ]]; then
 fi
 
 if [[ "$include_test_apks" == 1 ]]; then
-  for apk in WsaDexProbe WsaNativeProbe WsaWebViewProbe WsaAudioProbe WsaNotifyProbe WsaGmsProbe WsaBenchX86_64; do
+  for apk in WsaDexProbe WsaNativeProbe WsaWebViewProbe WsaAudioProbe WsaNotifyProbe WsaGmsProbe WsaMediaInputProbe WsaBenchX86_64; do
     src_apk="$product_out/system/app/$apk/$apk.apk"
     if [[ -f "$src_apk" ]]; then
       cp -- "$src_apk" "$output_dir/apks/$apk.apk"
@@ -630,7 +630,7 @@ EOF
   printf '%s  os.img\n' "$(sha256sum "$work_dir/os.img" | cut -d' ' -f1)"
   printf '%s  userdata.img\n' "$(sha256sum "$work_dir/userdata.img" | cut -d' ' -f1)"
   if [[ "$include_test_apks" == 1 ]]; then
-    for apk in WsaDexProbe WsaNativeProbe WsaWebViewProbe WsaAudioProbe WsaNotifyProbe WsaGmsProbe WsaBenchX86_64 WsaBenchArm64 WsaArm64Showcase; do
+    for apk in WsaDexProbe WsaNativeProbe WsaWebViewProbe WsaAudioProbe WsaNotifyProbe WsaGmsProbe WsaMediaInputProbe WsaBenchX86_64 WsaBenchArm64 WsaArm64Showcase; do
       if [[ -f "$output_dir/apks/$apk.apk" ]]; then
         printf '%s  apks/%s.apk\n' "$(sha256sum "$output_dir/apks/$apk.apk" | cut -d' ' -f1)" "$apk"
       fi

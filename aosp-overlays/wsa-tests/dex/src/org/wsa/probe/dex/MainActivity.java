@@ -34,11 +34,13 @@ public class MainActivity extends Activity {
     private static final String TAG = "WsaDexProbe";
     private static final String[] REQUIRED_FEATURES = {
         "android.hardware.audio.output",
-        "android.hardware.microphone"
+        "android.hardware.microphone",
+        "android.hardware.camera",
+        "android.hardware.camera.any",
+        "android.hardware.camera.front"
     };
     private static final String[] UNSUPPORTED_FEATURES = {
         "android.hardware.bluetooth",
-        "android.hardware.camera",
         "android.hardware.fingerprint",
         "android.hardware.location",
         "android.hardware.npu",

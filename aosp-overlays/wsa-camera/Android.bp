@@ -1,0 +1,44 @@
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_binary {
+    name: "android.hardware.camera.provider-V1-wsa-service",
+    vendor: true,
+    relative_install_path: "hw",
+    compile_multilib: "first",
+
+    init_rc: ["android.hardware.camera.provider-V1-wsa-service.rc"],
+    vintf_fragments: ["manifest_camera_provider_wsa.xml"],
+
+    defaults: [
+        "android.hardware.graphics.common-ndk_shared",
+    ],
+
+    srcs: [
+        "main.cpp",
+        "WsaCameraProvider.cpp",
+    ],
+
+    shared_libs: [
+        "android.hardware.camera.common-V1-ndk",
+        "android.hardware.camera.device-V1-ndk",
+        "android.hardware.camera.provider-V1-ndk",
+        "libbinder_ndk",
+        "libcamera_metadata",
+        "libcutils",
+        "libfmq",
+        "libhardware",
+        "libjpeg",
+        "liblog",
+        "libsync",
+        "libui",
+        "libutils",
+        "libyuv",
+    ],
+
+    static_libs: [
+        "android.hardware.camera.common@1.0-helper",
+        "libaidlcommonsupport",
+    ],
+}

@@ -75,26 +75,28 @@ pass "no generated TCP ADB/debug activation property"
 
 forbidden_files="$(
   grep -Ei \
-    '(/system/apex/com\.android\.adbd\.apex|/system/bin/adbd$|/system/bin/set_adb$|/system/app/(Traceur|Camera2|DeviceDiagnostics|SecureElement)/|/system/priv-app/(TeleService|TelephonyProvider|MmsService|DeviceAsWebcam)/|/vendor/(apex|bin|lib64)/.*(camera|fingerprint|(^|[^a-z])npu([^a-z]|$)|sensor|wifi|rild))' \
+    '(/system/apex/com\.android\.adbd\.apex|/system/bin/adbd$|/system/bin/set_adb$|/system/app/(Traceur|Camera2|DeviceDiagnostics|SecureElement)/|/system/priv-app/(TeleService|TelephonyProvider|MmsService|DeviceAsWebcam)/|/vendor/(apex|bin|lib64)/.*(emulated\.camera|fingerprint|(^|[^a-z])npu([^a-z]|$)|sensor|wifi|rild))' \
     "${installed_files[@]}" || true
 )"
 [[ -z "$forbidden_files" ]] ||
   fail "unsupported/debug components remain in the user image: $forbidden_files"
-pass "forbidden ADB, Cuttlefish HAL and telephony/camera packages are absent"
+pass "forbidden ADB, Cuttlefish HAL and telephony/emulated-camera packages are absent"
 
 required_features=(
   android.hardware.audio.output
   android.hardware.microphone
+  android.hardware.camera
+  android.hardware.camera.any
+  android.hardware.camera.front
 )
 for feature in "${required_features[@]}"; do
   grep -Fq "<feature name=\"$feature\" />" "$feature_xml" ||
-    fail "missing required audio feature: $feature"
+    fail "missing required audio/camera feature: $feature"
 done
-pass "${#required_features[@]} native virtio-snd audio features are explicitly declared"
+pass "${#required_features[@]} native virtio-snd audio and virtual Camera2 features are explicitly declared"
 
 forbidden_features=(
   android.hardware.bluetooth
-  android.hardware.camera
   android.hardware.fingerprint
   android.hardware.keystore.app_attest_key
   android.hardware.location
@@ -122,7 +124,9 @@ for required in \
     '/system_ext/app/WsaBridge/' \
     '/system/apex/com.android.runtime.apex' \
     '/system/apex/com.android.art.apex' \
-    '/vendor/apex/com.android.hardware.graphics.composer.ranchu.apex'; do
+    '/vendor/apex/com.android.hardware.graphics.composer.ranchu.apex' \
+    '/vendor/bin/hw/android.hardware.media.c2-service-wsa' \
+    '/vendor/bin/hw/android.hardware.camera.provider-V1-wsa-service'; do
   grep -Fq "$required" "${installed_files[@]}" ||
     fail "required runtime component is absent: $required"
 done

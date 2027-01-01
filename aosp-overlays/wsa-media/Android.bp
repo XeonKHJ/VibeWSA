@@ -1,0 +1,59 @@
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_binary {
+    name: "android.hardware.media.c2-service-wsa",
+    overrides: ["android.hardware.media.c2-service-cuttlefish"],
+    vendor: true,
+    relative_install_path: "hw",
+
+    init_rc: ["android.hardware.media.c2-service-wsa.rc"],
+    vintf_fragments: ["manifest_media_c2_wsa.xml"],
+
+    defaults: [
+        "libcodec2-aidl-V2-defaults",
+    ],
+
+    srcs: [
+        "main.cpp",
+        "WsaComponentStore.cpp",
+        "WsaC2VideoDecoder.cpp",
+    ],
+
+    shared_libs: [
+        "android.media.swcodec.flags-aconfig-cc",
+        "libavservices_minijail",
+        "libbase",
+        "libbinder_ndk",
+        "libcodec2_soft_common",
+        "libcodec2_vndk",
+        "liblog",
+        "libsfplugin_ccodec_utils",
+        "libstagefright_foundation",
+        "libyuv",
+    ],
+
+    required: ["android.hardware.media.c2-wsa-seccomp.policy"],
+}
+
+prebuilt_etc {
+    name: "android.hardware.media.c2-wsa-seccomp.policy",
+    vendor: true,
+    sub_dir: "seccomp_policy",
+    src: "wsa-c2-x86_64.policy",
+}
+
+prebuilt_etc {
+    name: "wsa_whp_media_codecs_xml",
+    vendor: true,
+    src: "media_codecs_wsa.xml",
+    filename: "media_codecs.xml",
+}
+
+prebuilt_etc {
+    name: "wsa_whp_media_codecs_perf_xml",
+    vendor: true,
+    src: "media_codecs_performance_wsa.xml",
+    filename: "media_codecs_performance.xml",
+}

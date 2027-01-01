@@ -67,8 +67,11 @@ final class InputInjector {
             event = scrollEvent(request, displayId, width, height);
         } else if ("key".equals(kind)) {
             event = keyEvent(request, displayId);
+        } else if ("gamepad".equals(kind)) {
+            event = gamepadEvent(request, displayId);
         } else {
-            throw BridgeError.badRequest("input kind must be pointer, touch, scroll, key or text");
+            throw BridgeError.badRequest(
+                    "input kind must be pointer, touch, scroll, key, text or gamepad");
         }
         try {
             int syncMode = (scroll || (fastPointerMoves && (pointer || touch)
@@ -704,5 +707,145 @@ final class InputInjector {
                 InputDevice.SOURCE_KEYBOARD,
                 displayId,
                 request.optString("characters", null));
+    }
+
+    /** Protocol v1.12 zero-JSON fast gamepad analog stick/trigger/hat motion event. */
+    void injectFastGamepad(int displayId, int targetUid, int controllerId,
+            float axisX, float axisY, float axisZ, float axisRz,
+            float axisLTrigger, float axisRTrigger, float axisHatX, float axisHatY) {
+        if (controllerId < 0 || controllerId > 3
+                || !Float.isFinite(axisX) || !Float.isFinite(axisY)
+                || !Float.isFinite(axisZ) || !Float.isFinite(axisRz)
+                || !Float.isFinite(axisLTrigger) || !Float.isFinite(axisRTrigger)
+                || !Float.isFinite(axisHatX) || !Float.isFinite(axisHatY)) {
+            return;
+        }
+        MotionEvent event = buildGamepadMotionEvent(
+                displayId,
+                controllerId,
+                clampUnitSigned(axisX),
+                clampUnitSigned(axisY),
+                clampUnitSigned(axisZ),
+                clampUnitSigned(axisRz),
+                clampUnitUnsigned(axisLTrigger),
+                clampUnitUnsigned(axisRTrigger),
+                clampUnitSigned(axisHatX),
+                clampUnitSigned(axisHatY));
+        try {
+            if (displayId != Display.DEFAULT_DISPLAY) {
+                inputManager.injectInputEvent(event, InputEventInjectionSync.WAIT_FOR_RESULT);
+            } else {
+                inputManager.injectInputEvent(
+                        event, InputEventInjectionSync.WAIT_FOR_RESULT, targetUid);
+            }
+        } finally {
+            event.recycle();
+        }
+    }
+
+    private static float clampUnitSigned(float v) {
+        return Math.max(-1.0f, Math.min(1.0f, v));
+    }
+
+    private static float clampUnitUnsigned(float v) {
+        return Math.max(0.0f, Math.min(1.0f, v));
+    }
+
+    private static float readGamepadAxis(JSONObject request, String field, float min, float max)
+            throws BridgeError {
+        double v = request.optDouble(field, 0.0);
+        if (!Double.isFinite(v) || v < min - 0.001 || v > max + 0.001) {
+            throw BridgeError.badRequest(field + " must be finite in [" + min + ", " + max + "]");
+        }
+        return (float) Math.max(min, Math.min(max, v));
+    }
+
+    private static MotionEvent buildGamepadMotionEvent(int displayId, int controllerId,
+            float axisX, float axisY, float axisZ, float axisRz,
+            float axisLTrigger, float axisRTrigger, float axisHatX, float axisHatY) {
+        MotionEvent.PointerProperties prop = new MotionEvent.PointerProperties();
+        prop.id = 0;
+        prop.toolType = MotionEvent.TOOL_TYPE_UNKNOWN;
+        MotionEvent.PointerCoords coord = new MotionEvent.PointerCoords();
+        coord.setAxisValue(MotionEvent.AXIS_X, axisX);
+        coord.setAxisValue(MotionEvent.AXIS_Y, axisY);
+        coord.setAxisValue(MotionEvent.AXIS_Z, axisZ);
+        coord.setAxisValue(MotionEvent.AXIS_RZ, axisRz);
+        coord.setAxisValue(MotionEvent.AXIS_LTRIGGER, axisLTrigger);
+        coord.setAxisValue(MotionEvent.AXIS_RTRIGGER, axisRTrigger);
+        coord.setAxisValue(MotionEvent.AXIS_BRAKE, axisLTrigger);
+        coord.setAxisValue(MotionEvent.AXIS_GAS, axisRTrigger);
+        coord.setAxisValue(MotionEvent.AXIS_HAT_X, axisHatX);
+        coord.setAxisValue(MotionEvent.AXIS_HAT_Y, axisHatY);
+        long now = SystemClock.uptimeMillis();
+        return MotionEvent.obtain(
+                now,
+                now,
+                MotionEvent.ACTION_MOVE,
+                1,
+                new MotionEvent.PointerProperties[] {prop},
+                new MotionEvent.PointerCoords[] {coord},
+                0,
+                0,
+                1.0f,
+                1.0f,
+                controllerId + 1,
+                0,
+                InputDevice.SOURCE_JOYSTICK | InputDevice.SOURCE_GAMEPAD,
+                displayId,
+                0);
+    }
+
+    private static InputEvent gamepadEvent(JSONObject request, int displayId) throws BridgeError {
+        int controllerId = request.optInt("controllerId", 0);
+        if (controllerId < 0 || controllerId > 3) {
+            throw BridgeError.badRequest("gamepad controllerId must be 0..3");
+        }
+        String actionName = request.optString("action", "");
+        if ("button_down".equals(actionName) || "button_up".equals(actionName)) {
+            int keyCode;
+            try {
+                keyCode = request.getInt("keyCode");
+            } catch (JSONException e) {
+                throw BridgeError.badRequest("gamepad button event requires keyCode");
+            }
+            if (keyCode <= KeyEvent.KEYCODE_UNKNOWN || keyCode > KeyEvent.getMaxKeyCode()) {
+                throw BridgeError.badRequest("gamepad keyCode is out of range");
+            }
+            int action = "button_down".equals(actionName)
+                    ? KeyEvent.ACTION_DOWN : KeyEvent.ACTION_UP;
+            int source = (keyCode >= KeyEvent.KEYCODE_DPAD_UP
+                    && keyCode <= KeyEvent.KEYCODE_DPAD_CENTER)
+                    ? (InputDevice.SOURCE_GAMEPAD | InputDevice.SOURCE_DPAD)
+                    : InputDevice.SOURCE_GAMEPAD;
+            long now = SystemClock.uptimeMillis();
+            return KeyEvent.obtain(
+                    now,
+                    now,
+                    action,
+                    keyCode,
+                    Math.max(0, request.optInt("repeatCount", 0)),
+                    0,
+                    controllerId + 1,
+                    0,
+                    0,
+                    source,
+                    displayId,
+                    null);
+        }
+        if ("motion".equals(actionName)) {
+            return buildGamepadMotionEvent(
+                    displayId,
+                    controllerId,
+                    readGamepadAxis(request, "axisX", -1.0f, 1.0f),
+                    readGamepadAxis(request, "axisY", -1.0f, 1.0f),
+                    readGamepadAxis(request, "axisZ", -1.0f, 1.0f),
+                    readGamepadAxis(request, "axisRz", -1.0f, 1.0f),
+                    readGamepadAxis(request, "axisLTrigger", 0.0f, 1.0f),
+                    readGamepadAxis(request, "axisRTrigger", 0.0f, 1.0f),
+                    readGamepadAxis(request, "axisHatX", -1.0f, 1.0f),
+                    readGamepadAxis(request, "axisHatY", -1.0f, 1.0f));
+        }
+        throw BridgeError.badRequest("gamepad action must be button_down, button_up or motion");
     }
 }

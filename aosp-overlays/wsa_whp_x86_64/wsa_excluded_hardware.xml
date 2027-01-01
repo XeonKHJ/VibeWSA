@@ -2,19 +2,19 @@
 <permissions>
     <feature name="android.hardware.audio.output" />
     <feature name="android.hardware.microphone" />
+    <feature name="android.hardware.camera" />
+    <feature name="android.hardware.camera.any" />
+    <feature name="android.hardware.camera.front" />
     <unavailable-feature name="android.hardware.audio.low_latency" />
     <unavailable-feature name="android.hardware.biometrics.face" />
     <unavailable-feature name="android.hardware.bluetooth" />
     <unavailable-feature name="android.hardware.bluetooth_le" />
-    <unavailable-feature name="android.hardware.camera" />
-    <unavailable-feature name="android.hardware.camera.any" />
     <unavailable-feature name="android.hardware.camera.autofocus" />
     <unavailable-feature name="android.hardware.camera.capability.manual_post_processing" />
     <unavailable-feature name="android.hardware.camera.capability.manual_sensor" />
     <unavailable-feature name="android.hardware.camera.capability.raw" />
     <unavailable-feature name="android.hardware.camera.concurrent" />
     <unavailable-feature name="android.hardware.camera.flash" />
-    <unavailable-feature name="android.hardware.camera.front" />
     <unavailable-feature name="android.hardware.camera.level.full" />
     <unavailable-feature name="android.hardware.consumerir" />
     <unavailable-feature name="android.hardware.fingerprint" />

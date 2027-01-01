@@ -413,7 +413,7 @@ std::unique_ptr<ControlClient> ControlClient::ConnectAndHelloWithRetry(
 
 std::string ControlClient::Hello(uint32_t requiredMinor, std::string_view clientName)
 {
-    const uint32_t advertisedMinor = std::max(requiredMinor, 11u);
+    const uint32_t advertisedMinor = std::max(requiredMinor, 12u);
     JsonObject payload;
     payload.SetNamedValue(L"major", JsonValue::CreateNumberValue(1));
     payload.SetNamedValue(L"minor", JsonValue::CreateNumberValue(advertisedMinor));
@@ -730,6 +730,16 @@ void ControlClient::SendFastTouchMove(const FastTouchMovePacket& packet)
         kFastInput,
         requestId,
         std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&packet), bytes));
+}
+
+void ControlClient::SendFastGamepad(const FastGamepadPacket& packet)
+{
+    std::lock_guard lock(m_requestMutex);
+    const auto requestId = m_nextRequestId++;
+    m_stream.SendFrame(
+        kFastInput,
+        requestId,
+        std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&packet), sizeof(packet)));
 }
 
 JsonObject ControlClient::SetNetworkConfig(const JsonObject& payload)

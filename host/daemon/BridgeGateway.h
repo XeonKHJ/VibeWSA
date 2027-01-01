@@ -9,6 +9,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "../core/BridgeProtocol.h"
 #include "../core/DisplayControl.h"
@@ -20,6 +21,9 @@ class NetworkMonitor;
 class ClipboardSync;
 class SharedFolderSync;
 class DesktopIntegration;
+class GamepadMonitor;
+struct GamepadAxesState;
+struct GamepadReleasePlan;
 
 struct DaemonWindowRecord
 {
@@ -66,6 +70,11 @@ public:
     void SetClipboardSync(ClipboardSync* clipSync) noexcept { m_clipboardSync = clipSync; }
     void SetSharedFolderSync(SharedFolderSync* sharedSync) noexcept { m_sharedSync = sharedSync; }
     void SetDesktopIntegration(DesktopIntegration* desktop) noexcept { m_desktop = desktop; }
+    void SetGamepadMonitor(GamepadMonitor* gamepad) noexcept { m_gamepad = gamepad; }
+
+    /** Protocol v1.12 focus-scoped gamepad dispatch helpers for GamepadMonitor. */
+    void DispatchGamepadButton(uint32_t windowId, uint8_t controllerId, int32_t keyCode, bool down);
+    void DispatchGamepadAxes(uint32_t windowId, const GamepadAxesState& axes, bool fast = true);
 
     /** Configures persistent settings.json location for WSA Settings Center (H4). */
     void SetSettingsPath(std::filesystem::path settingsPath);
@@ -115,6 +124,7 @@ private:
     ClipboardSync* m_clipboardSync = nullptr;
     SharedFolderSync* m_sharedSync = nullptr;
     DesktopIntegration* m_desktop = nullptr;
+    GamepadMonitor* m_gamepad = nullptr;
     std::wstring m_daemonPipePath;
     std::filesystem::path m_windowHostExe;
     std::function<void()> m_onShutdown;
@@ -245,5 +255,18 @@ private:
     winrt::Windows::Data::Json::JsonObject HandleAddonList();
     winrt::Windows::Data::Json::JsonObject HandleAddonProgress();
     winrt::Windows::Data::Json::JsonObject HandleExportDiagnostics(
+        const winrt::Windows::Data::Json::JsonObject& req);
+
+    // Hardware Video Decode, Windows Camera & Gamepad Passthrough RPCs (H5 / Protocol v1.12)
+    void FlushGamepadReleasesLocked(const std::vector<GamepadReleasePlan>& plans);
+    winrt::Windows::Data::Json::JsonObject HandleMediaStatus();
+    winrt::Windows::Data::Json::JsonObject HandleMediaResetStats();
+    winrt::Windows::Data::Json::JsonObject HandleCameraStatus();
+    winrt::Windows::Data::Json::JsonObject HandleCameraSetMode(
+        const winrt::Windows::Data::Json::JsonObject& req);
+    winrt::Windows::Data::Json::JsonObject HandleGamepadStatus();
+    winrt::Windows::Data::Json::JsonObject HandleGamepadButton(
+        const winrt::Windows::Data::Json::JsonObject& req);
+    winrt::Windows::Data::Json::JsonObject HandleGamepadAxes(
         const winrt::Windows::Data::Json::JsonObject& req);
 };

@@ -30,6 +30,8 @@ PRODUCT_CHARACTERISTICS := tablet,nosdcard
 PRODUCT_PACKAGES := $(filter-out \
     device_google_cuttlefish_shared_config_init_vendor_rc \
     device_google_cuttlefish_shared_config_audio_policy \
+    device_google_cuttlefish_shared_config_media_codecs \
+    android.hardware.media.c2-service-cuttlefish \
     socket_vsock_proxy \
     fstab.cf.f2fs.hctr2 \
     fstab.cf.f2fs.hctr2.vendor_ramdisk \
@@ -48,6 +50,10 @@ PRODUCT_PACKAGES += \
     wsa_whp_ueventd_rc \
     wsa_whp_audio_policy_cfg \
     wsa_whp_primary_audio_policy_cfg \
+    android.hardware.media.c2-service-wsa \
+    wsa_whp_media_codecs_xml \
+    wsa_whp_media_codecs_perf_xml \
+    android.hardware.camera.provider-V1-wsa-service \
     wsa_whp_overlay_frameworks_base_core \
     wsa_whp_overlay_settings \
     androidx.window.extensions \

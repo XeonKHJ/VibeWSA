@@ -49,7 +49,7 @@
     <Link>
       <SubSystem>Console</SubSystem>
       <EntryPointSymbol>wmainCRTStartup</EntryPointSymbol>
-      <AdditionalDependencies>windowsapp.lib;windowscodecs.lib;propsys.lib;bcrypt.lib;ole32.lib;psapi.lib;shell32.lib;user32.lib;iphlpapi.lib;ws2_32.lib;winhttp.lib;advapi32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>windowsapp.lib;windowscodecs.lib;propsys.lib;bcrypt.lib;ole32.lib;psapi.lib;shell32.lib;user32.lib;iphlpapi.lib;ws2_32.lib;winhttp.lib;advapi32.lib;dxguid.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
@@ -71,6 +71,7 @@
     <ClCompile Include="ClipboardSync.cpp" />
     <ClCompile Include="DesktopIntegration.cpp" />
     <ClCompile Include="SharedFolderSync.cpp" />
+    <ClCompile Include="GamepadMonitor.cpp" />
     <ClCompile Include="BridgeGateway.cpp" />
     <ClCompile Include="TrayIcon.cpp" />
     <ClCompile Include="main.cpp" />
@@ -94,6 +95,7 @@
     <ClInclude Include="ClipboardSync.h" />
     <ClInclude Include="DesktopIntegration.h" />
     <ClInclude Include="SharedFolderSync.h" />
+    <ClInclude Include="GamepadMonitor.h" />
     <ClInclude Include="BridgeGateway.h" />
     <ClInclude Include="TrayIcon.h" />
     <ClInclude Include="..\core\TextUtil.h" />

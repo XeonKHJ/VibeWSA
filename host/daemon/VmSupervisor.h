@@ -23,6 +23,8 @@ struct VmConfig
     std::filesystem::path diskDir;
     std::filesystem::path addonsDir;
     std::filesystem::path logDir;
+    std::filesystem::path mediaBridgeExe;
+    std::string cameraMode = "auto";
     uint32_t cpus = 4;
     uint32_t memMb = 4096;
     bool enableAudio = true;
@@ -53,6 +55,7 @@ public:
     bool IsRunning() const noexcept;
 
     uint32_t CrosvmPid() const noexcept { return m_crosvmPid.load(std::memory_order_acquire); }
+    uint32_t MediaBridgePid() const noexcept { return m_mediaBridgePid.load(std::memory_order_acquire); }
     const std::string& HostGuid() const noexcept { return m_hostGuid; }
     std::wstring VmControlPipe() const;
     std::wstring ControlPipe() const;
@@ -62,6 +65,11 @@ public:
     std::wstring SlirpCtrlPipe() const;
     std::wstring SndCtrlPipe() const;
     std::wstring ProxyVsockPipe() const;
+    std::wstring MediaCtrlPipe() const;
+    bool QueryMediaBridgeControl(
+        const std::string& jsonReq,
+        std::string& jsonRespOut,
+        uint32_t timeoutMs = 4000) const;
     std::wstring ConsolePipe() const { return m_consolePipe; }
     const VmConfig& Config() const noexcept { return m_config; }
     std::filesystem::path ActiveOsImgPath() const;
@@ -90,6 +98,7 @@ private:
     mutable std::mutex m_mutex;
     HANDLE m_job = nullptr;
     HANDLE m_proc = nullptr;
+    HANDLE m_mediaProc = nullptr;
     std::filesystem::path m_activeOsImg;
     std::filesystem::path m_activeUserdataImg;
     std::filesystem::path m_activeAddonImg;
@@ -100,6 +109,7 @@ private:
     std::atomic<bool> m_osReadOnly{false};
     bool m_isReleaseUserBuild = false;
     std::atomic<uint32_t> m_crosvmPid{0};
+    std::atomic<uint32_t> m_mediaBridgePid{0};
     std::atomic<bool> m_running{false};
 
     static std::string GenerateGuidString();

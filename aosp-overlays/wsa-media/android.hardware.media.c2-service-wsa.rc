@@ -1,0 +1,7 @@
+service android-hardware-media-c2-wsa /vendor/bin/hw/android.hardware.media.c2-service-wsa
+    class hal
+    interface aidl android.hardware.media.c2.IComponentStore/default
+    user mediacodec
+    group camera mediadrm drmrpc
+    ioprio rt 4
+    task_profiles ProcessCapacityHigh

@@ -1,4 +1,4 @@
-# 宿主桥协议 v1.11
+# 宿主桥协议 v1.12
 
 Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBridge](../aosp-overlays/wsa-bridge/README.md)，宿主 [Wsa.Host.Bridge](../host/README.md)。本文是两端的共同规范；改协议时两端与本文同一提交更新。
 
@@ -39,7 +39,7 @@ Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBrid
 
 | type | 名称 | 方向 | 负载 | 成功响应负载 |
 |---|---|---|---|---|
-| `0x0001` | `Hello` | 宿主→来宾 | `{"major":1,"minor":N,"client":"..."}` | `{"major":1,"minor":min(N,11),"server":"...","sessionId":"<16 hex>","maxJson":65536,"maxData":1048576,"sdk":37,"fingerprint":"...","buildType":"user\|userdebug","buildTags":"dev-keys\|release-keys\|test-keys","secure":true,"debuggable":false,"selinuxEnforced":true,"adbTcpPort":-1,"characteristics":"tablet,nosdcard","largeScreenOpt":true,"windowExtensionsEnabled":true,"supportedAbis":"x86_64[,arm64-v8a]","nativeBridge":"0\|libndk_translation.so","gmsInstalled":bool,"gmsState":"not_installed\|disabled\|frozen\|active"}` |
+| `0x0001` | `Hello` | 宿主→来宾 | `{"major":1,"minor":N,"client":"..."}` | `{"major":1,"minor":min(N,12),"server":"...","sessionId":"<16 hex>","maxJson":65536,"maxData":1048576,"sdk":37,"fingerprint":"...","buildType":"user\|userdebug","buildTags":"dev-keys\|release-keys\|test-keys","secure":true,"debuggable":false,"selinuxEnforced":true,"adbTcpPort":-1,"characteristics":"tablet,nosdcard","largeScreenOpt":true,"windowExtensionsEnabled":true,"supportedAbis":"x86_64[,arm64-v8a]","nativeBridge":"0\|libndk_translation.so","gmsInstalled":bool,"gmsState":"not_installed\|disabled\|frozen\|active","cameraSupported":bool,"hwVideoDecoders":[...]}` |
 | `0x0002` | `Ping` | 宿主→来宾 | 空 | `{}` |
 | `0x0010` | `InstallBegin` | 宿主→来宾 | v1.0–v1.9：`{"packageName":"...","size":N,"sha256":"<64 hex>"}`；v1.10+：`packageName` 可省略或为 `""`（由来宾从 APK 清单自动解析） | `{}` |
 | `0x0011` | `InstallData` | 宿主→来宾 | APK 字节片段 | 无（出错时回 `Error`） |
@@ -51,8 +51,8 @@ Windows 宿主与来宾 Android 之间的控制协议。实现：来宾 [WsaBrid
 | `0x0021` | `CloseWindow` | 宿主→来宾 | `{"windowId":W}` | `{"windowId":W,"taskRemoved":true,"streamClosed":false,"displayReleased":bool}` |
 | `0x0022` | `UpdateGeometry` | 宿主→来宾 | v1.4+：`{"windowId":W,"width":X,"height":Y,"densityDpi":D,"expectedGeometryVersion":G}` | `{"windowId":W,"width":X,"height":Y,"densityDpi":D,"displayId":N,"geometryVersion":G2,"streamReset":false}` |
 | `0x0023` | `SetFocus` | 宿主→来宾 | `{"windowId":W,"focused":true}` | `{"windowId":W,"focused":true}` |
-| `0x0024` | `Input` | 宿主→来宾 | `{"windowId":W,"geometryVersion":G,"kind":"pointer|scroll|key|text|touch",...}`；v1.5 新增 `scroll` 与 `text`；v1.7 新增多点触控与触控笔 `touch`（`pointers[]`、`actionIndex`、压感/接触尺寸/倾角、`toolType`） | `{"windowId":W,"accepted":true,"kind":"..."}` |
-| `0x0025` | `FastInput` | 宿主→来宾 | v1.6 32 字节单向高频输入（`kind=1` pointer_move / `kind=2` scroll）；v1.7 扩展变长二进制多指移动帧（`kind=3` touch_move，16 + 28×N 字节，上限 296 字节），均不回包 | 无（单向 Fire-and-Forget） |
+| `0x0024` | `Input` | 宿主→来宾 | `{"windowId":W,"geometryVersion":G,"kind":"pointer|scroll|key|text|touch|gamepad",...}`；v1.5 新增 `scroll` 与 `text`；v1.7 新增多点触控与触控笔 `touch`（`pointers[]`、`actionIndex`、压感/接触尺寸/倾角、`toolType`）；v1.12 新增手柄 `gamepad`（`button_down`/`button_up`/`motion`） | `{"windowId":W,"accepted":true,"kind":"..."}` |
+| `0x0025` | `FastInput` | 宿主→来宾 | v1.6 32 字节单向高频输入（`kind=1` pointer_move / `kind=2` scroll）；v1.7 扩展变长二进制多指移动帧（`kind=3` touch_move，16 + 28×N 字节，上限 296 字节）；v1.12 扩展 44 字节定长手柄轴帧（`kind=4` gamepad），均不回包 | 无（单向 Fire-and-Forget） |
 | `0x0026` | `SetNetworkConfig` | 宿主→来宾 | v1.8（需 `minor >= 8`）：`{"httpProxy":{"enabled":bool,"host":"...","port":N,"useVsockTunnel":bool,"exclusionList":"..."}}` | `{"httpProxyEnabled":bool,"appliedProxy":"host:port\|","tunnelPort":N}` |
 | `0x0040` | `GetClipboard` | 宿主→来宾 | v1.9（需 `minor >= 9`）：`{"knownSeq":N}` | `{"changed":bool,"seq":N,"origin":"guest\|host\|none","hasText":bool,"text":"..."}` |
 | `0x0041` | `SetClipboard` | 宿主→来宾 | v1.9（需 `minor >= 9`）：`{"text":"..."}`（空串清空） | `{"seq":N,"length":M,"unchanged":bool}` |
@@ -192,6 +192,19 @@ WHP 路线彻底移除来宾 `MediaCodec` H.264 编码器、私有 `VirtualDispl
 2. **两阶段渐进式空闲内存治理：**
    - 活跃 GMS 窗口引用计数归零后，经 `stage1FreezeDelaySec`（缺省 30 s）进入 **Stage 1（`frozen`）**：经平台签名权限 `FORCE_STOP_PACKAGES` 保护的 `ActivityManagerService.wsaManagePackageFreeze` 对 GMS 进程组执行粘性 cgroup v2 Freezer 冻结（`cgroup.freeze = 1` + Binder 冻结）及全量 `process_madvise(MADV_PAGEOUT)` 换出至来宾 `/dev/block/zram0`，并配合宿主 `EmptyWorkingSet` 裁减工作集，保留进程实现 `< 100 ms` 温恢复；
    - 经 `stage2DisableDelaySec`（缺省 300 s）或全部 WSA 窗口关闭触发宿主空闲回收时进入 **Stage 2（`disabled`）**：自动解冻、`forceStopPackage` 并以 `COMPONENT_ENABLED_STATE_DISABLED_USER` 停用 GMS 核心包（0 进程、0 客体内存、0 后台唤醒）。
+
+### v1.12 多媒体外设与手柄直通扩展（H5）
+
+1. **手柄输入直通（`0x0024 Input` `kind="gamepad"` 与 `0x0025 FastInput` `kind=4`，需 `minor >= 12`）：**
+   - 宿主轮询 Windows XInput / DirectInput 控制器（或接受自动化测试注入），仅向当前获焦 Android 窗口的 `windowId` 发送手柄事件；切换窗口焦点时宿主先向原窗口补发按键抬起与归中摇杆，防止跨窗口按键粘连或串窗。
+   - `0x0024 Input` 新增 `kind: "gamepad"`：
+     - 按键事件：`{"windowId":W,"geometryVersion":V,"kind":"gamepad","action":"button_down|button_up","controllerId":0..3,"keyCode":K,"repeatCount":0}`，来宾以 `InputDevice.SOURCE_GAMEPAD | InputDevice.SOURCE_DPAD` 注入绑定该窗口 `displayId` 的 `KeyEvent`（支持 `KEYCODE_BUTTON_A/B/X/Y/L1/R1/L2/R2/THUMBL/THUMBR/START/SELECT/MODE` 与 `KEYCODE_DPAD_UP/DOWN/LEFT/RIGHT`）；
+     - 摇杆/扳机轴事件：`{"windowId":W,"geometryVersion":V,"kind":"gamepad","action":"motion","controllerId":0..3,"axisX":..,"axisY":..,"axisZ":..,"axisRz":..,"axisLTrigger":..,"axisRTrigger":..,"axisHatX":..,"axisHatY":..}`（各轴须为有限浮点，摇杆/十字键范围 `[-1.0, 1.0]`、扳机 `[0.0, 1.0]`），来宾以 `InputDevice.SOURCE_JOYSTICK | InputDevice.SOURCE_GAMEPAD` 注入绑定该窗口 `displayId` 的 `MotionEvent.ACTION_MOVE`。
+   - `0x0025 FastInput` 新增 `kind = 4`（44 字节小端定长二进制帧：`[u32 windowId, u32 geometryVersion, u8 kind=4, u8 controllerId, u16 reserved, f32 axisX, f32 axisY, f32 axisZ, f32 axisRz, f32 axisLTrigger, f32 axisRTrigger, f32 axisHatX, f32 axisHatY]`），用于高频率无 JSON 分配摇杆同步，未获焦或 `geometryVersion` 失配静默丢弃。
+2. **专用 `AF_VSOCK` 多媒体数据通道（不占用主控制帧，主画面零拷贝链路保持 0 MF/H.264）：**
+   - `AF_VSOCK (CID=2, port=22358 / 0x5756)`：来宾 `android.hardware.media.c2-service-wsa`（`c2.wsa.{avc,hevc,vp9,av1}.decoder`）至宿主隔离进程 `wsa-media-bridge.exe` 的 D3D11VA/DXVA 硬件解码二进制通道（魔数 `WSAV` `0x56415357`）；
+   - `AF_VSOCK (CID=2, port=22359 / 0x5757)`：来宾 `android.hardware.camera.provider-V1-wsa-service` 至 `wsa-media-bridge.exe` 的 Windows Media Foundation 摄像头直通按需采集通道（魔数 `WSAC` `0x43415357`，关闭会话即刻释放物理摄像头，缺设备或指定模式时平滑回退至合成测试源）。
+   - `Hello` 响应同步补充只读能力观测字段 `cameraSupported`（bool）与 `hwVideoDecoders`（字符串数组）。
 
 ### v1.3 发行观察扩展
 

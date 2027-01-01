@@ -1,4 +1,5 @@
 #include "BridgeGateway.h"
+#include "GamepadMonitor.h"
 #include "ClipboardSync.h"
 #include "DesktopIntegration.h"
 #include "NetworkMonitor.h"
@@ -372,6 +373,13 @@ JsonObject BridgeGateway::HandleRpc(const JsonObject& req)
     if (cmd == "addon_list") return HandleAddonList();
     if (cmd == "addon_progress") return HandleAddonProgress();
     if (cmd == "export_diagnostics") return HandleExportDiagnostics(req);
+    if (cmd == "media_status") return HandleMediaStatus();
+    if (cmd == "media_reset_stats") return HandleMediaResetStats();
+    if (cmd == "camera_status") return HandleCameraStatus();
+    if (cmd == "camera_set_mode") return HandleCameraSetMode(req);
+    if (cmd == "gamepad_status") return HandleGamepadStatus();
+    if (cmd == "gamepad_button") return HandleGamepadButton(req);
+    if (cmd == "gamepad_axes") return HandleGamepadAxes(req);
     if (cmd == "shutdown")
     {
         auto resp = MakeOk();
@@ -394,6 +402,7 @@ JsonObject BridgeGateway::HandleStatus()
     obj.SetNamedValue(L"ready", JsonValue::CreateBooleanValue(IsReady()));
     obj.SetNamedValue(L"vmRunning", JsonValue::CreateBooleanValue(m_vm.IsRunning()));
     obj.SetNamedValue(L"crosvmPid", JsonValue::CreateNumberValue(m_vm.CrosvmPid()));
+    obj.SetNamedValue(L"mediaBridgePid", JsonValue::CreateNumberValue(m_vm.MediaBridgePid()));
     obj.SetNamedValue(L"hostGuid", JsonValue::CreateStringValue(winrt::to_hstring(m_vm.HostGuid())));
     obj.SetNamedValue(L"sessionId", JsonValue::CreateStringValue(winrt::to_hstring(SessionId())));
     obj.SetNamedValue(L"protocolMinor", JsonValue::CreateNumberValue(NegotiatedMinor()));
@@ -1501,7 +1510,31 @@ JsonObject BridgeGateway::HandleWinFocus(const JsonObject& req)
         }
     }
     std::lock_guard lk(m_bridgeMutex);
-    auto resp = m_control->SetFocus(winId, focused);
+    uint32_t nextFocused = 0;
+    if (m_gamepad)
+    {
+        // Release held gamepad buttons & non-neutral axes on the previously focused window
+        // BEFORE switching guest focus, without re-entering m_bridgeMutex.
+        const auto releasePlans = m_gamepad->BeginFocusTransition(winId, focused, nextFocused);
+        FlushGamepadReleasesLocked(releasePlans);
+    }
+    JsonObject resp;
+    try
+    {
+        resp = m_control->SetFocus(winId, focused);
+    }
+    catch (...)
+    {
+        if (m_gamepad)
+        {
+            m_gamepad->CompleteFocusTransition(0);
+        }
+        throw;
+    }
+    if (m_gamepad)
+    {
+        m_gamepad->CompleteFocusTransition(nextFocused);
+    }
     resp.SetNamedValue(L"ok", JsonValue::CreateBooleanValue(true));
     return resp;
 }
@@ -1521,6 +1554,10 @@ JsonObject BridgeGateway::HandleWinClose(const JsonObject& req)
             }
             m_windows.erase(it);
         }
+    }
+    if (m_gamepad)
+    {
+        m_gamepad->ClearWindowState(winId);
     }
     bool taskRemoved = false;
     {
@@ -2647,6 +2684,8 @@ JsonObject BridgeGateway::HandleExportDiagnostics(const JsonObject& req)
     addSnap("mem.json", HandleMem());
     addSnap("net.json", HandleNetStatus());
     addSnap("audio.json", HandleAudioStatus());
+    addSnap("media.json", HandleMediaStatus());
+    addSnap("gamepad.json", HandleGamepadStatus());
     if (IsReady() && NegotiatedMinor() >= 11u)
     {
         try
@@ -2673,4 +2712,427 @@ JsonObject BridgeGateway::HandleExportDiagnostics(const JsonObject& req)
     }
     resp.SetNamedValue(L"entries", names);
     return resp;
+}
+
+void BridgeGateway::FlushGamepadReleasesLocked(const std::vector<GamepadReleasePlan>& plans)
+{
+    if (!m_control || m_control->NegotiatedMinor() < 12u || plans.empty())
+    {
+        return;
+    }
+    for (const auto& plan : plans)
+    {
+        if (plan.windowId == 0) continue;
+        uint32_t geomVer = 0;
+        {
+            std::lock_guard lk(m_windowsMutex);
+            const auto it = m_windows.find(plan.windowId);
+            if (it == m_windows.end()) continue;
+            geomVer = it->second.geometryVersion;
+        }
+        for (const auto& [cid, kc] : plan.buttonsToRelease)
+        {
+            JsonObject payload;
+            payload.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(plan.windowId));
+            payload.SetNamedValue(L"geometryVersion", JsonValue::CreateNumberValue(geomVer));
+            payload.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"gamepad"));
+            payload.SetNamedValue(L"action", JsonValue::CreateStringValue(L"button_up"));
+            payload.SetNamedValue(L"controllerId", JsonValue::CreateNumberValue(cid));
+            payload.SetNamedValue(L"keyCode", JsonValue::CreateNumberValue(kc));
+            payload.SetNamedValue(L"repeatCount", JsonValue::CreateNumberValue(0));
+            try
+            {
+                m_control->Input(payload);
+                if (m_gamepad) m_gamepad->NoteExternalButtonDispatch();
+            }
+            catch (...)
+            {
+            }
+        }
+        for (uint8_t cid : plan.axesToReset)
+        {
+            JsonObject payload;
+            payload.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(plan.windowId));
+            payload.SetNamedValue(L"geometryVersion", JsonValue::CreateNumberValue(geomVer));
+            payload.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"gamepad"));
+            payload.SetNamedValue(L"action", JsonValue::CreateStringValue(L"motion"));
+            payload.SetNamedValue(L"controllerId", JsonValue::CreateNumberValue(cid));
+            payload.SetNamedValue(L"axisX", JsonValue::CreateNumberValue(0.0));
+            payload.SetNamedValue(L"axisY", JsonValue::CreateNumberValue(0.0));
+            payload.SetNamedValue(L"axisZ", JsonValue::CreateNumberValue(0.0));
+            payload.SetNamedValue(L"axisRz", JsonValue::CreateNumberValue(0.0));
+            payload.SetNamedValue(L"axisLTrigger", JsonValue::CreateNumberValue(0.0));
+            payload.SetNamedValue(L"axisRTrigger", JsonValue::CreateNumberValue(0.0));
+            payload.SetNamedValue(L"axisHatX", JsonValue::CreateNumberValue(0.0));
+            payload.SetNamedValue(L"axisHatY", JsonValue::CreateNumberValue(0.0));
+            try
+            {
+                m_control->Input(payload);
+                if (m_gamepad) m_gamepad->NoteExternalMotionDispatch();
+            }
+            catch (...)
+            {
+            }
+        }
+    }
+}
+
+void BridgeGateway::DispatchGamepadButton(
+    uint32_t windowId, uint8_t controllerId, int32_t keyCode, bool down)
+{
+    if (!IsReady() || windowId == 0 || keyCode <= 0) return;
+    uint32_t geomVer = 0;
+    {
+        std::lock_guard lk(m_windowsMutex);
+        const auto it = m_windows.find(windowId);
+        if (it == m_windows.end()) return;
+        geomVer = it->second.geometryVersion;
+    }
+    JsonObject payload;
+    payload.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(windowId));
+    payload.SetNamedValue(L"geometryVersion", JsonValue::CreateNumberValue(geomVer));
+    payload.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"gamepad"));
+    payload.SetNamedValue(L"action", JsonValue::CreateStringValue(down ? L"button_down" : L"button_up"));
+    payload.SetNamedValue(L"controllerId", JsonValue::CreateNumberValue(controllerId));
+    payload.SetNamedValue(L"keyCode", JsonValue::CreateNumberValue(keyCode));
+    payload.SetNamedValue(L"repeatCount", JsonValue::CreateNumberValue(0));
+    try
+    {
+        std::lock_guard lk(m_bridgeMutex);
+        if (m_control && m_control->NegotiatedMinor() >= 12u)
+        {
+            m_control->Input(payload);
+        }
+    }
+    catch (...)
+    {
+    }
+}
+
+void BridgeGateway::DispatchGamepadAxes(
+    uint32_t windowId, const GamepadAxesState& axes, bool fast)
+{
+    if (!IsReady() || windowId == 0) return;
+    uint32_t geomVer = 0;
+    {
+        std::lock_guard lk(m_windowsMutex);
+        const auto it = m_windows.find(windowId);
+        if (it == m_windows.end()) return;
+        geomVer = it->second.geometryVersion;
+    }
+    try
+    {
+        std::lock_guard lk(m_bridgeMutex);
+        if (!m_control || m_control->NegotiatedMinor() < 12u) return;
+        if (fast)
+        {
+            FastGamepadPacket pkt{};
+            pkt.windowId = windowId;
+            pkt.geometryVersion = geomVer;
+            pkt.kind = kFastInputGamepad;
+            pkt.controllerId = axes.controllerId;
+            pkt.axisX = axes.axisX;
+            pkt.axisY = axes.axisY;
+            pkt.axisZ = axes.axisZ;
+            pkt.axisRz = axes.axisRz;
+            pkt.axisLTrigger = axes.axisLTrigger;
+            pkt.axisRTrigger = axes.axisRTrigger;
+            pkt.axisHatX = axes.axisHatX;
+            pkt.axisHatY = axes.axisHatY;
+            m_control->SendFastGamepad(pkt);
+        }
+        else
+        {
+            JsonObject payload;
+            payload.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(windowId));
+            payload.SetNamedValue(L"geometryVersion", JsonValue::CreateNumberValue(geomVer));
+            payload.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"gamepad"));
+            payload.SetNamedValue(L"action", JsonValue::CreateStringValue(L"motion"));
+            payload.SetNamedValue(L"controllerId", JsonValue::CreateNumberValue(axes.controllerId));
+            payload.SetNamedValue(L"axisX", JsonValue::CreateNumberValue(axes.axisX));
+            payload.SetNamedValue(L"axisY", JsonValue::CreateNumberValue(axes.axisY));
+            payload.SetNamedValue(L"axisZ", JsonValue::CreateNumberValue(axes.axisZ));
+            payload.SetNamedValue(L"axisRz", JsonValue::CreateNumberValue(axes.axisRz));
+            payload.SetNamedValue(L"axisLTrigger", JsonValue::CreateNumberValue(axes.axisLTrigger));
+            payload.SetNamedValue(L"axisRTrigger", JsonValue::CreateNumberValue(axes.axisRTrigger));
+            payload.SetNamedValue(L"axisHatX", JsonValue::CreateNumberValue(axes.axisHatX));
+            payload.SetNamedValue(L"axisHatY", JsonValue::CreateNumberValue(axes.axisHatY));
+            m_control->Input(payload);
+        }
+    }
+    catch (...)
+    {
+    }
+}
+
+JsonObject BridgeGateway::HandleMediaStatus()
+{
+    std::string raw;
+    if (!m_vm.QueryMediaBridgeControl("{\"cmd\":\"status\"}", raw, 3000))
+    {
+        return MakeErr("wsa-media-bridge control pipe unavailable");
+    }
+    JsonObject parsed;
+    if (!JsonObject::TryParse(winrt::to_hstring(raw), parsed))
+    {
+        return MakeErr("invalid JSON from wsa-media-bridge");
+    }
+    parsed.SetNamedValue(L"mediaBridgePid", JsonValue::CreateNumberValue(m_vm.MediaBridgePid()));
+    return parsed;
+}
+
+JsonObject BridgeGateway::HandleMediaResetStats()
+{
+    std::string raw;
+    if (!m_vm.QueryMediaBridgeControl("{\"cmd\":\"reset_stats\"}", raw, 3000))
+    {
+        return MakeErr("wsa-media-bridge control pipe unavailable");
+    }
+    JsonObject parsed;
+    if (!JsonObject::TryParse(winrt::to_hstring(raw), parsed))
+    {
+        return MakeErr("invalid JSON from wsa-media-bridge");
+    }
+    return parsed;
+}
+
+JsonObject BridgeGateway::HandleCameraStatus()
+{
+    auto media = HandleMediaStatus();
+    if (!media.GetNamedBoolean(L"ok", false)) return media;
+    if (media.HasKey(L"camera"))
+    {
+        auto cam = media.GetNamedObject(L"camera");
+        cam.SetNamedValue(L"ok", JsonValue::CreateBooleanValue(true));
+        cam.SetNamedValue(L"mediaBridgePid", JsonValue::CreateNumberValue(m_vm.MediaBridgePid()));
+        return cam;
+    }
+    return media;
+}
+
+JsonObject BridgeGateway::HandleCameraSetMode(const JsonObject& req)
+{
+    const std::string mode = ToUtf8(req.GetNamedString(L"mode", L"").c_str());
+    if (mode != "auto" && mode != "physical" && mode != "synthetic" && mode != "disabled")
+    {
+        return MakeErr("camera mode must be auto|physical|synthetic|disabled");
+    }
+    std::string raw;
+    if (!m_vm.QueryMediaBridgeControl(
+            "{\"cmd\":\"camera_set_mode\",\"mode\":\"" + mode + "\"}", raw, 3000))
+    {
+        return MakeErr("wsa-media-bridge control pipe unavailable");
+    }
+    JsonObject parsed;
+    if (!JsonObject::TryParse(winrt::to_hstring(raw), parsed))
+    {
+        return MakeErr("invalid JSON from wsa-media-bridge");
+    }
+    if (parsed.GetNamedBoolean(L"ok", false) && parsed.HasKey(L"camera"))
+    {
+        auto cam = parsed.GetNamedObject(L"camera");
+        cam.SetNamedValue(L"ok", JsonValue::CreateBooleanValue(true));
+        return cam;
+    }
+    return parsed;
+}
+
+JsonObject BridgeGateway::HandleGamepadStatus()
+{
+    if (!m_gamepad)
+    {
+        return MakeErr("gamepad monitor not initialized");
+    }
+    auto resp = m_gamepad->StatusJson();
+    resp.SetNamedValue(L"ok", JsonValue::CreateBooleanValue(true));
+    resp.SetNamedValue(L"protocolMinor", JsonValue::CreateNumberValue(NegotiatedMinor()));
+    return resp;
+}
+
+JsonObject BridgeGateway::HandleGamepadButton(const JsonObject& req)
+{
+    if (!IsReady()) return MakeErr("bridge not ready");
+    if (NegotiatedMinor() < 12u)
+    {
+        return MakeErr("guest WsaBridge protocol < 1.12 does not support gamepad input");
+    }
+    const uint32_t winId = static_cast<uint32_t>(req.GetNamedNumber(L"windowId", 0));
+    const uint32_t controllerId = static_cast<uint32_t>(req.GetNamedNumber(L"controllerId", 0));
+    const std::string action = ToUtf8(req.GetNamedString(L"action", L"tap").c_str());
+    int32_t keyCode = static_cast<int32_t>(req.GetNamedNumber(L"keyCode", 0));
+    if (keyCode == 0 && req.HasKey(L"button"))
+    {
+        keyCode = GamepadMonitor::ParseButtonNameToKeyCode(
+            ToUtf8(req.GetNamedString(L"button", L"").c_str()));
+    }
+    if (winId == 0 || keyCode <= 0 || controllerId > 3u)
+    {
+        return MakeErr("gamepad_button requires valid windowId, button/keyCode, controllerId 0..3");
+    }
+    uint32_t geomVer = 0;
+    {
+        std::lock_guard lk(m_windowsMutex);
+        const auto it = m_windows.find(winId);
+        if (it == m_windows.end()) return MakeErr("unknown windowId");
+        geomVer = it->second.geometryVersion;
+    }
+
+    auto sendOne = [&](const wchar_t* act) -> JsonObject {
+        JsonObject payload;
+        payload.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(winId));
+        payload.SetNamedValue(L"geometryVersion", JsonValue::CreateNumberValue(geomVer));
+        payload.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"gamepad"));
+        payload.SetNamedValue(L"action", JsonValue::CreateStringValue(act));
+        payload.SetNamedValue(L"controllerId", JsonValue::CreateNumberValue(controllerId));
+        payload.SetNamedValue(L"keyCode", JsonValue::CreateNumberValue(keyCode));
+        payload.SetNamedValue(L"repeatCount", JsonValue::CreateNumberValue(0));
+        std::lock_guard lk(m_bridgeMutex);
+        return m_control->Input(payload);
+    };
+
+    try
+    {
+        JsonObject out;
+        if (action == "down" || action == "button_down")
+        {
+            out = sendOne(L"button_down");
+            if (m_gamepad)
+            {
+                m_gamepad->RecordExternalButton(
+                    winId, static_cast<uint8_t>(controllerId), keyCode, true);
+            }
+        }
+        else if (action == "up" || action == "button_up")
+        {
+            out = sendOne(L"button_up");
+            if (m_gamepad)
+            {
+                m_gamepad->RecordExternalButton(
+                    winId, static_cast<uint8_t>(controllerId), keyCode, false);
+            }
+        }
+        else if (action == "tap")
+        {
+            sendOne(L"button_down");
+            if (m_gamepad)
+            {
+                m_gamepad->RecordExternalButton(
+                    winId, static_cast<uint8_t>(controllerId), keyCode, true);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            out = sendOne(L"button_up");
+            if (m_gamepad)
+            {
+                m_gamepad->RecordExternalButton(
+                    winId, static_cast<uint8_t>(controllerId), keyCode, false);
+            }
+        }
+        else
+        {
+            return MakeErr("gamepad_button action must be down|up|tap");
+        }
+        out.SetNamedValue(L"ok", JsonValue::CreateBooleanValue(true));
+        out.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(winId));
+        out.SetNamedValue(L"keyCode", JsonValue::CreateNumberValue(keyCode));
+        return out;
+    }
+    catch (const std::exception& e)
+    {
+        return MakeErr(e.what());
+    }
+}
+
+JsonObject BridgeGateway::HandleGamepadAxes(const JsonObject& req)
+{
+    if (!IsReady()) return MakeErr("bridge not ready");
+    if (NegotiatedMinor() < 12u)
+    {
+        return MakeErr("guest WsaBridge protocol < 1.12 does not support gamepad input");
+    }
+    const uint32_t winId = static_cast<uint32_t>(req.GetNamedNumber(L"windowId", 0));
+    const uint32_t controllerId = static_cast<uint32_t>(req.GetNamedNumber(L"controllerId", 0));
+    const bool fast = req.GetNamedBoolean(L"fast", false);
+    if (winId == 0 || controllerId > 3u)
+    {
+        return MakeErr("gamepad_axes requires valid windowId and controllerId 0..3");
+    }
+    uint32_t geomVer = 0;
+    {
+        std::lock_guard lk(m_windowsMutex);
+        const auto it = m_windows.find(winId);
+        if (it == m_windows.end()) return MakeErr("unknown windowId");
+        geomVer = it->second.geometryVersion;
+    }
+
+    GamepadAxesState axes{};
+    axes.controllerId = static_cast<uint8_t>(controllerId);
+    axes.axisX = static_cast<float>(req.GetNamedNumber(L"axisX", 0.0));
+    axes.axisY = static_cast<float>(req.GetNamedNumber(L"axisY", 0.0));
+    axes.axisZ = static_cast<float>(req.GetNamedNumber(L"axisZ", 0.0));
+    axes.axisRz = static_cast<float>(req.GetNamedNumber(L"axisRz", 0.0));
+    axes.axisLTrigger = static_cast<float>(req.GetNamedNumber(L"axisLTrigger", 0.0));
+    axes.axisRTrigger = static_cast<float>(req.GetNamedNumber(L"axisRTrigger", 0.0));
+    axes.axisHatX = static_cast<float>(req.GetNamedNumber(L"axisHatX", 0.0));
+    axes.axisHatY = static_cast<float>(req.GetNamedNumber(L"axisHatY", 0.0));
+
+    try
+    {
+        std::lock_guard lk(m_bridgeMutex);
+        if (fast)
+        {
+            FastGamepadPacket pkt{};
+            pkt.windowId = winId;
+            pkt.geometryVersion = geomVer;
+            pkt.kind = kFastInputGamepad;
+            pkt.controllerId = axes.controllerId;
+            pkt.axisX = axes.axisX;
+            pkt.axisY = axes.axisY;
+            pkt.axisZ = axes.axisZ;
+            pkt.axisRz = axes.axisRz;
+            pkt.axisLTrigger = axes.axisLTrigger;
+            pkt.axisRTrigger = axes.axisRTrigger;
+            pkt.axisHatX = axes.axisHatX;
+            pkt.axisHatY = axes.axisHatY;
+            m_control->SendFastGamepad(pkt);
+            if (m_gamepad)
+            {
+                const uint32_t curFocus = m_gamepad->FocusedWindow();
+                if (curFocus == 0 || curFocus == winId)
+                {
+                    m_gamepad->RecordExternalAxes(winId, axes);
+                }
+                else
+                {
+                    m_gamepad->NoteExternalMotionDispatch();
+                }
+            }
+            auto resp = MakeOk();
+            resp.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(winId));
+            resp.SetNamedValue(L"fast", JsonValue::CreateBooleanValue(true));
+            return resp;
+        }
+        JsonObject payload;
+        payload.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(winId));
+        payload.SetNamedValue(L"geometryVersion", JsonValue::CreateNumberValue(geomVer));
+        payload.SetNamedValue(L"kind", JsonValue::CreateStringValue(L"gamepad"));
+        payload.SetNamedValue(L"action", JsonValue::CreateStringValue(L"motion"));
+        payload.SetNamedValue(L"controllerId", JsonValue::CreateNumberValue(axes.controllerId));
+        payload.SetNamedValue(L"axisX", JsonValue::CreateNumberValue(axes.axisX));
+        payload.SetNamedValue(L"axisY", JsonValue::CreateNumberValue(axes.axisY));
+        payload.SetNamedValue(L"axisZ", JsonValue::CreateNumberValue(axes.axisZ));
+        payload.SetNamedValue(L"axisRz", JsonValue::CreateNumberValue(axes.axisRz));
+        payload.SetNamedValue(L"axisLTrigger", JsonValue::CreateNumberValue(axes.axisLTrigger));
+        payload.SetNamedValue(L"axisRTrigger", JsonValue::CreateNumberValue(axes.axisRTrigger));
+        payload.SetNamedValue(L"axisHatX", JsonValue::CreateNumberValue(axes.axisHatX));
+        payload.SetNamedValue(L"axisHatY", JsonValue::CreateNumberValue(axes.axisHatY));
+        auto resp = m_control->Input(payload);
+        if (m_gamepad) m_gamepad->RecordExternalAxes(winId, axes);
+        resp.SetNamedValue(L"ok", JsonValue::CreateBooleanValue(true));
+        resp.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(winId));
+        return resp;
+    }
+    catch (const std::exception& e)
+    {
+        return MakeErr(e.what());
+    }
 }

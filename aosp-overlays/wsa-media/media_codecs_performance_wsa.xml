@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<MediaCodecs>
+    <Decoders>
+        <MediaCodec name="c2.wsa.avc.decoder" type="video/avc" update="true">
+            <Limit name="measured-frame-rate-1280x720" range="60-240" />
+            <Limit name="measured-frame-rate-1920x1080" range="60-180" />
+            <Limit name="measured-frame-rate-3840x2160" range="30-90" />
+        </MediaCodec>
+        <MediaCodec name="c2.wsa.hevc.decoder" type="video/hevc" update="true">
+            <Limit name="measured-frame-rate-1280x720" range="60-240" />
+            <Limit name="measured-frame-rate-1920x1080" range="60-180" />
+            <Limit name="measured-frame-rate-3840x2160" range="30-90" />
+        </MediaCodec>
+        <MediaCodec name="c2.wsa.vp9.decoder" type="video/x-vnd.on2.vp9" update="true">
+            <Limit name="measured-frame-rate-1280x720" range="60-240" />
+            <Limit name="measured-frame-rate-1920x1080" range="60-180" />
+            <Limit name="measured-frame-rate-3840x2160" range="30-90" />
+        </MediaCodec>
+        <MediaCodec name="c2.wsa.av1.decoder" type="video/av01" update="true">
+            <Limit name="measured-frame-rate-1280x720" range="60-240" />
+            <Limit name="measured-frame-rate-1920x1080" range="60-180" />
+            <Limit name="measured-frame-rate-3840x2160" range="30-90" />
+        </MediaCodec>
+    </Decoders>
+</MediaCodecs>

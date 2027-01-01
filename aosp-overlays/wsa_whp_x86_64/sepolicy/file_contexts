@@ -1,0 +1,2 @@
+/(vendor|system/vendor)/bin/hw/android\.hardware\.media\.c2-service-wsa              u:object_r:mediacodec_exec:s0
+/(vendor|system/vendor)/bin/hw/android\.hardware\.camera\.provider-V1-wsa-service    u:object_r:hal_camera_default_exec:s0

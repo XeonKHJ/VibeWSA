@@ -60,6 +60,12 @@ void PrintUsage()
         << "  text <winId> <utf8Text>    commit UTF-8 / Chinese IME text into window (0 ADB)\n"
         << "  key <winId> <keyCode> [--ctrl] [--shift] [--alt]  inject key down+up into window\n"
         << "  scroll <winId> <x> <y> <vScroll> [hScroll]  inject wheel scroll into window\n"
+        << "  focus <winId> <true|false> set window input focus (releases held gamepad state on blur)\n"
+        << "  media status|reset-stats   query or reset wsa-media-bridge D3D11VA HW decode & camera telemetry\n"
+        << "  camera status|set-mode <auto|physical|synthetic|disabled>  query or switch Windows camera passthrough\n"
+        << "  gamepad status             list XInput/DirectInput controllers, focused window & dispatch counters\n"
+        << "  gamepad button <winId> <btn> <down|up|tap> [--controller 0..3]  inject gamepad button (v1.12)\n"
+        << "  gamepad axes <winId> [--lx F] [--ly F] [--rx F] [--ry F] [--lt F] [--rt F] [--hat-x F] [--hat-y F] [--controller 0..3] [--fast]\n"
         << "  mem                        query virtio-balloon + host crosvm Working Set\n"
         << "  reclaim [--target-mb N] [--force]  inflate virtio-balloon + trim host Working Set\n"
         << "  deflate                    deflate virtio-balloon back to 0\n"
@@ -1905,6 +1911,147 @@ int wmain(int argc, wchar_t** argv)
             }
             allowAutoStart = true;
             timeout = std::chrono::seconds(90);
+        }
+        else if (cmd == "media")
+        {
+            const std::string sub = (idx < argc) ? Narrow(argv[idx++]) : "status";
+            if (sub == "status")
+            {
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"media_status"));
+            }
+            else if (sub == "reset-stats")
+            {
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"media_reset_stats"));
+            }
+            else
+            {
+                throw std::invalid_argument("unknown media subcommand: " + sub + " (expected status|reset-stats)");
+            }
+            timeout = std::chrono::seconds(15);
+        }
+        else if (cmd == "camera")
+        {
+            const std::string sub = (idx < argc) ? Narrow(argv[idx++]) : "status";
+            if (sub == "status")
+            {
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"camera_status"));
+            }
+            else if (sub == "set-mode")
+            {
+                if (idx >= argc)
+                {
+                    throw std::invalid_argument("camera set-mode requires auto|physical|synthetic|disabled");
+                }
+                const std::string mode = Narrow(argv[idx++]);
+                if (mode != "auto" && mode != "physical" && mode != "synthetic" && mode != "disabled")
+                {
+                    throw std::invalid_argument("camera mode must be auto|physical|synthetic|disabled");
+                }
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"camera_set_mode"));
+                req.SetNamedValue(L"mode", JsonValue::CreateStringValue(winrt::to_hstring(mode)));
+            }
+            else
+            {
+                throw std::invalid_argument("unknown camera subcommand: " + sub + " (expected status|set-mode)");
+            }
+            timeout = std::chrono::seconds(15);
+        }
+        else if (cmd == "focus")
+        {
+            if (idx + 1 >= argc)
+            {
+                throw std::invalid_argument("focus requires <windowId> <true|false>");
+            }
+            const uint32_t winId = std::stoul(Narrow(argv[idx++]));
+            const std::string val = Narrow(argv[idx++]);
+            const bool focused = (val == "true" || val == "1" || val == "on");
+            if (!focused && val != "false" && val != "0" && val != "off")
+            {
+                throw std::invalid_argument("focus state must be true|false");
+            }
+            req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"win_focus"));
+            req.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(winId));
+            req.SetNamedValue(L"focused", JsonValue::CreateBooleanValue(focused));
+            timeout = std::chrono::seconds(15);
+        }
+        else if (cmd == "gamepad")
+        {
+            const std::string sub = (idx < argc) ? Narrow(argv[idx++]) : "status";
+            if (sub == "status")
+            {
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"gamepad_status"));
+            }
+            else if (sub == "button")
+            {
+                if (idx + 2 >= argc)
+                {
+                    throw std::invalid_argument("gamepad button requires <windowId> <button> <down|up|tap> [--controller 0..3]");
+                }
+                const uint32_t winId = std::stoul(Narrow(argv[idx++]));
+                const std::string btn = Narrow(argv[idx++]);
+                const std::string act = Narrow(argv[idx++]);
+                uint32_t controller = 0;
+                while (idx < argc)
+                {
+                    const std::wstring_view opt = argv[idx++];
+                    if (opt == L"--controller" && idx < argc)
+                    {
+                        controller = std::stoul(Narrow(argv[idx++]));
+                    }
+                    else
+                    {
+                        throw std::invalid_argument("unknown gamepad button option: " + Narrow(opt));
+                    }
+                }
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"gamepad_button"));
+                req.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(winId));
+                req.SetNamedValue(L"button", JsonValue::CreateStringValue(winrt::to_hstring(btn)));
+                req.SetNamedValue(L"action", JsonValue::CreateStringValue(winrt::to_hstring(act)));
+                req.SetNamedValue(L"controllerId", JsonValue::CreateNumberValue(controller));
+            }
+            else if (sub == "axes")
+            {
+                if (idx >= argc)
+                {
+                    throw std::invalid_argument("gamepad axes requires <windowId> [--lx F] [--ly F] [--rx F] [--ry F] [--lt F] [--rt F] [--hat-x F] [--hat-y F] [--controller 0..3] [--fast]");
+                }
+                const uint32_t winId = std::stoul(Narrow(argv[idx++]));
+                double lx = 0, ly = 0, rx = 0, ry = 0, lt = 0, rt = 0, hx = 0, hy = 0;
+                uint32_t controller = 0;
+                bool fast = false;
+                while (idx < argc)
+                {
+                    const std::wstring_view opt = argv[idx++];
+                    if (opt == L"--lx" && idx < argc) lx = std::stod(Narrow(argv[idx++]));
+                    else if (opt == L"--ly" && idx < argc) ly = std::stod(Narrow(argv[idx++]));
+                    else if (opt == L"--rx" && idx < argc) rx = std::stod(Narrow(argv[idx++]));
+                    else if (opt == L"--ry" && idx < argc) ry = std::stod(Narrow(argv[idx++]));
+                    else if (opt == L"--lt" && idx < argc) lt = std::stod(Narrow(argv[idx++]));
+                    else if (opt == L"--rt" && idx < argc) rt = std::stod(Narrow(argv[idx++]));
+                    else if (opt == L"--hat-x" && idx < argc) hx = std::stod(Narrow(argv[idx++]));
+                    else if (opt == L"--hat-y" && idx < argc) hy = std::stod(Narrow(argv[idx++]));
+                    else if (opt == L"--controller" && idx < argc) controller = std::stoul(Narrow(argv[idx++]));
+                    else if (opt == L"--fast") fast = true;
+                    else throw std::invalid_argument("unknown gamepad axes option: " + Narrow(opt));
+                }
+                req.SetNamedValue(L"cmd", JsonValue::CreateStringValue(L"gamepad_axes"));
+                req.SetNamedValue(L"windowId", JsonValue::CreateNumberValue(winId));
+                req.SetNamedValue(L"controllerId", JsonValue::CreateNumberValue(controller));
+                req.SetNamedValue(L"axisX", JsonValue::CreateNumberValue(lx));
+                req.SetNamedValue(L"axisY", JsonValue::CreateNumberValue(ly));
+                req.SetNamedValue(L"axisZ", JsonValue::CreateNumberValue(rx));
+                req.SetNamedValue(L"axisRz", JsonValue::CreateNumberValue(ry));
+                req.SetNamedValue(L"axisLTrigger", JsonValue::CreateNumberValue(lt));
+                req.SetNamedValue(L"axisRTrigger", JsonValue::CreateNumberValue(rt));
+                req.SetNamedValue(L"axisHatX", JsonValue::CreateNumberValue(hx));
+                req.SetNamedValue(L"axisHatY", JsonValue::CreateNumberValue(hy));
+                req.SetNamedValue(L"fast", JsonValue::CreateBooleanValue(fast));
+            }
+            else
+            {
+                throw std::invalid_argument("unknown gamepad subcommand: " + sub + " (expected status|button|axes)");
+            }
+            timeout = std::chrono::seconds(15);
         }
         else
         {

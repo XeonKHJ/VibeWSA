@@ -55,6 +55,8 @@ constexpr uint16_t kSetGmsControl = 0x0053;
 constexpr uint16_t kResponse = 0x8000;
 constexpr uint16_t kError = 0xffff;
 constexpr uint32_t kProxyVsockPort = 22357;
+constexpr uint32_t kVideoDecodeVsockPort = 22358;
+constexpr uint32_t kCameraVsockPort = 22359;
 constexpr uint32_t kMaxJson = 64 * 1024;
 constexpr uint32_t kMaxData = 1024 * 1024;
 constexpr size_t kSharedGetHeaderSize = 20;
@@ -63,6 +65,7 @@ constexpr uint64_t kMaxSharedFileSize = 512ULL * 1024ULL * 1024ULL;
 constexpr uint8_t kFastInputPointerMove = 1;
 constexpr uint8_t kFastInputScroll = 2;
 constexpr uint8_t kFastInputTouchMove = 3;
+constexpr uint8_t kFastInputGamepad = 4;
 constexpr size_t kMaxTouchPointers = 10;
 
 #pragma pack(push, 1)
@@ -114,10 +117,27 @@ struct FastTouchMovePacket
         return sizeof(FastTouchHeader) + n * sizeof(FastTouchPointer);
     }
 };
+struct FastGamepadPacket
+{
+    uint32_t windowId{};
+    uint32_t geometryVersion{};
+    uint8_t kind{kFastInputGamepad};
+    uint8_t controllerId{};
+    uint16_t reserved{};
+    float axisX{};
+    float axisY{};
+    float axisZ{};
+    float axisRz{};
+    float axisLTrigger{};
+    float axisRTrigger{};
+    float axisHatX{};
+    float axisHatY{};
+};
 #pragma pack(pop)
 static_assert(sizeof(FastInputPacket) == 32, "FastInputPacket must be 32 bytes");
 static_assert(sizeof(FastTouchHeader) == 16, "FastTouchHeader must be 16 bytes");
 static_assert(sizeof(FastTouchPointer) == 28, "FastTouchPointer must be 28 bytes");
+static_assert(sizeof(FastGamepadPacket) == 44, "FastGamepadPacket must be 44 bytes");
 
 struct WireFrame
 {
@@ -217,6 +237,9 @@ public:
 
     /** Protocol v1.7 one-way fire-and-forget binary multi-touch / stylus move. */
     void SendFastTouchMove(const FastTouchMovePacket& packet);
+
+    /** Protocol v1.12 one-way fire-and-forget binary gamepad stick/trigger axes. */
+    void SendFastGamepad(const FastGamepadPacket& packet);
 
     /** Protocol v1.8 dynamic network / scoped HTTP proxy configuration. */
     winrt::Windows::Data::Json::JsonObject SetNetworkConfig(
