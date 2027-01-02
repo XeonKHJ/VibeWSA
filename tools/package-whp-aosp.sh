@@ -119,10 +119,20 @@ trap cleanup EXIT
 "$unpack_bootimg" --boot_img "$product_out/init_boot.img" --out "$work_dir/init_boot" >/dev/null
 
 vendor_cmdline="$(sed -n 's/^vendor command line args: //p' "$work_dir/vboot.info")"
+# Strip any legacy/inherited androidboot.serialno= token and supply a CDD Section 3.2.2
+# compliant alphanumeric fallback (^[A-Za-z0-9]{6,20}$) on kernel cmdline so direct crosvm
+# runners work out of the box while wsa-daemon overrides it with a per-install persistent serial.
+vendor_cmdline_clean=""
+for tok in $vendor_cmdline; do
+  case "$tok" in
+    androidboot.serialno=*) continue ;;
+  esac
+  vendor_cmdline_clean+="${vendor_cmdline_clean:+ }$tok"
+done
 if [[ "$build_type" == user ]]; then
-  full_cmdline="$vendor_cmdline console=ttynull"
+  full_cmdline="$vendor_cmdline_clean androidboot.serialno=WSAWHP000001 console=ttynull"
 else
-  full_cmdline="$vendor_cmdline console=hvc0 earlycon=uart8250,io,0x3f8,115200"
+  full_cmdline="$vendor_cmdline_clean androidboot.serialno=WSAWHP000001 console=hvc0 earlycon=uart8250,io,0x3f8,115200"
 fi
 printf '%s\n' "$full_cmdline" > "$work_dir/kernel-cmdline.txt"
 
@@ -145,7 +155,13 @@ if not any(ln == "androidboot.hardware=wsa_whp" for ln in lines):
 if not any(ln == "androidboot.fstab_suffix=wsa_whp" for ln in lines):
     raise SystemExit("vendor-bootconfig.img is missing androidboot.fstab_suffix=wsa_whp")
 
-lines = [ln for ln in lines if not ln.startswith("androidboot.console=")]
+# Android init loads bootconfig before /proc/cmdline into write-once ro.boot.*;
+# never lock androidboot.serialno inside initrd bootconfig so host runtime can supply
+# a per-installation CDD-compliant serial via kernel cmdline.
+lines = [
+    ln for ln in lines
+    if not ln.startswith("androidboot.console=") and not ln.startswith("androidboot.serialno=")
+]
 if build_type != "user":
     lines.append("androidboot.console=hvc1")
 

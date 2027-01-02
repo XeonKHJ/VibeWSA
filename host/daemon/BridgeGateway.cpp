@@ -470,6 +470,9 @@ JsonObject BridgeGateway::HandleStatus()
         L"userdataImgPath",
         JsonValue::CreateStringValue(winrt::hstring(m_vm.ActiveUserdataImgPath().wstring())));
     obj.SetNamedValue(
+        L"deviceSerial",
+        JsonValue::CreateStringValue(winrt::hstring(Widen(m_vm.DeviceSerial()))));
+    obj.SetNamedValue(
         L"userdataInitSource",
         JsonValue::CreateStringValue(winrt::hstring(Widen(m_vm.UserdataInitSource()))));
     obj.SetNamedValue(

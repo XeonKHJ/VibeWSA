@@ -76,6 +76,7 @@ public:
     std::filesystem::path ActiveUserdataImgPath() const;
     std::filesystem::path ActiveAddonImgPath() const;
     std::vector<std::string> ActiveAddonIds() const;
+    std::string DeviceSerial() const;
     bool IsOsMountedReadOnly() const noexcept { return m_osReadOnly.load(std::memory_order_acquire); }
     std::string UserdataInitSource() const;
     uint64_t UserdataInitElapsedMs() const noexcept { return m_userdataInitElapsedMs.load(std::memory_order_acquire); }
@@ -103,6 +104,7 @@ private:
     std::filesystem::path m_activeUserdataImg;
     std::filesystem::path m_activeAddonImg;
     std::vector<std::string> m_activeAddonIds;
+    std::string m_deviceSerial;
     std::string m_userdataInitSource{"existing"};
     std::atomic<uint64_t> m_userdataInitElapsedMs{0};
     std::atomic<uint64_t> m_userdataInitSparseWrittenBytes{0};
@@ -113,5 +115,6 @@ private:
     std::atomic<bool> m_running{false};
 
     static std::string GenerateGuidString();
+    static std::string LoadOrCreateDeviceSerial(const std::filesystem::path& diskDir);
     static std::vector<std::wstring> ReadKernelCmdlineTokens(const std::filesystem::path& path);
 };

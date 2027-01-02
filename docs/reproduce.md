@@ -1335,7 +1335,7 @@ wsa-ctl.exe addon uninstall arm64 --restart
 
 ### 15.5.2 H3：纯 Windows 可选精简 Google Play + GMS 插件与两阶段内存治理（协议 v1.11，无需 WSL）
 
-与 H2 共享只读 EROFS/`overlayfs` 扩展盘机制（安装 `arm64` 与 `gms` 时自动合并为 `LocalState\addons\active-addons.img` 而不改动 `WindowsApps\...\os.img`）。**认证边界**：开源自签虚拟化环境不支持依赖硬件强认证的 Play Integrity `MEETS_DEVICE_INTEGRITY` / `MEETS_STRONG_INTEGRITY` 与 Widevine L1。
+与 H2 共享只读 EROFS/`overlayfs` 扩展盘机制（安装 `arm64` 与 `gms` 时自动合并为 `LocalState\addons\active-addons.img` 而不改动 `WindowsApps\...\os.img`）。**认证边界**：开源自签虚拟化环境不支持依赖硬件强认证的 Play Integrity `MEETS_DEVICE_INTEGRITY` / `MEETS_STRONG_INTEGRITY` 与 Widevine L1。**设备序列号合规**：`initrd.img` 的 `#BOOTCONFIG` 不再写死含连字符的旧序列号；`tools/package-whp-aosp.sh` 在 `kernel-cmdline.txt` 提供符合 Android CDD 3.2.2（`^[A-Za-z0-9]{6,20}$`）的回退值 `androidboot.serialno=WSAWHP000001`，而 `wsa-daemon.exe` 首次启动时自动生成并原子持久化每实例 16 位大写字母数字序列号至 `LocalState\disks\device_serial.txt`（如 `WSAWHP...`），供 Google Checkin 与 Play 商店账号登录使用。
 
 ```powershell
 # 在线从官方 Google Android 17 google_apis_playstore 镜像构建最小 Pico/Core gms-addon.img（必须显式同意许可）

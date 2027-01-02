@@ -7,7 +7,7 @@ TARGET_BOOTLOADER_BOARD_NAME := wsa_whp
 BOARD_VENDOR_SEPOLICY_DIRS += vendor/wsa/wsa_whp_x86_64/sepolicy
 SYSTEM_EXT_PRIVATE_SEPOLICY_DIRS += vendor/wsa/wsa-bridge/sepolicy
 
-BOARD_BOOTCONFIG := $(filter-out androidboot.hardware=cutf_cvm,$(BOARD_BOOTCONFIG))
+BOARD_BOOTCONFIG := $(filter-out androidboot.hardware=cutf_cvm androidboot.serialno=%,$(BOARD_BOOTCONFIG))
 
 BOARD_BOOTCONFIG += \
     androidboot.hardware=wsa_whp \
@@ -16,7 +16,6 @@ BOARD_BOOTCONFIG += \
     androidboot.fstab_suffix=wsa_whp \
     androidboot.slot_suffix=_a \
     androidboot.ddr_size=4096MB \
-    androidboot.serialno=wsa-whp \
     androidboot.lcd_density=320 \
     androidboot.hw_timeout_multiplier=3 \
     androidboot.enable_bootanimation=0 \

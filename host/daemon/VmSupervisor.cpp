@@ -5,12 +5,14 @@
 #include "../core/TextUtil.h"
 #include "../core/WhpPreflight.h"
 
+#include <bcrypt.h>
 #include <objbase.h>
 #include <psapi.h>
 #include <tlhelp32.h>
 #include <winioctl.h>
 
 #include <algorithm>
+#include <array>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -265,6 +267,57 @@ void InitializeSparseUserdataIfMissing(
     }
     std::cout << "daemon_userdata_initialized path=" << dstImg.string() << '\n';
 }
+bool IsValidCddDeviceSerial(std::string_view s) noexcept
+{
+    // Android CDD Section 3.2.2: ro.serialno MUST match ^([a-zA-Z0-9]{6,20})$
+    // (Google Checkin rejects non-alphanumeric characters such as hyphens).
+    if (s.size() < 6 || s.size() > 20)
+    {
+        return false;
+    }
+    for (unsigned char ch : s)
+    {
+        const bool isDigit = (ch >= '0' && ch <= '9');
+        const bool isUpper = (ch >= 'A' && ch <= 'Z');
+        const bool isLower = (ch >= 'a' && ch <= 'z');
+        if (!isDigit && !isUpper && !isLower)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string GenerateRandomDeviceSerial()
+{
+    std::array<uint8_t, 5> rnd{};
+    if (::BCryptGenRandom(
+            nullptr,
+            rnd.data(),
+            static_cast<ULONG>(rnd.size()),
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
+    {
+        GUID g{};
+        if (FAILED(::CoCreateGuid(&g)))
+        {
+            throw std::runtime_error("failed generating random device serial");
+        }
+        const auto* bytes = reinterpret_cast<const uint8_t*>(&g);
+        for (size_t i = 0; i < rnd.size(); ++i)
+        {
+            rnd[i] = bytes[i];
+        }
+    }
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string serial = "WSAWHP";
+    serial.reserve(16);
+    for (uint8_t b : rnd)
+    {
+        serial.push_back(kHex[(b >> 4) & 0x0F]);
+        serial.push_back(kHex[b & 0x0F]);
+    }
+    return serial;
+}
 }  // namespace
 
 std::string VmSupervisor::GenerateGuidString()
@@ -283,6 +336,97 @@ std::string VmSupervisor::GenerateGuidString()
     std::wstring s(buf + 1, static_cast<size_t>(n - 3));  // strip { }
     std::transform(s.begin(), s.end(), s.begin(), ::towlower);
     return Narrow(s);
+}
+
+std::string VmSupervisor::LoadOrCreateDeviceSerial(const std::filesystem::path& diskDir)
+{
+    const auto serialPath = diskDir / L"device_serial.txt";
+    try
+    {
+        if (std::filesystem::is_regular_file(serialPath))
+        {
+            std::ifstream in(serialPath, std::ios::binary);
+            std::string existing;
+            if (in && std::getline(in, existing))
+            {
+                while (!existing.empty() &&
+                       (existing.back() == '\r' || existing.back() == '\n' ||
+                        existing.back() == ' ' || existing.back() == '\t'))
+                {
+                    existing.pop_back();
+                }
+                size_t start = 0;
+                while (start < existing.size() &&
+                       (existing[start] == ' ' || existing[start] == '\t'))
+                {
+                    ++start;
+                }
+                existing.erase(0, start);
+                if (IsValidCddDeviceSerial(existing))
+                {
+                    return existing;
+                }
+            }
+        }
+    }
+    catch (const std::exception& e)
+    {
+        std::cerr << "daemon_device_serial_read_warn: " << e.what() << '\n';
+    }
+
+    const std::string fresh = GenerateRandomDeviceSerial();
+    try
+    {
+        std::filesystem::create_directories(diskDir);
+        const auto tmpPath =
+            serialPath.wstring() + L".tmp." + std::to_wstring(::GetCurrentProcessId());
+        HANDLE hOut = ::CreateFileW(
+            tmpPath.c_str(),
+            GENERIC_WRITE,
+            0,
+            nullptr,
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        if (hOut != INVALID_HANDLE_VALUE)
+        {
+            const std::string payload = fresh + "\n";
+            DWORD written = 0;
+            const BOOL ok = ::WriteFile(
+                hOut, payload.data(), static_cast<DWORD>(payload.size()), &written, nullptr);
+            if (ok && written == payload.size())
+            {
+                ::FlushFileBuffers(hOut);
+            }
+            ::CloseHandle(hOut);
+            if (ok && written == payload.size())
+            {
+                if (!::MoveFileExW(
+                        tmpPath.c_str(),
+                        serialPath.c_str(),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                {
+                    std::cerr << "daemon_device_serial_persist_warn: MoveFileExW err="
+                              << ::GetLastError() << '\n';
+                    ::DeleteFileW(tmpPath.c_str());
+                }
+            }
+            else
+            {
+                ::DeleteFileW(tmpPath.c_str());
+            }
+        }
+        else
+        {
+            std::cerr << "daemon_device_serial_persist_warn: CreateFileW err="
+                      << ::GetLastError() << '\n';
+        }
+    }
+    catch (const std::exception& e)
+    {
+        std::cerr << "daemon_device_serial_persist_warn: " << e.what() << '\n';
+    }
+    return fresh;
 }
 
 std::vector<std::wstring> VmSupervisor::ReadKernelCmdlineTokens(const std::filesystem::path& path)
@@ -490,6 +634,12 @@ std::vector<std::string> VmSupervisor::ActiveAddonIds() const
     return m_activeAddonIds;
 }
 
+std::string VmSupervisor::DeviceSerial() const
+{
+    std::lock_guard lk(m_mutex);
+    return m_deviceSerial;
+}
+
 std::string VmSupervisor::UserdataInitSource() const
 {
     std::lock_guard lk(m_mutex);
@@ -607,6 +757,7 @@ void VmSupervisor::Start()
 
     m_activeOsImg = osImg;
     m_activeUserdataImg = dataImg;
+    m_deviceSerial = LoadOrCreateDeviceSerial(m_config.diskDir);
     m_activeAddonImg.clear();
     m_activeAddonIds.clear();
     if (!m_config.addonsDir.empty())
@@ -726,8 +877,13 @@ void VmSupervisor::Start()
         << L" --initrd " << QuoteArg(initrdPath.wstring());
     for (const auto& tok : ReadKernelCmdlineTokens(cmdlinePath))
     {
+        if (tok.rfind(L"androidboot.serialno=", 0) == 0)
+        {
+            continue;
+        }
         cmd << L" --params " << QuoteArg(tok);
     }
+    cmd << L" --params " << QuoteArg(L"androidboot.serialno=" + Widen(m_deviceSerial));
     if (!m_activeAddonImg.empty())
     {
         cmd << L" --params androidboot.wsa_addon=1";
@@ -854,6 +1010,7 @@ void VmSupervisor::Start()
     m_running.store(true, std::memory_order_release);
     std::cout << "daemon_vm_started crosvm_pid=" << pi.dwProcessId
               << " host_guid=" << m_hostGuid
+              << " device_serial=" << m_deviceSerial
               << " vm_control_pipe=" << Narrow(VmControlPipe()) << '\n';
 }
 
