@@ -204,7 +204,7 @@ def main() -> int:
     # Ensure clean pre-state
     run_ps_json(uninstall_msix_ps1, ["-KeepStartMenuShortcuts"], timeout=60.0)
 
-    # 2. Build Pure-x86_64 Slim MSIX v1.10.0.0 & v1.10.1.0 (zero ARM64 baked into os.img!)
+    # 2. Build Pure-x86_64 Slim MSIX v1.10.0.0 & v1.10.1.0 (zero ARM64 baked into os.img or pre-bundled!)
     print("[H2] Building signed pure-x86_64 slim MSIX v1.10.0.0 & v1.10.1.0...", flush=True)
     msix_v1 = run_ps_json(
         build_msix_ps1,
@@ -214,6 +214,7 @@ def main() -> int:
             "-ImageDir", str(release_img_dir),
             "-OutputDir", str(msix_dir),
             "-CertDir", str(cert_dir),
+            "-NoBundleArm64",
         ],
         timeout=420.0,
     )
@@ -225,6 +226,7 @@ def main() -> int:
             "-ImageDir", str(release_img_dir),
             "-OutputDir", str(msix_dir),
             "-CertDir", str(cert_dir),
+            "-NoBundleArm64",
         ],
         timeout=420.0,
     )

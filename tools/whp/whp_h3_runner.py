@@ -260,6 +260,7 @@ def main() -> int:
             "-ImageDir", str(release_image_dir),
             "-CertDir", str(cert_dir),
             "-OutputDir", str(msix_dir),
+            "-NoBundleArm64",
         ],
         timeout=420.0,
     )

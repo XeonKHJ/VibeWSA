@@ -89,6 +89,11 @@ public:
     std::vector<AddonRecord> ListAddons() const;
     AddonRecord GetAddon(const std::string& id) const;
 
+    // One-time pre-seeding of bundled read-only addons packaged alongside MSIX (e.g. built-in
+    // arm64-addon.img in InstalledLocation\addons\). Runs ONLY when local `addons.json` does not
+    // yet exist, so explicit user disable/uninstall choices are always preserved across restarts.
+    bool SeedBundledAddonsIfNeeded(const std::filesystem::path& bundledAddonsDir);
+
     // Resolves the read-only EROFS image to attach as VirtIO PCI 00:03.0 (rebuilding merged
     // `active-addons.img` automatically when multiple addons are enabled, or returning the single
     // `<id>-addon.img` directly when exactly one addon is enabled).

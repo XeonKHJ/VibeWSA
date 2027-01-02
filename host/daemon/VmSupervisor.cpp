@@ -1,6 +1,7 @@
 #include "VmSupervisor.h"
 #include "../core/AddonManager.h"
 #include "../core/GzipStream.h"
+#include "../core/PackagePaths.h"
 #include "../core/TextUtil.h"
 #include "../core/WhpPreflight.h"
 
@@ -613,6 +614,14 @@ void VmSupervisor::Start()
         try
         {
             wsa::addon::AddonManager addonMgr(m_config.addonsDir);
+            const std::filesystem::path bundledAddonsDir = wsa::pkg::IsRunningPackaged()
+                ? (wsa::pkg::PackagedInstalledLocation() / L"addons")
+                : (m_config.imageDir.parent_path() / L"addons");
+            if (addonMgr.SeedBundledAddonsIfNeeded(bundledAddonsDir))
+            {
+                std::cout << "daemon_seeded_bundled_addons from=" << bundledAddonsDir.string()
+                          << " to=" << m_config.addonsDir.string() << '\n';
+            }
             const auto sel = addonMgr.ResolveActiveAddonImage();
             if (sel.hasActiveAddon && std::filesystem::is_regular_file(sel.activeImagePath))
             {

@@ -58,7 +58,14 @@ private:
     std::mutex m_stateMutex;
     std::string m_currentTab{"addons"};
     std::wstring m_addonSourceText;
+    std::wstring m_addonProxyText;
     std::filesystem::path m_lastAddonsDir;
+
+    std::mutex m_addonProcMutex;
+    HANDLE m_activeAddonProc{nullptr};
+    std::atomic<bool> m_addonCancelRequested{false};
+
+    void CancelActiveAddonOp();
 
     void BuildWindowUi();
     void SetBannerText(const std::wstring& msg, bool isError = false);

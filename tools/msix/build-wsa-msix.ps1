@@ -15,6 +15,8 @@ param(
     [string]$OutputDir = (Join-Path $env:LOCALAPPDATA "WsaWhp\msix"),
     [string]$CertDir = (Join-Path $env:LOCALAPPDATA "WsaWhp\certs"),
     [string]$CertName = "wsa-msix-dev",
+    [string]$Arm64AddonSource = "",
+    [switch]$NoBundleArm64,
     [switch]$AllowNonReleaseImage
 )
 
@@ -265,8 +267,64 @@ try {
         [System.IO.File]::WriteAllText((Join-Path $StageImages "SHA256SUMS"), (($shaLines -join "`n") + "`n"), $utf8NoBom)
     }
 
-    $stagedPayloadBytes = (Get-ChildItem -LiteralPath $StageDir -Recurse -File | Measure-Object -Property Length -Sum).Sum
     $stagedImagesBytes = (Get-ChildItem -LiteralPath $StageImages -Recurse -File | Measure-Object -Property Length -Sum).Sum
+
+    # 3d-2. Optionally pre-bundle built-in ARM64 translator read-only EROFS (~34.6 MiB, zero Git blobs!)
+    # Auto-discovers local official Android 17 archive in %LOCALAPPDATA%\WsaWhp\downloads unless -NoBundleArm64 is passed.
+    $bundledArm64 = $false
+    $bundledArm64Bytes = 0
+    if (-not $NoBundleArm64) {
+        $resolvedArm64Src = $Arm64AddonSource
+        if ([string]::IsNullOrWhiteSpace($resolvedArm64Src)) {
+            $dlDir = Join-Path $env:LOCALAPPDATA "WsaWhp\downloads"
+            foreach ($cand in @("api37_2_system.img", "x86_64-37.2_r08.zip")) {
+                $p = Join-Path $dlDir $cand
+                if (Test-Path -LiteralPath $p) {
+                    $resolvedArm64Src = $p
+                    break
+                }
+            }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($resolvedArm64Src)) {
+            if (-not (Test-Path -LiteralPath $resolvedArm64Src)) {
+                throw "Arm64AddonSource not found: $resolvedArm64Src"
+            }
+            $srcInfo = Get-Item -LiteralPath $resolvedArm64Src
+            $cacheTag = ($srcInfo.Name + "_" + $srcInfo.Length + "_" + $srcInfo.LastWriteTimeUtc.Ticks)
+            $tagHashBytes = [System.Security.Cryptography.SHA256]::Create().ComputeHash([System.Text.Encoding]::UTF8.GetBytes($cacheTag))
+            $tagHex = ([System.BitConverter]::ToString($tagHashBytes) -replace '-', '').ToLowerInvariant().Substring(0, 12)
+            $arm64CacheDir = Join-Path $cacheDir ("bundled_arm64_" + $tagHex)
+            $cachedArmImg = Join-Path $arm64CacheDir "arm64-addon.img"
+            $cachedArmProp = Join-Path $arm64CacheDir "arm64.addon.prop"
+            $cachedArmReg = Join-Path $arm64CacheDir "addons.json"
+
+            if (-not ((Test-Path -LiteralPath $cachedArmImg) -and (Test-Path -LiteralPath $cachedArmProp) -and (Test-Path -LiteralPath $cachedArmReg))) {
+                $tmpBuildDir = $arm64CacheDir + "_tmp_" + $PID
+                if (Test-Path -LiteralPath $tmpBuildDir) { Remove-Item -LiteralPath $tmpBuildDir -Recurse -Force }
+                New-Item -ItemType Directory -Force -Path $tmpBuildDir | Out-Null
+                try {
+                    $ctlOut = & $CtlExe addon install arm64 --accept-license --source $resolvedArm64Src --addons-dir $tmpBuildDir
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "wsa-ctl addon install arm64 failed while pre-bundling MSIX ARM64 addon (rc=$LASTEXITCODE): $ctlOut"
+                    }
+                    if (Test-Path -LiteralPath $arm64CacheDir) { Remove-Item -LiteralPath $arm64CacheDir -Recurse -Force }
+                    Move-Item -LiteralPath $tmpBuildDir -Destination $arm64CacheDir -Force
+                } finally {
+                    if (Test-Path -LiteralPath $tmpBuildDir) { Remove-Item -LiteralPath $tmpBuildDir -Recurse -Force -ErrorAction SilentlyContinue }
+                }
+            }
+
+            $StageAddons = Join-Path $StageDir "addons"
+            New-Item -ItemType Directory -Force -Path $StageAddons | Out-Null
+            Copy-OrHardlink $cachedArmImg (Join-Path $StageAddons "arm64-addon.img")
+            Copy-Item -LiteralPath $cachedArmProp -Destination (Join-Path $StageAddons "arm64.addon.prop") -Force
+            Copy-Item -LiteralPath $cachedArmReg -Destination (Join-Path $StageAddons "addons.json") -Force
+            $bundledArm64 = $true
+            $bundledArm64Bytes = (Get-Item -LiteralPath $cachedArmImg).Length
+        }
+    }
+
+    $stagedPayloadBytes = (Get-ChildItem -LiteralPath $StageDir -Recurse -File | Measure-Object -Property Length -Sum).Sum
 
     # 3e. Generate clean visual tile PNG assets (44x44, 50x50, 150x150, 310x150)
     Add-Type -AssemblyName System.Drawing
@@ -377,6 +435,8 @@ try {
         userdataGzBytes = $userdataGzBytes
         stagedImagesBytes = $stagedImagesBytes
         stagedPayloadBytes = $stagedPayloadBytes
+        bundledArm64 = $bundledArm64
+        bundledArm64Bytes = $bundledArm64Bytes
         debugCrtDllCount = 0
     }
     $outObj | ConvertTo-Json -Compress

@@ -758,15 +758,54 @@ void SettingsWindow::RenderAddonsTab(const JsonObject& addonResp)
     srcGrid.Children().Append(refreshBtn);
     summaryBody.Children().Append(srcGrid);
 
+    TextBox proxyBox;
+    proxyBox.PlaceholderText(
+        L"Optional HTTP proxy for dl.google.com, e.g. http://localhost:1080 (empty = Windows system proxy)");
+    {
+        std::lock_guard lk(m_stateMutex);
+        proxyBox.Text(m_addonProxyText);
+    }
+    AutomationProperties::SetName(proxyBox, L"Addon Optional Proxy");
+    proxyBox.TextChanged([weakSelf, proxyBox](IInspectable const&, TextChangedEventArgs const&) {
+        if (auto s = weakSelf.lock())
+        {
+            std::lock_guard lk(s->m_stateMutex);
+            s->m_addonProxyText = proxyBox.Text().c_str();
+        }
+    });
+    summaryBody.Children().Append(proxyBox);
+
+    Grid progRow;
+    ColumnDefinition pColBar, pColCancel;
+    pColBar.Width(GridLengthHelper::FromValueAndType(1.0, GridUnitType::Star));
+    pColCancel.Width(GridLengthHelper::Auto());
+    progRow.ColumnDefinitions().Append(pColBar);
+    progRow.ColumnDefinitions().Append(pColCancel);
+
     ProgressBar progBar;
     progBar.Minimum(0);
     progBar.Maximum(100);
     progBar.Value(0);
-    progBar.Height(6);
+    progBar.Height(8);
+    progBar.VerticalAlignment(VerticalAlignment::Center);
     progBar.Visibility(m_addonOpInFlight.load(std::memory_order_acquire) ? Visibility::Visible : Visibility::Collapsed);
-    summaryBody.Children().Append(progBar);
+    Grid::SetColumn(progBar, 0);
+    progRow.Children().Append(progBar);
+
+    Button cancelBtn;
+    cancelBtn.Content(box_value(L"Cancel"));
+    cancelBtn.Margin(Thickness{10, 0, 0, 0});
+    cancelBtn.Visibility(m_addonOpInFlight.load(std::memory_order_acquire) ? Visibility::Visible : Visibility::Collapsed);
+    AutomationProperties::SetName(cancelBtn, L"Cancel Addon Operation");
+    cancelBtn.Click([weakSelf](IInspectable const&, RoutedEventArgs const&) {
+        if (auto s = weakSelf.lock()) s->CancelActiveAddonOp();
+    });
+    Grid::SetColumn(cancelBtn, 1);
+    progRow.Children().Append(cancelBtn);
+    summaryBody.Children().Append(progRow);
 
     TextBlock progLabel = MakeMutedLine(L"");
+    progLabel.TextWrapping(TextWrapping::Wrap);
     progLabel.Visibility(m_addonOpInFlight.load(std::memory_order_acquire) ? Visibility::Visible : Visibility::Collapsed);
     summaryBody.Children().Append(progLabel);
 
@@ -952,6 +991,17 @@ void SettingsWindow::LaunchAddonActionWithConsent(
         });
 }
 
+void SettingsWindow::CancelActiveAddonOp()
+{
+    m_addonCancelRequested.store(true, std::memory_order_release);
+    std::lock_guard lk(m_addonProcMutex);
+    if (m_activeAddonProc)
+    {
+        ::TerminateProcess(m_activeAddonProc, 2);
+    }
+    SetBannerText(L"Cancelling addon operation...", true);
+}
+
 void SettingsWindow::RunAddonCtlWorker(
     const std::string& addonId,
     const std::string& op,
@@ -963,26 +1013,39 @@ void SettingsWindow::RunAddonCtlWorker(
     {
         return;
     }
+    m_addonCancelRequested.store(false, std::memory_order_release);
     if (progressBar)
     {
         progressBar.Visibility(Visibility::Visible);
         progressBar.IsIndeterminate(true);
+        if (auto parentGrid = progressBar.Parent().try_as<Grid>())
+        {
+            for (auto const& ch : parentGrid.Children())
+            {
+                if (auto btn = ch.try_as<Button>()) btn.Visibility(Visibility::Visible);
+            }
+        }
     }
     if (progressLabel)
     {
         progressLabel.Visibility(Visibility::Visible);
-        progressLabel.Text(L"Running addon " + Widen(op) + L" " + Widen(addonId) + L"...");
+        progressLabel.Text(L"Starting addon " + Widen(op) + L" " + Widen(addonId) + L"...");
     }
-    SetBannerText(L"Applying addon " + Widen(op) + L" (" + Widen(addonId) + L")...");
+    SetBannerText(L"Starting addon " + Widen(op) + L" (" + Widen(addonId) + L")...");
 
     auto weakSelf = weak_from_this();
     std::filesystem::path addonsDir;
+    std::wstring proxyText;
     {
         std::lock_guard lk(m_stateMutex);
         addonsDir = m_lastAddonsDir;
+        proxyText = m_addonProxyText;
     }
+    // Trim whitespace from optional proxy input
+    while (!proxyText.empty() && (proxyText.front() == L' ' || proxyText.front() == L'\t')) proxyText.erase(proxyText.begin());
+    while (!proxyText.empty() && (proxyText.back() == L' ' || proxyText.back() == L'\t')) proxyText.pop_back();
 
-    std::thread([weakSelf, addonId, op, localSource, addonsDir, progressBar, progressLabel] {
+    std::thread([weakSelf, addonId, op, localSource, addonsDir, proxyText, progressBar, progressLabel] {
         winrt::init_apartment(apartment_type::multi_threaded);
         auto self = weakSelf.lock();
         if (!self)
@@ -992,6 +1055,9 @@ void SettingsWindow::RunAddonCtlWorker(
         }
         bool ok = false;
         std::wstring resultMsg;
+        std::string capturedOutput;
+        HANDLE hReadPipe = nullptr;
+        HANDLE hWritePipe = nullptr;
         try
         {
             const auto ctlExe = self->ResolveCtlExePath();
@@ -1017,18 +1083,70 @@ void SettingsWindow::RunAddonCtlWorker(
             }
             cmd << L" --restart --reopen-settings addons";
 
+            SECURITY_ATTRIBUTES sa{};
+            sa.nLength = sizeof(sa);
+            sa.bInheritHandle = TRUE;
+            if (::CreatePipe(&hReadPipe, &hWritePipe, &sa, 65536))
+            {
+                ::SetHandleInformation(hReadPipe, HANDLE_FLAG_INHERIT, 0);
+            }
+
+            // Build optional environment override block if user supplied a download proxy.
+            std::vector<wchar_t> envBlock;
+            LPVOID envPtr = nullptr;
+            DWORD creationFlags = CREATE_NO_WINDOW | DETACHED_PROCESS;
+            if (!proxyText.empty())
+            {
+                creationFlags |= CREATE_UNICODE_ENVIRONMENT;
+                if (LPWCH baseEnv = ::GetEnvironmentStringsW())
+                {
+                    for (const wchar_t* cur = baseEnv; *cur != L'\0'; cur += std::wcslen(cur) + 1)
+                    {
+                        std::wstring entry(cur);
+                        const auto eq = entry.find(L'=');
+                        std::wstring keyUpper = (eq == std::wstring::npos) ? entry : entry.substr(0, eq);
+                        for (auto& c : keyUpper)
+                        {
+                            if (c >= L'a' && c <= L'z') c = static_cast<wchar_t>(c - L'a' + L'A');
+                        }
+                        if (keyUpper == L"HTTPS_PROXY" || keyUpper == L"HTTP_PROXY")
+                        {
+                            continue;
+                        }
+                        envBlock.insert(envBlock.end(), entry.begin(), entry.end());
+                        envBlock.push_back(L'\0');
+                    }
+                    ::FreeEnvironmentStringsW(baseEnv);
+                }
+                const std::wstring p1 = L"HTTPS_PROXY=" + proxyText;
+                const std::wstring p2 = L"HTTP_PROXY=" + proxyText;
+                envBlock.insert(envBlock.end(), p1.begin(), p1.end());
+                envBlock.push_back(L'\0');
+                envBlock.insert(envBlock.end(), p2.begin(), p2.end());
+                envBlock.push_back(L'\0');
+                envBlock.push_back(L'\0');
+                envPtr = envBlock.data();
+            }
+
             std::wstring cmdLine = cmd.str();
             STARTUPINFOW si{};
             si.cb = sizeof(si);
+            if (hWritePipe)
+            {
+                si.dwFlags = STARTF_USESTDHANDLES;
+                si.hStdOutput = hWritePipe;
+                si.hStdError = hWritePipe;
+                si.hStdInput = INVALID_HANDLE_VALUE;
+            }
             PROCESS_INFORMATION pi{};
             if (!::CreateProcessW(
                     ctlExe.c_str(),
                     cmdLine.data(),
                     nullptr,
                     nullptr,
-                    FALSE,
-                    CREATE_NO_WINDOW | DETACHED_PROCESS,
-                    nullptr,
+                    hWritePipe != nullptr ? TRUE : FALSE,
+                    creationFlags,
+                    envPtr,
                     ctlExe.parent_path().c_str(),
                     &si,
                     &pi))
@@ -1037,11 +1155,37 @@ void SettingsWindow::RunAddonCtlWorker(
                     "CreateProcessW(wsa-ctl addon) failed err=" + std::to_string(::GetLastError()));
             }
             ::CloseHandle(pi.hThread);
+            if (hWritePipe)
+            {
+                ::CloseHandle(hWritePipe);
+                hWritePipe = nullptr;
+            }
+            {
+                std::lock_guard lk(self->m_addonProcMutex);
+                self->m_activeAddonProc = pi.hProcess;
+            }
 
-            // Poll progress file directly (survives daemon stop/restart transition!)
-            const auto progressFile = addonsDir / L".addon_progress.json";
+            auto drainPipe = [&]() {
+                if (!hReadPipe) return;
+                DWORD avail = 0;
+                char buf[4096];
+                while (::PeekNamedPipe(hReadPipe, nullptr, 0, nullptr, &avail, nullptr) && avail > 0)
+                {
+                    DWORD got = 0;
+                    const DWORD want = std::min<DWORD>(avail, static_cast<DWORD>(sizeof(buf)));
+                    if (!::ReadFile(hReadPipe, buf, want, &got, nullptr) || got == 0) break;
+                    if (capturedOutput.size() < 16384)
+                    {
+                        capturedOutput.append(buf, got);
+                    }
+                }
+            };
+
+            // Poll AddonManager's actual progress file (`progress.json`, survives daemon restart!)
+            const auto progressFile = addonsDir / L"progress.json";
             while (::WaitForSingleObject(pi.hProcess, 400) == WAIT_TIMEOUT)
             {
+                drainPipe();
                 if (!addonsDir.empty() && std::filesystem::is_regular_file(progressFile))
                 {
                     try
@@ -1066,6 +1210,11 @@ void SettingsWindow::RunAddonCtlWorker(
                                 {
                                     progressLabel.Text(detail);
                                 }
+                                if (s->m_statusBanner && !detail.empty())
+                                {
+                                    s->m_statusBanner.Text(detail);
+                                    s->m_statusBanner.Foreground(MakeBrush(147, 197, 253));
+                                }
                             });
                         }
                     }
@@ -1074,19 +1223,66 @@ void SettingsWindow::RunAddonCtlWorker(
                     }
                 }
             }
+            drainPipe();
+
             DWORD exitCode = 1;
             ::GetExitCodeProcess(pi.hProcess, &exitCode);
+            {
+                std::lock_guard lk(self->m_addonProcMutex);
+                self->m_activeAddonProc = nullptr;
+            }
             ::CloseHandle(pi.hProcess);
-            ok = (exitCode == 0);
-            resultMsg = ok
-                ? (L"Addon " + Widen(op) + L" (" + Widen(addonId) + L") completed successfully.")
-                : (L"Addon " + Widen(op) + L" (" + Widen(addonId) + L") failed (rc=" + std::to_wstring(exitCode) + L").");
+
+            if (self->m_addonCancelRequested.load(std::memory_order_acquire))
+            {
+                ok = false;
+                resultMsg = L"Addon " + Widen(op) + L" (" + Widen(addonId) + L") cancelled by user.";
+                std::error_code ec;
+                std::filesystem::remove(progressFile, ec);
+                if (!addonsDir.empty() && std::filesystem::is_directory(addonsDir, ec))
+                {
+                    for (const auto& de : std::filesystem::directory_iterator(addonsDir, ec))
+                    {
+                        const auto nm = de.path().filename().wstring();
+                        if (nm.rfind(L".work_", 0) == 0)
+                        {
+                            std::filesystem::remove_all(de.path(), ec);
+                        }
+                    }
+                }
+            }
+            else
+            {
+                ok = (exitCode == 0);
+                if (ok)
+                {
+                    resultMsg = L"Addon " + Widen(op) + L" (" + Widen(addonId) + L") completed successfully.";
+                }
+                else
+                {
+                    // Trim captured stderr/stdout to last meaningful line for immediate diagnosis
+                    std::string errSnippet;
+                    std::istringstream iss(capturedOutput);
+                    std::string line;
+                    while (std::getline(iss, line))
+                    {
+                        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+                        if (!line.empty()) errSnippet = line;
+                    }
+                    if (errSnippet.size() > 220) errSnippet = errSnippet.substr(0, 220) + "...";
+                    resultMsg = L"Addon " + Widen(op) + L" (" + Widen(addonId) + L") failed (rc="
+                        + std::to_wstring(exitCode) + L")"
+                        + (errSnippet.empty() ? L"." : (L": " + Widen(errSnippet)));
+                }
+            }
         }
         catch (const std::exception& e)
         {
             ok = false;
             resultMsg = L"Addon error: " + Widen(e.what());
         }
+        if (hWritePipe) ::CloseHandle(hWritePipe);
+        if (hReadPipe) ::CloseHandle(hReadPipe);
 
         self->m_addonOpInFlight.store(false, std::memory_order_release);
         self->SetBannerText(resultMsg, !ok);

@@ -404,12 +404,43 @@ std::string WinHttpDownloadString(const std::wstring& url)
     }
 }
 
+std::string FormatDownloadDetail(
+    const std::string& zipName, uint64_t done, uint64_t total, double bytesPerSec)
+{
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(1);
+    const double doneMb = static_cast<double>(done) / (1024.0 * 1024.0);
+    const double totalMb = static_cast<double>(total) / (1024.0 * 1024.0);
+    oss << "Downloading " << zipName << " — " << doneMb;
+    if (total > 0)
+    {
+        oss << " / " << totalMb << " MiB";
+    }
+    else
+    {
+        oss << " MiB";
+    }
+    if (bytesPerSec >= 1024.0 * 1024.0)
+    {
+        oss << " (" << (bytesPerSec / (1024.0 * 1024.0)) << " MB/s)";
+    }
+    else if (bytesPerSec >= 1024.0)
+    {
+        oss << " (" << (bytesPerSec / 1024.0) << " KB/s)";
+    }
+    else if (bytesPerSec > 0.0)
+    {
+        oss << " (" << static_cast<uint64_t>(bytesPerSec) << " B/s)";
+    }
+    return oss.str();
+}
+
 std::string WinHttpDownloadToFile(
     const std::wstring& url,
     const std::filesystem::path& dstPath,
     uint64_t expectedSize,
     const std::string& expectedSha1,
-    const std::function<void(uint64_t done, uint64_t total)>& progressCb)
+    const std::function<void(uint64_t done, uint64_t total, double bytesPerSec)>& progressCb)
 {
     const auto parsed = CrackHttpsUrl(url);
     if (dstPath.has_parent_path())
@@ -417,12 +448,30 @@ std::string WinHttpDownloadToFile(
         std::filesystem::create_directories(dstPath.parent_path());
     }
     const auto partPath = dstPath.wstring() + L".part";
-    ::DeleteFileW(partPath.c_str());
+
+    // Support HTTP Range resume on an existing partial file in the persistent cache.
+    uint64_t resumeOffset = 0;
+    {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(partPath, ec))
+        {
+            const uint64_t existing = std::filesystem::file_size(partPath, ec);
+            if (!ec && existing > 0 && (expectedSize == 0 || existing < expectedSize))
+            {
+                resumeOffset = existing;
+            }
+            else if (!ec && expectedSize > 0 && existing > expectedSize)
+            {
+                ::DeleteFileW(partPath.c_str());
+            }
+        }
+    }
 
     HINTERNET hSession = OpenWinHttpSessionWithHostProxy();
     HINTERNET hConnect = nullptr;
     HINTERNET hRequest = nullptr;
     HANDLE hOut = INVALID_HANDLE_VALUE;
+    bool deletePartOnError = false;
     auto cleanup = [&]() {
         if (hOut != INVALID_HANDLE_VALUE) { ::CloseHandle(hOut); hOut = INVALID_HANDLE_VALUE; }
         if (hRequest) { ::WinHttpCloseHandle(hRequest); hRequest = nullptr; }
@@ -436,34 +485,59 @@ std::string WinHttpDownloadToFile(
         hConnect = ::WinHttpConnect(hSession, parsed.host.c_str(), parsed.port, 0);
         if (!hConnect) throw std::runtime_error("WinHttpConnect failed");
 
-        hRequest = ::WinHttpOpenRequest(
-            hConnect,
-            L"GET",
-            parsed.path.c_str(),
-            nullptr,
-            WINHTTP_NO_REFERER,
-            WINHTTP_DEFAULT_ACCEPT_TYPES,
-            WINHTTP_FLAG_SECURE);
-        if (!hRequest) throw std::runtime_error("WinHttpOpenRequest failed");
-
-        if (!::WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, nullptr, 0, 0, 0)
-            || !::WinHttpReceiveResponse(hRequest, nullptr))
+        DWORD statusCode = 0;
+        for (int attempt = 0; attempt < 2; ++attempt)
         {
-            throw std::runtime_error(
-                "HTTPS download failed (err=" + std::to_string(::GetLastError())
-                + ") for " + Narrow(url));
+            if (hRequest) { ::WinHttpCloseHandle(hRequest); hRequest = nullptr; }
+            hRequest = ::WinHttpOpenRequest(
+                hConnect,
+                L"GET",
+                parsed.path.c_str(),
+                nullptr,
+                WINHTTP_NO_REFERER,
+                WINHTTP_DEFAULT_ACCEPT_TYPES,
+                WINHTTP_FLAG_SECURE);
+            if (!hRequest) throw std::runtime_error("WinHttpOpenRequest failed");
+
+            std::wstring rangeHeader;
+            if (resumeOffset > 0)
+            {
+                rangeHeader = L"Range: bytes=" + std::to_wstring(resumeOffset) + L"-\r\n";
+            }
+            if (!::WinHttpSendRequest(
+                    hRequest,
+                    rangeHeader.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : rangeHeader.c_str(),
+                    rangeHeader.empty() ? 0 : static_cast<DWORD>(-1),
+                    nullptr,
+                    0,
+                    0,
+                    0)
+                || !::WinHttpReceiveResponse(hRequest, nullptr))
+            {
+                throw std::runtime_error(
+                    "HTTPS download failed (err=" + std::to_string(::GetLastError())
+                    + ") for " + Narrow(url));
+            }
+
+            DWORD statusSize = sizeof(statusCode);
+            ::WinHttpQueryHeaders(
+                hRequest,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                WINHTTP_HEADER_NAME_BY_INDEX,
+                &statusCode,
+                &statusSize,
+                WINHTTP_NO_HEADER_INDEX);
+            if (statusCode == 416 && resumeOffset > 0 && attempt == 0)
+            {
+                ::DeleteFileW(partPath.c_str());
+                resumeOffset = 0;
+                continue;
+            }
+            break;
         }
 
-        DWORD statusCode = 0;
-        DWORD statusSize = sizeof(statusCode);
-        ::WinHttpQueryHeaders(
-            hRequest,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            WINHTTP_HEADER_NAME_BY_INDEX,
-            &statusCode,
-            &statusSize,
-            WINHTTP_NO_HEADER_INDEX);
-        if (statusCode != 200)
+        const bool resumed = (resumeOffset > 0 && statusCode == 206);
+        if (statusCode != 200 && !resumed)
         {
             throw std::runtime_error(
                 "HTTPS download status " + std::to_string(statusCode) + " for " + Narrow(url));
@@ -480,20 +554,82 @@ std::string WinHttpDownloadToFile(
                 &clLen,
                 WINHTTP_NO_HEADER_INDEX))
         {
-            try { totalBytes = std::stoull(Narrow(clBuf)); } catch (...) {}
-        }
-
-        hOut = ::CreateFileW(
-            partPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (hOut == INVALID_HANDLE_VALUE)
-        {
-            throw std::runtime_error("cannot create download .part file");
+            try
+            {
+                const uint64_t cl = std::stoull(Narrow(clBuf));
+                totalBytes = resumed ? (resumeOffset + cl) : cl;
+            }
+            catch (...) {}
         }
 
         CngHasher sha1(BCRYPT_SHA1_ALGORITHM);
-        std::vector<uint8_t> buf(256 * 1024);
         uint64_t done = 0;
-        uint64_t lastReported = 0;
+        if (resumed)
+        {
+            // Hash existing prefix into SHA-1 and append from EOF.
+            HANDLE hIn = ::CreateFileW(
+                partPath.c_str(),
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                nullptr,
+                OPEN_EXISTING,
+                FILE_FLAG_SEQUENTIAL_SCAN,
+                nullptr);
+            if (hIn == INVALID_HANDLE_VALUE)
+            {
+                throw std::runtime_error("cannot open existing .part file for resume");
+            }
+            std::vector<uint8_t> preBuf(1024 * 1024);
+            uint64_t hashed = 0;
+            while (hashed < resumeOffset)
+            {
+                const DWORD want = static_cast<DWORD>(
+                    std::min<uint64_t>(resumeOffset - hashed, preBuf.size()));
+                DWORD got = 0;
+                if (!::ReadFile(hIn, preBuf.data(), want, &got, nullptr) || got == 0)
+                {
+                    ::CloseHandle(hIn);
+                    throw std::runtime_error("failed hashing existing .part prefix for resume");
+                }
+                sha1.Update(preBuf.data(), got);
+                hashed += got;
+            }
+            ::CloseHandle(hIn);
+
+            hOut = ::CreateFileW(
+                partPath.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hOut == INVALID_HANDLE_VALUE)
+            {
+                throw std::runtime_error("cannot reopen .part file for append resume");
+            }
+            LARGE_INTEGER endPos{};
+            endPos.QuadPart = static_cast<LONGLONG>(resumeOffset);
+            if (!::SetFilePointerEx(hOut, endPos, nullptr, FILE_BEGIN) || !::SetEndOfFile(hOut))
+            {
+                throw std::runtime_error("failed seeking .part file to resume offset");
+            }
+            done = resumeOffset;
+        }
+        else
+        {
+            hOut = ::CreateFileW(
+                partPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hOut == INVALID_HANDLE_VALUE)
+            {
+                throw std::runtime_error("cannot create download .part file");
+            }
+            done = 0;
+        }
+
+        std::vector<uint8_t> buf(256 * 1024);
+        const uint64_t startDone = done;
+        uint64_t lastReported = done;
+        const auto tStart = std::chrono::steady_clock::now();
+        auto lastReportTime = tStart;
+        if (progressCb)
+        {
+            progressCb(done, totalBytes, 0.0);
+        }
         for (;;)
         {
             DWORD avail = 0;
@@ -512,10 +648,18 @@ std::string WinHttpDownloadToFile(
                 }
                 done += got;
                 remAvail -= got;
-                if (progressCb && (done - lastReported >= 4ULL * 1024 * 1024))
+                const auto now = std::chrono::steady_clock::now();
+                const auto sinceMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    now - lastReportTime).count();
+                if (progressCb && ((done - lastReported >= 512ULL * 1024) || sinceMs >= 500))
                 {
+                    const double elapsedSec = std::max(
+                        0.05,
+                        std::chrono::duration<double>(now - tStart).count());
+                    const double bps = static_cast<double>(done - startDone) / elapsedSec;
                     lastReported = done;
-                    progressCb(done, totalBytes);
+                    lastReportTime = now;
+                    progressCb(done, totalBytes, bps);
                 }
             }
         }
@@ -524,23 +668,28 @@ std::string WinHttpDownloadToFile(
 
         if (expectedSize > 0 && done != expectedSize)
         {
-            ::DeleteFileW(partPath.c_str());
+            deletePartOnError = (done > expectedSize);
             throw std::runtime_error(
-                "download size mismatch: got " + std::to_string(done) + ", expected "
-                + std::to_string(expectedSize));
+                "download incomplete (got " + std::to_string(done) + " of "
+                + std::to_string(expectedSize) + " bytes; retry to resume)");
         }
         const std::string actualSha1 = sha1.FinalHex();
         if (!expectedSha1.empty() && actualSha1 != ToLowerAscii(expectedSha1))
         {
-            ::DeleteFileW(partPath.c_str());
+            deletePartOnError = true;
             throw std::runtime_error(
                 "download SHA-1 mismatch: got " + actualSha1 + ", expected " + expectedSha1);
         }
-        if (progressCb) progressCb(done, totalBytes);
+        if (progressCb)
+        {
+            const double elapsedSec = std::max(
+                0.05,
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count());
+            progressCb(done, totalBytes, static_cast<double>(done - startDone) / elapsedSec);
+        }
 
         if (!::MoveFileExW(partPath.c_str(), dstPath.c_str(), MOVEFILE_REPLACE_EXISTING))
         {
-            ::DeleteFileW(partPath.c_str());
             throw std::runtime_error("MoveFileExW failed finalizing downloaded archive");
         }
         return actualSha1;
@@ -548,7 +697,10 @@ std::string WinHttpDownloadToFile(
     catch (...)
     {
         cleanup();
-        ::DeleteFileW(partPath.c_str());
+        if (deletePartOnError)
+        {
+            ::DeleteFileW(partPath.c_str());
+        }
         throw;
     }
 }
@@ -1128,6 +1280,104 @@ AddonRecord AddonManager::GetAddon(const std::string& id) const
     return empty;
 }
 
+bool AddonManager::SeedBundledAddonsIfNeeded(const std::filesystem::path& bundledAddonsDir)
+{
+    std::error_code ec;
+    // Never overwrite or re-seed once a local registry exists (preserves user disable/uninstall).
+    if (std::filesystem::is_regular_file(RegistryPath(), ec))
+    {
+        return false;
+    }
+    if (bundledAddonsDir.empty() || !std::filesystem::is_directory(bundledAddonsDir, ec))
+    {
+        return false;
+    }
+    const auto bundledReg = bundledAddonsDir / L"addons.json";
+    if (!std::filesystem::is_regular_file(bundledReg, ec))
+    {
+        return false;
+    }
+
+    std::ifstream in(bundledReg, std::ios::binary);
+    if (!in) return false;
+    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (content.empty()) return false;
+
+    std::vector<AddonRecord> seeded;
+    try
+    {
+        const auto root = JsonObject::Parse(winrt::hstring(Widen(content)));
+        if (!root.HasKey(L"addons")) return false;
+        const auto arr = root.GetNamedArray(L"addons");
+        if (arr.Size() == 0) return false;
+
+        std::filesystem::create_directories(m_addonsDir);
+        for (uint32_t i = 0; i < arr.Size(); ++i)
+        {
+            const auto obj = arr.GetObjectAt(i);
+            AddonRecord r{};
+            r.id = Narrow(obj.GetNamedString(L"id", L"").c_str());
+            r.installed = obj.GetNamedBoolean(L"installed", false);
+            r.enabled = obj.GetNamedBoolean(L"enabled", true);
+            r.version = Narrow(obj.GetNamedString(L"version", L"").c_str());
+            r.sourceSdk = Narrow(obj.GetNamedString(L"sourceSdk", L"").c_str());
+            r.sourceUrl = Narrow(obj.GetNamedString(L"sourceUrl", L"").c_str());
+            r.imageSha256 = Narrow(obj.GetNamedString(L"imageSha256", L"").c_str());
+            r.bundleSha256 = Narrow(obj.GetNamedString(L"bundleSha256", L"").c_str());
+            r.imageSizeBytes = static_cast<uint64_t>(obj.GetNamedNumber(L"imageSizeBytes", 0.0));
+            r.fileCount = static_cast<uint32_t>(obj.GetNamedNumber(L"fileCount", 0.0));
+            r.symlinkCount = static_cast<uint32_t>(obj.GetNamedNumber(L"symlinkCount", 0.0));
+            r.nativeBridgeVersion = static_cast<uint32_t>(obj.GetNamedNumber(L"nativeBridgeVersion", 0.0));
+            r.installedUtc = Narrow(obj.GetNamedString(L"installedUtc", L"").c_str());
+            if (r.id.empty() || !r.installed) continue;
+
+            const auto imgName = Widen(r.id + "-addon.img");
+            const auto srcImg = bundledAddonsDir / imgName;
+            if (!std::filesystem::is_regular_file(srcImg, ec)) continue;
+
+            const auto dstImg = m_addonsDir / imgName;
+            const auto tmpImg = dstImg.wstring() + L".seed_tmp";
+            std::filesystem::copy_file(srcImg, tmpImg, std::filesystem::copy_options::overwrite_existing);
+            if (!r.imageSha256.empty() && Sha256File(tmpImg) != ToLowerAscii(r.imageSha256))
+            {
+                ::DeleteFileW(tmpImg.c_str());
+                continue;
+            }
+            if (!::MoveFileExW(tmpImg.c_str(), dstImg.c_str(), MOVEFILE_REPLACE_EXISTING))
+            {
+                ::DeleteFileW(tmpImg.c_str());
+                continue;
+            }
+
+            // Copy sidecar <id>.addon.prop so multi-addon merging (e.g. arm64 + gms) preserves properties.
+            const auto propName = Widen(r.id + ".addon.prop");
+            const auto srcProp = bundledAddonsDir / propName;
+            if (std::filesystem::is_regular_file(srcProp, ec))
+            {
+                std::filesystem::copy_file(
+                    srcProp, m_addonsDir / propName, std::filesystem::copy_options::overwrite_existing, ec);
+            }
+
+            r.imagePath = Narrow(dstImg.wstring());
+            r.imageSizeBytes = std::filesystem::file_size(dstImg, ec);
+            if (r.sourceUrl.empty() || StartsWith(r.sourceUrl, "local:"))
+            {
+                r.sourceUrl = "bundled:msix";
+            }
+            seeded.push_back(std::move(r));
+        }
+    }
+    catch (...)
+    {
+        return false;
+    }
+
+    if (seeded.empty()) return false;
+    SaveRegistry(seeded);
+    RebuildActiveSelectionUnlocked(seeded);
+    return true;
+}
+
 void AddonManager::SaveRegistry(const std::vector<AddonRecord>& records) const
 {
     std::filesystem::create_directories(m_addonsDir);
@@ -1343,7 +1593,7 @@ AddonRecord AddonManager::InstallArm64Addon(const InstallOptions& opts)
             const auto cat = QueryOfficialAndroid17Catalog("android-" + opts.expectedSdk);
             sourceLabel = cat.downloadUrl;
 
-            const auto cacheDir = opts.downloadCacheDir.empty() ? (workGuard.dir / L"dl") : opts.downloadCacheDir;
+            const auto cacheDir = opts.downloadCacheDir.empty() ? (m_addonsDir / L"cache") : opts.downloadCacheDir;
             std::filesystem::create_directories(cacheDir);
             const std::string zipName = SanitizeDownloadFileName(cat.downloadUrl, "android-37-x86_64.zip");
             const auto zipFile = cacheDir / Widen(zipName);
@@ -1366,8 +1616,8 @@ AddonRecord AddonManager::InstallArm64Addon(const InstallOptions& opts)
                     zipFile,
                     cat.sizeBytes,
                     cat.sha1Hex,
-                    [&](uint64_t done, uint64_t total) {
-                        emitProgress("downloading", done, total, "Downloading " + zipName);
+                    [&](uint64_t done, uint64_t total, double bps) {
+                        emitProgress("downloading", done, total, FormatDownloadDetail(zipName, done, total, bps));
                     });
             }
             sourcePath = zipFile;
@@ -1912,7 +2162,7 @@ AddonRecord AddonManager::InstallGmsAddon(const InstallOptions& opts)
             const auto cat = QueryOfficialAndroid17Catalog("android-" + opts.expectedSdk);
             sourceLabel = cat.downloadUrl;
 
-            const auto cacheDir = opts.downloadCacheDir.empty() ? (workGuard.dir / L"dl") : opts.downloadCacheDir;
+            const auto cacheDir = opts.downloadCacheDir.empty() ? (m_addonsDir / L"cache") : opts.downloadCacheDir;
             std::filesystem::create_directories(cacheDir);
             const std::string zipName = SanitizeDownloadFileName(cat.downloadUrl, "android-37-x86_64.zip");
             const auto zipFile = cacheDir / Widen(zipName);
@@ -1935,8 +2185,8 @@ AddonRecord AddonManager::InstallGmsAddon(const InstallOptions& opts)
                     zipFile,
                     cat.sizeBytes,
                     cat.sha1Hex,
-                    [&](uint64_t done, uint64_t total) {
-                        emitProgress("downloading", done, total, "Downloading " + zipName);
+                    [&](uint64_t done, uint64_t total, double bps) {
+                        emitProgress("downloading", done, total, FormatDownloadDetail(zipName, done, total, bps));
                     });
             }
             sourcePath = zipFile;
