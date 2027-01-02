@@ -16,7 +16,9 @@ param(
     [string]$CertDir = (Join-Path $env:LOCALAPPDATA "WsaWhp\certs"),
     [string]$CertName = "wsa-msix-dev",
     [string]$Arm64AddonSource = "",
+    [string]$GmsAddonSource = "",
     [switch]$NoBundleArm64,
+    [switch]$NoBundleGms,
     [switch]$AllowNonReleaseImage
 )
 
@@ -269,59 +271,94 @@ try {
 
     $stagedImagesBytes = (Get-ChildItem -LiteralPath $StageImages -Recurse -File | Measure-Object -Property Length -Sum).Sum
 
-    # 3d-2. Optionally pre-bundle built-in ARM64 translator read-only EROFS (~34.6 MiB, zero Git blobs!)
-    # Auto-discovers local official Android 17 archive in %LOCALAPPDATA%\WsaWhp\downloads unless -NoBundleArm64 is passed.
+    # 3d-2. Optionally pre-bundle built-in read-only addons (ARM64 ~34.6 MiB + Google Play/GMS ~361 MiB,
+    # zero proprietary blobs in Git!). Auto-discovers local official Android 17 archive in
+    # %LOCALAPPDATA%\WsaWhp\downloads unless -NoBundleArm64 / -NoBundleGms is passed.
     $bundledArm64 = $false
     $bundledArm64Bytes = 0
-    if (-not $NoBundleArm64) {
-        $resolvedArm64Src = $Arm64AddonSource
-        if ([string]::IsNullOrWhiteSpace($resolvedArm64Src)) {
+    $bundledGms = $false
+    $bundledGmsBytes = 0
+    $bundledAddonEntries = [System.Collections.Generic.List[object]]::new()
+    $StageAddons = Join-Path $StageDir "addons"
+
+    function Stage-BundledAddon([string]$AddonId, [string]$ExplicitSource, [string[]]$AutoCandidates) {
+        $resolvedSrc = $ExplicitSource
+        if ([string]::IsNullOrWhiteSpace($resolvedSrc)) {
             $dlDir = Join-Path $env:LOCALAPPDATA "WsaWhp\downloads"
-            foreach ($cand in @("api37_2_system.img", "x86_64-37.2_r08.zip")) {
+            foreach ($cand in $AutoCandidates) {
                 $p = Join-Path $dlDir $cand
                 if (Test-Path -LiteralPath $p) {
-                    $resolvedArm64Src = $p
+                    $resolvedSrc = $p
                     break
                 }
             }
         }
-        if (-not [string]::IsNullOrWhiteSpace($resolvedArm64Src)) {
-            if (-not (Test-Path -LiteralPath $resolvedArm64Src)) {
-                throw "Arm64AddonSource not found: $resolvedArm64Src"
-            }
-            $srcInfo = Get-Item -LiteralPath $resolvedArm64Src
-            $cacheTag = ($srcInfo.Name + "_" + $srcInfo.Length + "_" + $srcInfo.LastWriteTimeUtc.Ticks)
-            $tagHashBytes = [System.Security.Cryptography.SHA256]::Create().ComputeHash([System.Text.Encoding]::UTF8.GetBytes($cacheTag))
-            $tagHex = ([System.BitConverter]::ToString($tagHashBytes) -replace '-', '').ToLowerInvariant().Substring(0, 12)
-            $arm64CacheDir = Join-Path $cacheDir ("bundled_arm64_" + $tagHex)
-            $cachedArmImg = Join-Path $arm64CacheDir "arm64-addon.img"
-            $cachedArmProp = Join-Path $arm64CacheDir "arm64.addon.prop"
-            $cachedArmReg = Join-Path $arm64CacheDir "addons.json"
-
-            if (-not ((Test-Path -LiteralPath $cachedArmImg) -and (Test-Path -LiteralPath $cachedArmProp) -and (Test-Path -LiteralPath $cachedArmReg))) {
-                $tmpBuildDir = $arm64CacheDir + "_tmp_" + $PID
-                if (Test-Path -LiteralPath $tmpBuildDir) { Remove-Item -LiteralPath $tmpBuildDir -Recurse -Force }
-                New-Item -ItemType Directory -Force -Path $tmpBuildDir | Out-Null
-                try {
-                    $ctlOut = & $CtlExe addon install arm64 --accept-license --source $resolvedArm64Src --addons-dir $tmpBuildDir
-                    if ($LASTEXITCODE -ne 0) {
-                        throw "wsa-ctl addon install arm64 failed while pre-bundling MSIX ARM64 addon (rc=$LASTEXITCODE): $ctlOut"
-                    }
-                    if (Test-Path -LiteralPath $arm64CacheDir) { Remove-Item -LiteralPath $arm64CacheDir -Recurse -Force }
-                    Move-Item -LiteralPath $tmpBuildDir -Destination $arm64CacheDir -Force
-                } finally {
-                    if (Test-Path -LiteralPath $tmpBuildDir) { Remove-Item -LiteralPath $tmpBuildDir -Recurse -Force -ErrorAction SilentlyContinue }
-                }
-            }
-
-            $StageAddons = Join-Path $StageDir "addons"
-            New-Item -ItemType Directory -Force -Path $StageAddons | Out-Null
-            Copy-OrHardlink $cachedArmImg (Join-Path $StageAddons "arm64-addon.img")
-            Copy-Item -LiteralPath $cachedArmProp -Destination (Join-Path $StageAddons "arm64.addon.prop") -Force
-            Copy-Item -LiteralPath $cachedArmReg -Destination (Join-Path $StageAddons "addons.json") -Force
-            $bundledArm64 = $true
-            $bundledArm64Bytes = (Get-Item -LiteralPath $cachedArmImg).Length
+        if ([string]::IsNullOrWhiteSpace($resolvedSrc)) {
+            return $null
         }
+        if (-not (Test-Path -LiteralPath $resolvedSrc)) {
+            throw "${AddonId} addon source not found: $resolvedSrc"
+        }
+        $srcInfo = Get-Item -LiteralPath $resolvedSrc
+        $cacheTag = ($AddonId + "_" + $srcInfo.Name + "_" + $srcInfo.Length + "_" + $srcInfo.LastWriteTimeUtc.Ticks)
+        $tagHashBytes = [System.Security.Cryptography.SHA256]::Create().ComputeHash([System.Text.Encoding]::UTF8.GetBytes($cacheTag))
+        $tagHex = ([System.BitConverter]::ToString($tagHashBytes) -replace '-', '').ToLowerInvariant().Substring(0, 12)
+        $addonCacheDir = Join-Path $cacheDir ("bundled_" + $AddonId + "_" + $tagHex)
+        $cachedImg = Join-Path $addonCacheDir "${AddonId}-addon.img"
+        $cachedProp = Join-Path $addonCacheDir "${AddonId}.addon.prop"
+        $cachedReg = Join-Path $addonCacheDir "addons.json"
+
+        if (-not ((Test-Path -LiteralPath $cachedImg) -and (Test-Path -LiteralPath $cachedReg))) {
+            $tmpBuildDir = $addonCacheDir + "_tmp_" + $PID
+            if (Test-Path -LiteralPath $tmpBuildDir) { Remove-Item -LiteralPath $tmpBuildDir -Recurse -Force }
+            New-Item -ItemType Directory -Force -Path $tmpBuildDir | Out-Null
+            try {
+                $ctlOut = & $CtlExe addon install $AddonId --accept-license --source $resolvedSrc --addons-dir $tmpBuildDir
+                if ($LASTEXITCODE -ne 0) {
+                    throw "wsa-ctl addon install $AddonId failed while pre-bundling MSIX addon (rc=$LASTEXITCODE): $ctlOut"
+                }
+                if (Test-Path -LiteralPath $addonCacheDir) { Remove-Item -LiteralPath $addonCacheDir -Recurse -Force }
+                Move-Item -LiteralPath $tmpBuildDir -Destination $addonCacheDir -Force
+            } finally {
+                if (Test-Path -LiteralPath $tmpBuildDir) { Remove-Item -LiteralPath $tmpBuildDir -Recurse -Force -ErrorAction SilentlyContinue }
+            }
+        }
+
+        New-Item -ItemType Directory -Force -Path $StageAddons | Out-Null
+        Copy-OrHardlink $cachedImg (Join-Path $StageAddons "${AddonId}-addon.img")
+        if (Test-Path -LiteralPath $cachedProp) {
+            Copy-Item -LiteralPath $cachedProp -Destination (Join-Path $StageAddons "${AddonId}.addon.prop") -Force
+        }
+        $regObj = (Get-Content -LiteralPath $cachedReg -Raw -Encoding UTF8) | ConvertFrom-Json
+        foreach ($entry in $regObj.addons) {
+            if ($entry.id -eq $AddonId) {
+                $bundledAddonEntries.Add($entry)
+            }
+        }
+        return (Get-Item -LiteralPath $cachedImg).Length
+    }
+
+    if (-not $NoBundleArm64) {
+        $szArm = Stage-BundledAddon "arm64" $Arm64AddonSource @("api37_2_system.img", "x86_64-37.2_r08.zip")
+        if ($null -ne $szArm) {
+            $bundledArm64 = $true
+            $bundledArm64Bytes = [int64]$szArm
+        }
+    }
+    if (-not $NoBundleGms) {
+        $szGms = Stage-BundledAddon "gms" $GmsAddonSource @("x86_64-37.2_r08.zip")
+        if ($null -ne $szGms) {
+            $bundledGms = $true
+            $bundledGmsBytes = [int64]$szGms
+        }
+    }
+    if ($bundledAddonEntries.Count -gt 0) {
+        $combinedReg = [ordered]@{
+            schema = "wsa.addons.v1"
+            addons = $bundledAddonEntries
+        }
+        $combinedJson = ($combinedReg | ConvertTo-Json -Depth 6 -Compress) + "`n"
+        [System.IO.File]::WriteAllText((Join-Path $StageAddons "addons.json"), $combinedJson, $utf8NoBom)
     }
 
     $stagedPayloadBytes = (Get-ChildItem -LiteralPath $StageDir -Recurse -File | Measure-Object -Property Length -Sum).Sum
@@ -437,6 +474,8 @@ try {
         stagedPayloadBytes = $stagedPayloadBytes
         bundledArm64 = $bundledArm64
         bundledArm64Bytes = $bundledArm64Bytes
+        bundledGms = $bundledGms
+        bundledGmsBytes = $bundledGmsBytes
         debugCrtDllCount = 0
     }
     $outObj | ConvertTo-Json -Compress

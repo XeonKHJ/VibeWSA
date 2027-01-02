@@ -1283,11 +1283,6 @@ AddonRecord AddonManager::GetAddon(const std::string& id) const
 bool AddonManager::SeedBundledAddonsIfNeeded(const std::filesystem::path& bundledAddonsDir)
 {
     std::error_code ec;
-    // Never overwrite or re-seed once a local registry exists (preserves user disable/uninstall).
-    if (std::filesystem::is_regular_file(RegistryPath(), ec))
-    {
-        return false;
-    }
     if (bundledAddonsDir.empty() || !std::filesystem::is_directory(bundledAddonsDir, ec))
     {
         return false;
@@ -1298,12 +1293,44 @@ bool AddonManager::SeedBundledAddonsIfNeeded(const std::filesystem::path& bundle
         return false;
     }
 
+    // Track per-addon seed history so upgrading to a newer MSIX that bundles an additional addon
+    // (e.g. adding built-in `gms` alongside existing `arm64`) seeds the newly bundled addon once,
+    // while NEVER re-installing an addon the user explicitly disabled or uninstalled.
+    const auto seededMarkerPath = m_addonsDir / L".seeded_bundled.txt";
+    std::vector<std::string> previouslySeeded;
+    if (std::filesystem::is_regular_file(seededMarkerPath, ec))
+    {
+        std::ifstream min(seededMarkerPath, std::ios::binary);
+        std::string line;
+        while (std::getline(min, line))
+        {
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
+            {
+                line.pop_back();
+            }
+            if (!line.empty()) previouslySeeded.push_back(line);
+        }
+    }
+
+    auto wasPreviouslySeeded = [&](const std::string& id) {
+        return std::find(previouslySeeded.begin(), previouslySeeded.end(), id) != previouslySeeded.end();
+    };
+
+    std::vector<AddonRecord> current = ListAddons();
+    auto isAlreadyPresent = [&](const std::string& id) {
+        for (const auto& cur : current)
+        {
+            if (cur.id == id) return true;
+        }
+        return false;
+    };
+
     std::ifstream in(bundledReg, std::ios::binary);
     if (!in) return false;
     std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     if (content.empty()) return false;
 
-    std::vector<AddonRecord> seeded;
+    bool changed = false;
     try
     {
         const auto root = JsonObject::Parse(winrt::hstring(Widen(content)));
@@ -1330,6 +1357,16 @@ bool AddonManager::SeedBundledAddonsIfNeeded(const std::filesystem::path& bundle
             r.nativeBridgeVersion = static_cast<uint32_t>(obj.GetNamedNumber(L"nativeBridgeVersion", 0.0));
             r.installedUtc = Narrow(obj.GetNamedString(L"installedUtc", L"").c_str());
             if (r.id.empty() || !r.installed) continue;
+
+            if (isAlreadyPresent(r.id))
+            {
+                if (!wasPreviouslySeeded(r.id)) previouslySeeded.push_back(r.id);
+                continue;
+            }
+            if (wasPreviouslySeeded(r.id))
+            {
+                continue;
+            }
 
             const auto imgName = Widen(r.id + "-addon.img");
             const auto srcImg = bundledAddonsDir / imgName;
@@ -1364,7 +1401,9 @@ bool AddonManager::SeedBundledAddonsIfNeeded(const std::filesystem::path& bundle
             {
                 r.sourceUrl = "bundled:msix";
             }
-            seeded.push_back(std::move(r));
+            current.push_back(r);
+            previouslySeeded.push_back(r.id);
+            changed = true;
         }
     }
     catch (...)
@@ -1372,9 +1411,20 @@ bool AddonManager::SeedBundledAddonsIfNeeded(const std::filesystem::path& bundle
         return false;
     }
 
-    if (seeded.empty()) return false;
-    SaveRegistry(seeded);
-    RebuildActiveSelectionUnlocked(seeded);
+    if (!changed) return false;
+    SaveRegistry(current);
+    RebuildActiveSelectionUnlocked(current);
+    {
+        const auto tmpMarker = seededMarkerPath.wstring() + L".tmp";
+        std::ofstream mout(tmpMarker, std::ios::binary | std::ios::trunc);
+        for (const auto& id : previouslySeeded)
+        {
+            mout << id << '\n';
+        }
+        mout.flush();
+        mout.close();
+        ::MoveFileExW(tmpMarker.c_str(), seededMarkerPath.c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
     return true;
 }
 

@@ -336,6 +336,8 @@ def main() -> int:
             str(msix_dir),
             "-CertDir",
             str(cert_dir),
+            "-NoBundleArm64",
+            "-NoBundleGms",
         ],
         timeout=240.0,
     )
@@ -352,6 +354,8 @@ def main() -> int:
             str(msix_dir),
             "-CertDir",
             str(cert_dir),
+            "-NoBundleArm64",
+            "-NoBundleGms",
         ],
         timeout=240.0,
     )

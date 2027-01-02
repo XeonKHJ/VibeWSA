@@ -261,6 +261,7 @@ def main() -> int:
             "-CertDir", str(cert_dir),
             "-OutputDir", str(msix_dir),
             "-NoBundleArm64",
+            "-NoBundleGms",
         ],
         timeout=420.0,
     )
