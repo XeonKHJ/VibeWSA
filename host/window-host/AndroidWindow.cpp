@@ -105,6 +105,29 @@ bool IsControlOrShortcutVirtualKey(Windows::System::VirtualKey key)
 
 namespace
 {
+bool IsModifierOnlyVirtualKey(Windows::System::VirtualKey key)
+{
+    using Windows::System::VirtualKey;
+    switch (key)
+    {
+    case VirtualKey::Shift:
+    case VirtualKey::LeftShift:
+    case VirtualKey::RightShift:
+    case VirtualKey::Control:
+    case VirtualKey::LeftControl:
+    case VirtualKey::RightControl:
+    case VirtualKey::Menu:
+    case VirtualKey::LeftMenu:
+    case VirtualKey::RightMenu:
+    case VirtualKey::LeftWindows:
+    case VirtualKey::RightWindows:
+    case VirtualKey::CapitalLock:
+        return true;
+    default:
+        return false;
+    }
+}
+
 uint32_t CurrentModifierMetaState()
 {
     return (::GetKeyState(VK_SHIFT) < 0 ? 1u : 0u)
@@ -224,6 +247,11 @@ void AndroidWindow::ConfigureEvents()
         {
             CancelActiveTouches();
             pointerDown = false;
+            ResetImeCompositionState(true);
+        }
+        else
+        {
+            FocusImeBox();
         }
         app->HandleActivation(*this, activated);
     });
@@ -274,6 +302,9 @@ void AndroidWindow::ConfigureEvents()
         app->NotifyWindowLoaded();
     });
 
+    imeBox.LostFocus([this](IInspectable const&, RoutedEventArgs const&) {
+        ResetImeCompositionState(true);
+    });
     imeBox.TextCompositionStarted([this](TextBox const&, TextCompositionStartedEventArgs const&) {
         imeComposing = true;
         ++imeFlushGen;
@@ -284,12 +315,21 @@ void AndroidWindow::ConfigureEvents()
     });
     imeBox.TextCompositionChanged(
         [this](TextBox const&, TextCompositionChangedEventArgs const& args) {
+            const bool wasComposing = imeComposing;
             imeComposing = (args.Length() > 0);
-            lastImeCompositionText = imeBox.Text().c_str();
-            ++imeFlushGen;
-            if (imeFlushTimer)
+            if (imeComposing)
             {
-                imeFlushTimer.Stop();
+                lastImeCompositionText = imeBox.Text().c_str();
+                ++imeFlushGen;
+                if (imeFlushTimer)
+                {
+                    imeFlushTimer.Stop();
+                }
+            }
+            else if (wasComposing)
+            {
+                // Some TSF IMEs clear composition length to 0 without firing TextCompositionEnded.
+                ScheduleImeFlush(true);
             }
         });
     imeBox.TextCompositionEnded([this](TextBox const&, TextCompositionEndedEventArgs const&) {
@@ -300,6 +340,16 @@ void AndroidWindow::ConfigureEvents()
         // Chinese text ("你好") on the next message turn.
         ScheduleImeFlush(true);
     });
+    // CRITICAL: WinUI 3 TextBox::TextChanged is render-synchronized and can be completely
+    // suppressed when imeBox is hidden/occluded behind SwapChainPanel (Opacity=0).
+    // TextChanging (IsContentChanging=true) fires synchronously on every RichEdit buffer
+    // mutation for both direct English keys and finalized TSF IME commits.
+    imeBox.TextChanging([this](TextBox const&, TextBoxTextChangingEventArgs const& args) {
+        if (args.IsContentChanging() && !imeComposing && !clearingImeBox)
+        {
+            ScheduleImeFlush(false);
+        }
+    });
     imeBox.TextChanged([this](IInspectable const&, TextChangedEventArgs const&) {
         if (!imeComposing && !clearingImeBox)
         {
@@ -307,7 +357,19 @@ void AndroidWindow::ConfigureEvents()
         }
     });
     imeBox.PreviewKeyDown([this](IInspectable const&, KeyRoutedEventArgs const& args) {
-        if (imeComposing || static_cast<uint32_t>(args.Key()) == VK_PROCESSKEY)
+        const auto vk = static_cast<uint32_t>(args.Key());
+        if (vk == VK_PROCESSKEY)
+        {
+            return;
+        }
+        // Self-heal if a TSF/IME composition terminated without delivering TextCompositionEnded:
+        // real non-modifier, non-VK_PROCESSKEY keystrokes are never intercepted by an active IME.
+        if (imeComposing && !IsModifierOnlyVirtualKey(args.Key()))
+        {
+            ResetImeCompositionState(false);
+            FlushImeBox();
+        }
+        if (imeComposing)
         {
             return;
         }
@@ -383,6 +445,10 @@ void AndroidWindow::ConfigureEvents()
         }
         if (imeBox)
         {
+            if (imeComposing)
+            {
+                ResetImeCompositionState(true);
+            }
             const double x = std::clamp<double>(
                 point.Position().X, 0.0, std::max(0.0, root.ActualWidth() - 4.0));
             const double y = std::clamp<double>(
@@ -998,6 +1064,31 @@ void AndroidWindow::SendTouchSnapshot(hstring action, uint32_t actionIndex, bool
     app->SendInput(*this, payload, coalescableMove);
 }
 
+void AndroidWindow::ResetImeCompositionState(bool clearUncommittedText)
+{
+    const bool wasComposing = imeComposing;
+    imeComposing = false;
+    lastImeCompositionText.clear();
+    if (!wasComposing)
+    {
+        // Flush any already-committed text before resetting generation so fast typing before
+        // focus loss never drops the trailing character.
+        FlushImeBox();
+        return;
+    }
+    ++imeFlushGen;
+    if (imeFlushTimer)
+    {
+        imeFlushTimer.Stop();
+    }
+    if (clearUncommittedText && imeBox && !clearingImeBox)
+    {
+        clearingImeBox = true;
+        imeBox.Text(L"");
+        clearingImeBox = false;
+    }
+}
+
 void AndroidWindow::ScheduleImeFlush(bool afterCompositionEnd)
 {
     if (!imeBox || !dispatcher || closed.load(std::memory_order_acquire))
@@ -1044,8 +1135,11 @@ void AndroidWindow::ScheduleImeFlush(bool afterCompositionEnd)
         return;
     }
 
+    // Use Normal priority (NEVER Low): in WinUI 3 with an active SwapChainPanel + TextBox caret,
+    // DispatcherQueuePriority::Low can be starved indefinitely, trapping plain English characters
+    // in imeBox until a later Chinese IME composition triggers the Normal-priority timer.
     auto weak = weak_from_this();
-    dispatcher.TryEnqueue(DispatcherQueuePriority::Low, [weak, gen] {
+    dispatcher.TryEnqueue(DispatcherQueuePriority::Normal, [weak, gen] {
         if (auto self = weak.lock())
         {
             if (!self->closed.load(std::memory_order_acquire)

@@ -139,6 +139,7 @@ struct AndroidWindow : std::enable_shared_from_this<AndroidWindow>
         winrt::Windows::Foundation::IInspectable const& sender,
         winrt::Microsoft::UI::Xaml::Input::PointerRoutedEventArgs const& args);
     void SendBackKey();
+    void ResetImeCompositionState(bool clearUncommittedText);
     void ScheduleImeFlush(bool afterCompositionEnd);
     void FlushImeBox();
     void SendText(winrt::hstring const& text);
