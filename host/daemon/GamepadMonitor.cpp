@@ -121,9 +121,45 @@ bool AxesNonZero(const GamepadAxesState& a)
 
 struct DiEnumContext
 {
-    std::vector<GamepadControllerInfo>* out;
+    IDirectInput8W* di8{nullptr};
+    std::vector<GamepadControllerInfo>* out{nullptr};
     uint32_t nextSlot{4};
 };
+
+bool IsDirectInputDeviceXInput(IDirectInput8W* di8, const GUID& guidInstance)
+{
+    if (!di8) return false;
+    IDirectInputDevice8W* dev = nullptr;
+    if (FAILED(di8->CreateDevice(guidInstance, &dev, nullptr)) || !dev)
+    {
+        return false;
+    }
+    DIPROPGUIDANDPATH prop{};
+    prop.diph.dwSize = sizeof(prop);
+    prop.diph.dwHeaderSize = sizeof(DIPROPHEADER);
+    prop.diph.dwObj = 0;
+    prop.diph.dwHow = DIPH_DEVICE;
+    bool isXInput = false;
+    if (SUCCEEDED(dev->GetProperty(DIPROP_GUIDANDPATH, &prop.diph)))
+    {
+        std::wstring path(prop.wszPath);
+        for (auto& ch : path)
+        {
+            if (ch >= L'a' && ch <= L'z')
+            {
+                ch = static_cast<wchar_t>(ch - L'a' + L'A');
+            }
+        }
+        // Per Microsoft's XInput/DirectInput coexistence specification, all XInput-backed HID
+        // paths contain "&IG_xx" and must be excluded from DirectInput to prevent double-counting.
+        if (path.find(L"IG_") != std::wstring::npos)
+        {
+            isXInput = true;
+        }
+    }
+    dev->Release();
+    return isXInput;
+}
 
 BOOL CALLBACK EnumDirectInputCb(LPCDIDEVICEINSTANCEW inst, LPVOID pvRef)
 {
@@ -132,6 +168,10 @@ BOOL CALLBACK EnumDirectInputCb(LPCDIDEVICEINSTANCEW inst, LPVOID pvRef)
         return DIENUM_CONTINUE;
     }
     auto* ctx = static_cast<DiEnumContext*>(pvRef);
+    if (IsDirectInputDeviceXInput(ctx->di8, inst->guidInstance))
+    {
+        return DIENUM_CONTINUE;
+    }
     GamepadControllerInfo info;
     info.slot = ctx->nextSlot++;
     info.backend = "directinput";
@@ -373,7 +413,7 @@ void GamepadMonitor::ProbeDirectInputDevices()
         if (SUCCEEDED(hr) && di8)
         {
             avail = true;
-            DiEnumContext ctx{&found, 4};
+            DiEnumContext ctx{di8, &found, 4};
             di8->EnumDevices(DI8DEVCLASS_GAMECTRL, EnumDirectInputCb, &ctx, DIEDFL_ATTACHEDONLY);
             di8->Release();
         }
